@@ -95,13 +95,13 @@ class CoreDNSProbeTests(unittest.TestCase):
         self.assertEqual(self.dig.call_args_list[-1].args[0][0], "sudo")
 
     def test_bootstrap_dns_patch_matches_runtime_pin(self):
-        # Authenticated and anonymous readback in publisher run 45029534828.
+        # Authenticated and anonymous readback in publisher run 49014920970.
         self.assertEqual(
             (self.pin.tag, self.pin.manifest, self.pin.config),
             (
-                "1.15.0-deps-r1-75ed1469660bb69bf0fc2157b9b3e4ed38993910",
-                "sha256:907db90829056dc7adc96851cedd0ffef7d82c916d92a935aa140c58333a7424",
-                "sha256:d2c1556be74ac5be00316f062c317b9a964cc5da83d7d1141b2ce5b9083ca7f6",
+                "1.15.0-deps-r1-639c4c13d25a3292871ba4ab6c074ca5441addbd",
+                "sha256:774652080a3f3a6be5a6c63eaab572a2cde1290357942e66b360aa9a63cb166d",
+                "sha256:0607e7ba1023b70b28ad21dab008c8f796bde5e3310f4c8a49c1757b30aaa42c",
             ),
         )
         kind = Path(__file__).resolve().parents[1] / "infra" / "kind.yaml"
