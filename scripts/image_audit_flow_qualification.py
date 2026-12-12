@@ -22,6 +22,12 @@ from scripts.image_package_observation_qualification import coredns_rebuild_sbom
 
 def qualify():
     cases = []
+    node_errors = {
+        "node-inspect-mismatch": "image_audit_runtime_config_mismatch",
+        "node-archive-mismatch": "image_audit_runtime_config_mismatch",
+        "node-archive-changed": "image_audit_node_archive_changed",
+        "node-db-changed": "image_audit_snapshot_changed",
+    }
     scenarios = {
         "runtime-local-path-clean": "pass",
         "runtime-local-path-high": "fail",
@@ -39,6 +45,8 @@ def qualify():
         "node-known-worker": "inconclusive",
         "node-forged": "rejected",
         "node-changed": "rejected",
+        **dict.fromkeys(node_errors, "inconclusive"),
+        "node-db-file-changed": "rejected",
         "comparison": "pass",
         "comparison-foreign": "inconclusive",
         "comparison-no-wolfi-detection": "rejected",
@@ -202,6 +210,11 @@ def qualify():
                 for item in node_binding["images"].values():
                     if reference == item["reference"]:
                         details["Id"] = item["config_id"]
+                if (
+                    name == "node-inspect-mismatch"
+                    and reference == image_node_candidate.IMAGES["candidate"]
+                ):
+                    details["Id"] = image_id
                 if name in {"runtime-known-worker", "runtime-distro-changed"}:
                     if reference == image_audit.STORAGE_IMAGE:
                         details["Id"] = "sha256:" + "8" * 64
@@ -241,6 +254,20 @@ def qualify():
             def scanner(run, stage, image, arguments, mounts=(), network=False):
                 path = run / f"{stage}.json"
                 document = copy.deepcopy(report)
+                if name == "node-archive-changed" and stage == "node-candidate-sbom":
+                    (run / "node-candidate.tar").write_bytes(b"changed")
+                if name.startswith("node-") and image == image_audit.GRYPE_IMAGE:
+                    update = stage == "db-update"
+                    if network != update or mounts[0] != (run / "cache", "/cache", update):
+                        raise AssertionError("only the shared Grype update may write the database")
+                    calls.append(("grype", stage))
+                    if stage == "node-candidate-scan":
+                        if name == "node-db-changed":
+                            document["descriptor"]["db"]["status"]["built"] = (
+                                datetime.now(UTC) - timedelta(minutes=1)
+                            ).isoformat()
+                        if name == "node-db-file-changed":
+                            (run / "cache/vulnerability.db").write_bytes(b"changed")
                 observed_id = image_id
                 if etcd_case:
                     for target in runtime_snapshot["targets"]:
@@ -547,6 +574,16 @@ def qualify():
                 write_json(path, document)
                 return returncode, path
 
+            def identity(archive, details):
+                if name == "runtime-foreign-config" and archive.stem == "runtime-000":
+                    return "sha256:" + "9" * 64
+                if archive.stem == "node-candidate":
+                    if name == "node-archive-mismatch":
+                        return node_binding["images"]["baseline"]["config_id"]
+                    if name == "node-inspect-mismatch":
+                        return node_binding["images"]["candidate"]["config_id"]
+                return details["Id"]
+
             with (
                 patch.object(local_path_pin, "PUBLISHED_REFERENCE", TEST_REFERENCE),
                 patch.object(
@@ -590,15 +627,7 @@ def qualify():
                     image_audit, "export_local_image", side_effect=local_export
                 ) as exported,
                 patch.object(image_audit, "command", side_effect=command),
-                patch.object(
-                    image_audit,
-                    "identity",
-                    side_effect=lambda archive, details: (
-                        "sha256:" + "9" * 64
-                        if name == "runtime-foreign-config" and archive.stem == "runtime-000"
-                        else details["Id"]
-                    ),
-                ),
+                patch.object(image_audit, "identity", side_effect=identity),
                 patch.object(image_audit, "scanner", side_effect=scanner),
                 patch.object(
                     image_audit.shutil,
@@ -719,10 +748,26 @@ def qualify():
                             raise AssertionError(
                                 "candidate findings or missing coverage must not be hidden"
                             )
+                    if name in node_errors:
+                        nodes = {
+                            c["name"]: c
+                            for c in result["components"]
+                            if c["name"].startswith("node-")
+                        }
+                        refused = nodes["node-candidate"]
+                        if (
+                            refused.get("reason") != node_errors[name]
+                            or refused["scan_executed"]
+                            or not nodes["node-baseline"]["scan_executed"]
+                            or result["vulnerability_count"] is not None
+                        ):
+                            raise AssertionError(f"unbound node comparison accepted: {name}")
                     if name in {"node-proposal", "node-known-worker"}:
                         nodes = [c for c in result["components"] if c["name"].startswith("node-")]
                         if (
-                            len(nodes) != 2
+                            {c["name"] for c in nodes} != {"node-baseline", "node-candidate"}
+                            or calls.count(("grype", "db-update")) != 1
+                            or nodes[0]["database"] != nodes[1]["database"]
                             or any(not c["scan_executed"] or c["sbom_validated"] for c in nodes)
                             or result["release_ready"] is not False
                             or "runtime_scope" in result

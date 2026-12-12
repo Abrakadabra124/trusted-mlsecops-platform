@@ -85,9 +85,13 @@ def row(name, version):
 
 
 def build_info(text):
+    return verify_build(text, "go1.26.5", "v1.36.4", REVISION, ROWS_SHA)
+
+
+def verify_build(text, toolchain, version_pin, revision, rows_sha):
     lines = text.splitlines()
-    need(lines and lines[0].endswith(": go1.26.5"), "toolchain")
-    versions = {"stdlib": "go1.26.5"}
+    need(lines and lines[0].endswith(": " + toolchain), "toolchain")
+    versions = {"stdlib": toolchain}
     settings = {}
     paths = []
     mains = []
@@ -109,14 +113,14 @@ def build_info(text):
                 raise Rejected("kubectl_unreviewed_buildinfo")
     need(
         paths == ["k8s.io/kubernetes/cmd/kubectl"]
-        and mains == [("k8s.io/kubernetes", "v1.36.4")]
-        and all(settings.get(k) == v for k, v in SETTINGS.items()),
+        and mains == [("k8s.io/kubernetes", version_pin)]
+        and all(settings.get(k) == v for k, v in {**SETTINGS, "vcs.revision": revision}.items()),
         "source_identity",
     )
     rows = sorted((row(k, v) for k, v in versions.items()), key=canonical)
     need(
         len(rows) == COUNT
-        and digest(canonical(rows)) == ROWS_SHA
+        and digest(canonical(rows)) == rows_sha
         and {k for k, v in versions.items() if v == "UNKNOWN"} == set(MODULES),
         "inventory",
     )
@@ -150,6 +154,10 @@ def coordinates():
 
 
 def check_sbom(sbom, versions):
+    return verify_sbom(sbom, versions, ROWS_SHA)
+
+
+def verify_sbom(sbom, versions, rows_sha):
     need(
         sbom["descriptor"]["name"] == "syft"
         and sbom["descriptor"]["version"] == SYFT_VERSION
@@ -176,7 +184,7 @@ def check_sbom(sbom, versions):
         rows.append(row(p["name"], p["version"]))
     need(
         len(rows) == len(versions) == COUNT
-        and digest(canonical(sorted(rows, key=canonical))) == ROWS_SHA
+        and digest(canonical(sorted(rows, key=canonical))) == rows_sha
         and sorted(by_id.values()) == sorted(versions.items()),
         "syft_inventory",
     )

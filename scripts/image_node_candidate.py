@@ -8,36 +8,55 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from mlsecops.contracts import Rejected, canonical, digest, now, read_json, safe_child, write_json
+from mlsecops.contracts import (
+    Rejected,
+    bounded_read,
+    canonical,
+    digest,
+    now,
+    read_json,
+    safe_child,
+    write_json,
+)
 from mlsecops.inventory import command, source_fingerprint
 from scripts.image_audit import file_hash, inspect_image
 
-ARCHIVE_URL = "https://dl.k8s.io/release/v1.36.6/kubernetes-server-linux-amd64.tar.gz"
+KUBERNETES = "v1.36.8"
+ARCHIVE_NAME = "kubernetes-server-linux-amd64.tar.gz"
+ARCHIVE_URL = f"https://dl.k8s.io/release/{KUBERNETES}/{ARCHIVE_NAME}"
 PINS = {
-    "kubernetes": "v1.36.6",
+    "kubernetes": KUBERNETES,
+    "kubernetes_commit": "1abd67dc4ffb0df7ceec088d2235ed34f0e2f398",
     "kind": "v0.33.0",
     "archive_url": ARCHIVE_URL,
-    "archive_sha256": "702d6529b5eb7bfb919dab3542cd420ccf316fca6aa7c506b69169bd12b26a7c",
+    "archive_sha256": "c0cf933a34c31d39c30a5201730bb4841d74e8e577f7dcadf4178c797bbc845d",
     "base": "kindest/base:v20260820-69b56db7@sha256:8098fa3cae05bc15d9c4b93a566d19e1f8e65a25e26ebeb993b6cb41142cf791",
 }
 IMAGES = {
     "baseline": "kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed",
-    "candidate": "trusted-mlsecops:node-v1.36.6-candidate",
+    "candidate": f"trusted-mlsecops:node-{KUBERNETES}-candidate",
 }
+# Linux/amd64 config IDs from run 40777426055. Only the new build's config may vary.
+BASE_CONFIG = "sha256:816692b104dfc1ccc2bf183a2c61bf5d40c8fbc232dd5c71210f4d71f622061d"
+BASELINE_CONFIG = "sha256:0fa975026f71246c4e4744409d43e2e5884bb6e960851b438e50f455808c16f4"
 REPORT = ".runtime/evidence/node-candidate-build.json"
 
 
 def materials(root):
+    config = bounded_read(safe_child(root, "infra/kind.yaml"))
+    images = [line.strip() for line in config.splitlines() if line.lstrip().startswith(b"image:")]
+    if images != [f"image: {IMAGES['baseline']}".encode()]:
+        raise Rejected("node_candidate_baseline_pin_mismatch")
     return digest(
         canonical(
             {
                 "runtime": source_fingerprint(root),
+                "infra/kind.yaml": digest(config),
                 **{
                     name: file_hash(safe_child(root, name))
                     for name in (
                         "scripts/image_node_candidate.py",
                         "scripts/install_ci_tools.py",
-                        "infra/kind.yaml",
                     )
                 },
             }
@@ -58,6 +77,19 @@ def download(target, expected, limit=2 * 1024**3):
         raise Rejected("node_candidate_archive_digest_mismatch")
 
 
+def node_images():
+    images = {
+        role: {"reference": reference, "config_id": inspect_image(reference)["Id"]}
+        for role, reference in IMAGES.items()
+    }
+    if images["baseline"]["config_id"] != BASELINE_CONFIG or images["candidate"]["config_id"] in (
+        BASE_CONFIG,
+        BASELINE_CONFIG,
+    ):
+        raise Rejected("node_candidate_config_mismatch")
+    return images
+
+
 def validate(root):
     report = read_json(safe_child(root, REPORT))
     try:
@@ -68,15 +100,11 @@ def validate(root):
             or report["materials"] != PINS
             or report["source_materials"] != materials(root)
             or report["source_revision"] != command(["git", "-C", str(root), "rev-parse", "HEAD"])
-            or set(report["images"]) != set(IMAGES)
+            or report["base_config_id"] != BASE_CONFIG
+            or inspect_image(PINS["base"])["Id"] != BASE_CONFIG
+            or report["images"] != node_images()
         ):
             raise Rejected("node_candidate_binding_invalid")
-        for role, reference in IMAGES.items():
-            if report["images"][role] != {
-                "reference": reference,
-                "config_id": inspect_image(reference)["Id"],
-            }:
-                raise Rejected("node_candidate_binding_invalid")
     except (KeyError, TypeError) as error:
         raise Rejected("node_candidate_binding_invalid") from error
     return report
@@ -94,7 +122,7 @@ def build(root):
         raise Rejected("node_candidate_clean_checkout_required")
     if shutil.disk_usage(root).free < 12 * 1024**3:
         raise Rejected("node_candidate_disk_headroom_required")
-    if PINS["kind"] not in command(["kind", "version"]):
+    if command(["kind", "version"]).split()[:2] != ["kind", PINS["kind"]]:
         raise Rejected("node_candidate_kind_version_mismatch")
     source = materials(root)
     report = {
@@ -118,10 +146,14 @@ def build(root):
     write_json(output, report)
     run = safe_child(root, f".runtime/node-candidate/{uuid.uuid4().hex}")
     run.mkdir(parents=True, mode=0o700)
-    archive = run / "kubernetes-server-linux-amd64.tar.gz"
+    archive = run / ARCHIVE_NAME
     download(archive, PINS["archive_sha256"])
     command(["docker", "pull", "--platform", "linux/amd64", PINS["base"]], timeout=300)
     report["base_config_id"] = inspect_image(PINS["base"])["Id"]
+    if report["base_config_id"] != BASE_CONFIG:
+        raise Rejected("node_candidate_base_config_mismatch")
+    if file_hash(archive) != PINS["archive_sha256"]:
+        raise Rejected("node_candidate_archive_digest_mismatch")
     command(
         [
             "kind",
@@ -140,10 +172,7 @@ def build(root):
         timeout=1200,
     )
     command(["docker", "pull", "--platform", "linux/amd64", IMAGES["baseline"]], timeout=300)
-    report["images"] = {
-        role: {"reference": reference, "config_id": inspect_image(reference)["Id"]}
-        for role, reference in IMAGES.items()
-    }
+    report["images"] = node_images()
     if materials(root) != source or file_hash(archive) != PINS["archive_sha256"]:
         raise Rejected("node_candidate_materials_changed")
     report.update(status="pass", completed_at=now())

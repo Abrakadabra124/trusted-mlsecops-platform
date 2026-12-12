@@ -489,6 +489,9 @@ def audit(root, include_candidates=False, runtime_state=None, include_node_candi
                     raise
                 command(["docker", "pull", "--platform", "linux/amd64", reference], timeout=300)
                 details = inspect_image(reference)
+            node_target = node_build is not None and role == "system"
+            if node_target and details["Id"] != expected_configs[name]:
+                raise Rejected("image_audit_runtime_config_mismatch")
             if role == "system" and expected_configs[name] is None and details["Id"] != reference:
                 raise Rejected("image_audit_runtime_image_mismatch")
             if (
@@ -545,6 +548,8 @@ def audit(root, include_candidates=False, runtime_state=None, include_node_candi
             )
             if exit_code:
                 raise Rejected("image_audit_sbom_failed")
+            if node_target and file_hash(archive) != component["archive_digest"]:
+                raise Rejected("image_audit_node_archive_changed")
             sbom = decode(bounded_read(path, LIMIT), LIMIT)
             if role == "system":
                 component["observed_reference"] = reference

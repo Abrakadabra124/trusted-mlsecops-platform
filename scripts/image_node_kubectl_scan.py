@@ -63,9 +63,9 @@ def raw_report(path):
     return decode(bounded_read(path, audit.LIMIT), audit.LIMIT)
 
 
-def assess_original(raw, code, by_id):
+def assess_original(raw, code, by_id, expected_database=DATABASE):
     inv.need(
-        database(raw, datetime.now(UTC)) == DATABASE
+        database(raw, datetime.now(UTC)) == expected_database
         and raw["source"] == {"type": "directory", "target": "/input"}
         and raw.get("ignoredMatches", []) == []
         and raw.get("alertsByPackage", []) == []
