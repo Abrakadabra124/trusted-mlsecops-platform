@@ -495,7 +495,7 @@ class EtcdPublicationTests(PublicationContractCases, unittest.TestCase):
     module = etcd_publication
     pub = etcd_publication.PUBLISHER
     asset = "etcd-qualified-1234-1"
-    tag_prefix = "3.6.17-xcrypto-v0.59.0-r1-"
+    tag_prefix = "3.6.17-go1.26.12-xnet0.64.0-r1-"
     public_required = False
 
     @staticmethod
@@ -503,7 +503,7 @@ class EtcdPublicationTests(PublicationContractCases, unittest.TestCase):
         labels = {
             "org.opencontainers.image.source": "https://github.com/" + shared.REPOSITORY,
             "org.opencontainers.image.version": "3.6.17",
-            "org.trusted-mlsecops-platform.etcd.patch": "x-crypto-v0.59.0-r1",
+            "org.trusted-mlsecops-platform.etcd.patch": "go1.26.12-x-net-v0.64.0-r1",
             "org.trusted-mlsecops-platform.etcd.upstream-revision": "0689586e360e2c6b46f95ad5634c25d5fa1683db",
         }
         return {"Labels": labels}
@@ -511,14 +511,14 @@ class EtcdPublicationTests(PublicationContractCases, unittest.TestCase):
     def test_pinned_etcd_profile_and_labels(self):
         self.assertEqual(
             etcd_publication.EtcdPublisher.EXPECTED_SOURCE,
-            "13ef78c65cf212706b1bbb4495a33ef6437d1fc2",
+            "0b36b28797852de1662e0a8d5847f7ad29c9f27d",
         )
         self.assertEqual(
             self.pub.WORKFLOW_SHA256,
-            "d17df170a0e8f7e39b8444c0bb4b5b4a04082355e25904be403ec55441e6ec6e",
+            "8200f016ac5c5a4836c249ab507af13fabb437e0984fe5b7f94180f53c2ee7a2",
         )
         self.assertEqual(
-            self.pub.RECIPE, "2c2ef58b4f8eeb484d24c0bb1d55b91d9d26fd2e49a1185153bbe8511a2f5f2d"
+            self.pub.RECIPE, "031b7a737b8437b56b68a5a0d986c2d9ea111e84fe899427eed3fed70dabb6b3"
         )
         self.assertEqual(self.pub.JOB_NAME, "qualify")
         labels = self.image_config()["Labels"]
