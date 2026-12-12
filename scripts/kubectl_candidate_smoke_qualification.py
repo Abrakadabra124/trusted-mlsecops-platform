@@ -25,7 +25,7 @@ CLIENT = ["version", "--client", "-o", "json"]
 
 class CandidateSmoke(unittest.TestCase):
     def setUp(self):
-        self.run = self.enterContext(patch.object(subprocess, "run", side_effect=self.respond))
+        self.process = self.enterContext(patch.object(subprocess, "run", side_effect=self.respond))
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.binary = self.state / "candidate"
         self.stock = self.state / "kubectl"
@@ -85,6 +85,7 @@ class CandidateSmoke(unittest.TestCase):
         )
         self.calls = []
         self.override = {}
+        self.missing = {}
 
     def check(self, **pins):
         return probe.smoke(self.state, self.binary, **(self.pins | pins))
@@ -100,9 +101,12 @@ class CandidateSmoke(unittest.TestCase):
         self.assertLessEqual(kwargs["timeout"], 60)
         if not stock:
             self.assertTrue(Path(exe).is_absolute())
+            self.assertNotEqual(Path(exe), self.binary)
             self.assertEqual(Path(exe).read_bytes(), self.content)
             self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-            self.assertFalse({"GITHUB_TOKEN", "KUBECONFIG", "PATH"} & kwargs["env"].keys())
+            self.assertEqual(
+                kwargs["env"], {"HOME": str(Path(exe).parent), "KUBECTL_KUBERC": "false"}
+            )
         key = stock, tuple(args)
         if key in self.override:
             return self.override[key]
@@ -120,13 +124,17 @@ class CandidateSmoke(unittest.TestCase):
             self.assertEqual(args[3:], SERVICE[3:])
             self.assertRegex(args[2], r"^kubectl-smoke-[a-z0-9-]+$")
             error = f'Error from server (NotFound): services "{args[2]}" not found\n'
-            return self.override.get(
-                "missing", subprocess.CompletedProcess(argv, 1, b"", error.encode())
-            )
-        return subprocess.CompletedProcess(argv, 0, canonical(data | {"private": CANARY}), b"")
+            fields = dict(returncode=1, stdout=b"", stderr=error.encode())
+            return subprocess.CompletedProcess(argv, **(fields | self.missing))
+        return subprocess.CompletedProcess(argv, 0, canonical(data), b"")
 
     def test_refuse_local_self_hosted_root_and_wrong_platform_before_access(self):
-        for key, value in (("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted")):
+        for key, value in (
+            ("GITHUB_ACTIONS", "false"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_OS", "Windows"),
+            ("RUNNER_ARCH", "ARM64"),
+        ):
             with (
                 self.subTest(key=key),
                 patch.dict(os.environ, {key: value}),
@@ -146,7 +154,7 @@ class CandidateSmoke(unittest.TestCase):
             ):
                 self.check()
         self.which.assert_not_called()
-        self.run.assert_not_called()
+        self.process.assert_not_called()
 
     def test_wrong_bytes_invalid_pins_or_substituted_stock_never_run(self):
         for change in (
@@ -164,13 +172,20 @@ class CandidateSmoke(unittest.TestCase):
         self.binary.write_bytes(b"changed")
         with self.assertRaises(Rejected):
             self.check()
-        self.run.assert_not_called()
+        self.process.assert_not_called()
+
+    def test_digest_alone_cannot_authorize_foreign_architecture_or_stock(self):
+        for content in (self.stock.read_bytes(), self.content.replace(b"\x3e", b"\xb7"), b"script"):
+            self.binary.write_bytes(content)
+            with self.subTest(content=content), self.assertRaises(Rejected):
+                self.check(sha256=digest(content))
+        self.process.assert_not_called()
 
     def test_unowned_or_replaced_cluster_and_missing_config_stop_candidate(self):
         write_json(self.state / "cluster.json", self.marker | {"workspace_id": "foreign"})
         with self.assertRaises(Rejected):
             self.check()
-        self.run.assert_not_called()
+        self.process.assert_not_called()
         write_json(self.state / "cluster.json", self.marker | {"namespace_uid": "changed"})
         with self.assertRaises(Rejected):
             self.check()
@@ -215,7 +230,17 @@ class CandidateSmoke(unittest.TestCase):
                     (False, tuple(args)): subprocess.CompletedProcess([], 0, canonical(data), b"")
                 }
                 self.check()
-        self.override = {}
+
+    def test_invalid_responses_are_rejected_even_when_both_clients_agree(self):
+        for version in (None, CANARY, {"token": CANARY}):
+            write_json(self.state / "cluster.json", self.marker | {"server_version": version})
+            with (
+                self.subTest(version=version),
+                patch.dict(self.server, gitVersion=version),
+                self.assertRaises(Rejected),
+            ):
+                self.check()
+        write_json(self.state / "cluster.json", self.marker)
         for doc, key, value in (
             (self.server, "gitVersion", "v1.36.5"),
             (self.svc, "kind", "Secret"),
@@ -226,16 +251,17 @@ class CandidateSmoke(unittest.TestCase):
                 self.check()
 
     def test_unrelated_failures_cannot_satisfy_missing_service(self):
-        for code, error in (
-            (0, b""),
-            (1, b"Forbidden"),
-            (1, b"timeout"),
-            (1, b"NotFound"),
-            (1, b'Error from server (NotFound): services "other" not found'),
-            (2, b"NotFound"),
+        for change in (
+            dict(returncode=0),
+            dict(returncode=2),
+            dict(stdout=CANARY.encode()),
+            dict(stderr=b"Forbidden"),
+            dict(stderr=b"timeout"),
+            dict(stderr=b"NotFound"),
+            dict(stderr=b'Error from server (NotFound): services "other" not found'),
         ):
-            with self.subTest(code=code, error=error), self.assertRaises(Rejected):
-                self.override["missing"] = subprocess.CompletedProcess([], code, b"", error)
+            with self.subTest(change=change), self.assertRaisesRegex(Rejected, "missing_service"):
+                self.missing = change
                 self.check()
 
     def test_bad_output_timeouts_and_diagnostics_do_not_escape(self):
@@ -257,19 +283,23 @@ class CandidateSmoke(unittest.TestCase):
                     self.check()
                 self.assertNotIn(CANARY, str(caught.exception))
             for exc in (OSError(CANARY), subprocess.TimeoutExpired(CANARY, 1)):
-                self.run.side_effect = exc
+                self.process.side_effect = exc
                 with self.assertRaises(Rejected) as caught:
                     self.check()
                 self.assertNotIn(CANARY, str(caught.exception))
         self.assertEqual(log.getvalue(), "")
 
     def test_read_only_probe_and_custom_build_have_only_public_evidence(self):
-        for version in (VERSION, "lab-rebuild.7+custom"):
+        self.svc["metadata"]["annotations"] = {"private": CANARY}
+        self.client["private"] = CANARY
+        for version in (VERSION, "lab-rebuild.7+custom", "v0.0.0-master+$Format:%H$"):
             self.calls.clear()
             self.client["gitVersion"] = version
-            result = self.check(version=version)
+            self.content += version.encode()
+            self.binary.write_bytes(self.content)
+            result = self.check(version=version, sha256=digest(self.content))
             self.assertEqual(result["status"], "pass")
-            self.assertEqual(result["sha256"], self.pins["sha256"])
+            self.assertEqual(result["sha256"], digest(self.content))
             self.assertEqual(result["version"], version)
             self.assertEqual(result["revision"], REVISION)
             self.assertEqual(result["missing_service"], "NotFound")

@@ -51,12 +51,14 @@ def _read(result):
 
 
 def _compare(state, executable, marker, version, revision):
+    config = (state / "kubeconfig").resolve(strict=True)
+
     def candidate(*args):
         return subprocess.run(
             [
                 str(executable),
                 "--kubeconfig",
-                str((state / "kubeconfig").resolve(strict=True)),
+                str(config),
                 "--context",
                 cluster.CONTEXT,
                 "--request-timeout=10s",
@@ -80,7 +82,8 @@ def _compare(state, executable, marker, version, revision):
     api = ["get", "--raw=/version"]
     server = _read(cluster.kubectl(state, api))
     _require(
-        server["gitVersion"] == marker["server_version"]
+        re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[+-][A-Za-z0-9.+-]{1,64})?", server["gitVersion"])
+        and server["gitVersion"] == marker["server_version"]
         and re.fullmatch(r"[a-f0-9]{40}", server["gitCommit"])
         and _read(candidate(*api)) == server,
         "server_identity",
@@ -108,6 +111,8 @@ def smoke(state: Path, binary: Path, *, sha256: str, version: str, revision: str
         _require(
             os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("RUNNER_OS") == "Linux"
+            and os.environ.get("RUNNER_ARCH") == "X64"
             and platform.system() == "Linux"
             and platform.machine() == "x86_64"
             and platform.freedesktop_os_release()["ID"] == "ubuntu"
@@ -115,8 +120,7 @@ def smoke(state: Path, binary: Path, *, sha256: str, version: str, revision: str
             "runner",
         )
         _require(
-            re.fullmatch(r"[a-f0-9]{40}", revision)
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", version),
+            re.fullmatch(r"[a-f0-9]{40}", revision) and re.fullmatch(r"[!-~]{1,128}", version),
             "pins",
         )
         content = bounded_read(binary, LIMIT)
