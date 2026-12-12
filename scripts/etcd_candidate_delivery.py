@@ -7,11 +7,12 @@ import subprocess
 from pathlib import Path
 
 from mlsecops.contracts import Rejected, canonical, decode, digest
+from scripts.etcd_candidate_checks import verify_binaries
 from scripts.image_archive import identity
 
 RECIPE = "images/candidates/etcd/Dockerfile"
 REPOSITORY = "Abrakadabra124/trusted-mlsecops-platform"
-DELIVERY_REF = "refs/heads/qualify/r1-etcd-delivery"
+DELIVERY_REF = "refs/heads/qualify/r1-etcd-dec12"
 
 
 def prepare(work, env):
@@ -26,6 +27,7 @@ def prepare(work, env):
     ):
         raise Rejected("invalid_delivery_run")
 
+    verify_binaries(work)
     recipe = subprocess.check_output(
         ["git", "-C", str(work / "source"), "cat-file", "blob", f"{revision}:{RECIPE}"]
     )

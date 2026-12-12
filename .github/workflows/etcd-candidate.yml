@@ -1,13 +1,15 @@
-name: Qualify the etcd 3.6.17 x/crypto candidate
+name: Qualify the etcd 3.6.17 Go 1.26.12 and x/net candidate
 on:
   workflow_dispatch:
   push:
-    branches: [qualify/r1-etcd-crypto-candidate, qualify/r1-etcd-delivery]
+    branches: [qualify/r1-etcd-dec12]
     paths:
       - .github/workflows/etcd-candidate.yml
       - images/candidates/etcd/Dockerfile
       - scripts/etcd_candidate_adoption.py
       - scripts/etcd_candidate_adoption_qualification.py
+      - scripts/etcd_candidate_checks.py
+      - scripts/etcd_candidate_checks_qualification.py
       - scripts/etcd_candidate_delivery.py
       - scripts/etcd_candidate_delivery_qualification.py
 permissions: {}
@@ -22,7 +24,7 @@ jobs:
     env:
       DOCKER_BUILDKIT: "1"
       BASELINE: registry.k8s.io/etcd@sha256:3ced7fbdc4cadcec31ab34a7513bc97be2b70db923e7154e2d88a980016b5e8b
-      READER: docker.io/library/golang@sha256:79ecd0a7157c7a4cf3b281ced8465350591bf54fedab540e75374a003e1fde7e
+      READER: docker.io/library/golang@sha256:e3f6547f673c938b5f12db74f18a76c619f4c424cdd2939a56fd8b49d18e169c
       # Same scanner images as scripts/image_audit.py.
       SYFT: anchore/syft:v1.54.1@sha256:3eb5379ba7b409c3f4069b686110527af0c47df993fa5c10d13e7cf34f49b1aa
       GRYPE: anchore/grype:v0.120.1@sha256:7bb1480f73d9a23b8e6137669c9b780389492778dc2da5c818d0add7e828ed45
@@ -46,7 +48,7 @@ jobs:
           recipe=images/candidates/etcd/Dockerfile
           git -C source cat-file blob "$GITHUB_SHA:$recipe" > context/Dockerfile
           cmp "source/$recipe" context/Dockerfile
-          echo '2c2ef58b4f8eeb484d24c0bb1d55b91d9d26fd2e49a1185153bbe8511a2f5f2d  context/Dockerfile' | sha256sum -c -
+          echo '031b7a737b8437b56b68a5a0d986c2d9ea111e84fe899427eed3fed70dabb6b3  context/Dockerfile' | sha256sum -c -
           pin=$(sha256sum context/Dockerfile)
           printf 'recipe_sha256=%s\n' "${pin%% *}" >> "$GITHUB_OUTPUT"
           docker pull --platform linux/amd64 "$READER"
@@ -67,7 +69,7 @@ jobs:
             id=$(docker image inspect -f '{{.Id}}' "local/etcd-qualification:$build")
             echo "$id" > "$build/id"
             test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$id")" = linux/amd64
-            test "$(docker image inspect -f '{{index .Config.Labels "org.trusted-mlsecops-platform.etcd.patch"}}' "$id")" = x-crypto-v0.59.0-r1
+            test "$(docker image inspect -f '{{index .Config.Labels "org.trusted-mlsecops-platform.etcd.patch"}}' "$id")" = go1.26.12-x-net-v0.64.0-r1
             container=$(docker create --network none "$id")
             for name in etcd etcdctl etcdutl; do
               docker cp "$container:/usr/local/bin/$name" "$build/$name"
@@ -81,11 +83,11 @@ jobs:
           diff -u first/sha256 second/sha256
           diff -u first/buildinfo second/buildinfo
           # Canonical dep and replacement rows include module version and Go h1.
-          # Expected hashes use the upstream ELF inventories plus the x/crypto, sys and text updates.
+          # Expected hashes use the upstream ELF inventories plus the x/net, crypto, sys and text updates.
           for name in etcd etcdctl etcdutl; do
             awk -v header="/elf/$name:" '/^\/elf\// {selected=($1==header)} selected' \
               first/buildinfo > "first/$name.info"
-            grep -Fx "/elf/$name: go1.26.11" "first/$name.info"
+            grep -Fx "/elf/$name: go1.26.12" "first/$name.info"
             module="$name"
             if [[ "$name" = etcd ]]; then module=server; fi
             grep -Fx $'\tpath\tgo.etcd.io/etcd/'"$module/v3" "first/$name.info"
@@ -94,17 +96,24 @@ jobs:
             grep -Fx $'\tbuild\tvcs.revision=0689586e360e2c6b46f95ad5634c25d5fa1683db' "first/$name.info"
             grep -Fx $'\tbuild\tvcs.modified=true' "first/$name.info"
             awk '$1=="dep" || $1=="=>" {print $1, $2, $3, $4}' "first/$name.info" > "first/$name.graph"
+            grep -Fx 'dep golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=' "first/$name.graph"
             case "$name" in
               etcd|etcdutl)
-                grep -Fx 'dep golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=' "first/$name.graph" ;;
+                grep -Fx 'dep golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=' "first/$name.graph" ;;
               etcdctl)
                 if grep -Fq 'dep golang.org/x/crypto ' "first/$name.graph"; then exit 1; fi ;;
             esac
           done
+          # Measurements only. A separate review must pin the three ELF hashes in source.
+          {
+            echo '### etcd SHA-256 measurements (not approval)'
+            echo
+            sha256sum context/Dockerfile first/{etcd,etcdctl,etcdutl}{,.info,.graph} | tee /dev/stderr | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
           sha256sum -c <<'LOCK'
-          bc8b2f9d68efa35a9c5c48cb46e1f454988f2b94cf85fe5ec96ea9a7abb59327  first/etcd.graph
-          21ba09501b771b6843f65c8a146b7a74f919318e482584a48a30e84f0c4aff91  first/etcdctl.graph
-          50541f960943d7f5f00c9a5f2fb69b28920eeae9a5ac9608b9aface9775494f7  first/etcdutl.graph
+          c5c8a8a199bd7e85f82b152b9865644499242b4b5bffbf04a57c1ee5252f9eae  first/etcd.graph
+          abc53facbf99bc1949fc5589d7d9eb2c1fc1353bda726e486be0addb0c1c1d7e  first/etcdctl.graph
+          f9befc06e4e8afb6138efffdc4fb1ea4d62bf7d699ec77c60f3cb08f234bef81  first/etcdutl.graph
           LOCK
 
       - name: Scan both Docker archives and the three extracted candidate executables
@@ -156,6 +165,14 @@ jobs:
           done
           db_hashes > db.after
           cmp db.before db.after
+
+      - name: Check original scan reports and require reviewed binaries before execution
+        id: checks
+        working-directory: ${{ runner.temp }}/etcd-qualification/source
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.etcd_candidate_checks_qualification scripts.etcd_candidate_delivery_qualification
+          python3 -m scripts.etcd_candidate_checks
 
       - name: Check native versions and run a disposable single-member server
         run: |
@@ -215,78 +232,6 @@ jobs:
           cleanup
           trap - EXIT
 
-      - name: Apply the candidate gates to the unmodified reports
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/etcd-qualification/scans"
-          python3 - <<'PY'
-          import json
-          from datetime import UTC, datetime, timedelta
-          from pathlib import Path
-
-          def load(name):
-              return json.loads(Path(name).read_bytes())
-
-          def check(ok, message):
-              if not ok:
-                  raise SystemExit(message)
-
-          def paths(packages, module, version):
-              rows = [p for p in packages if p["type"] == "go-module" and p["name"] == module]
-              check(all(p["version"] == version for p in rows), f"unexpected {module} version")
-              return {loc["path"] for p in rows for loc in p["locations"]}
-
-          names = {"etcd", "etcdctl", "etcdutl"}
-          linked = {"etcd", "etcdutl"}
-          expected_paths = {"/usr/local/bin/" + name for name in linked}
-          advisory = "GO-2026-5932"
-          database = None
-          for item in ("baseline", "candidate", "etcd", "etcdctl", "etcdutl"):
-              sbom = load(f"{item}.sbom.json")
-              report = load(f"{item}.grype.json")
-              packages = sbom["artifacts"]
-              check(packages and sbom["descriptor"]["version"] == "1.54.1", f"{item}: Syft inventory")
-              check(report["descriptor"]["version"] == "0.120.1", f"{item}: Grype version")
-              db = report["descriptor"]["db"]["status"]
-              age = datetime.now(UTC) - datetime.fromisoformat(db["built"].replace("Z", "+00:00"))
-              check(db["valid"] is True and not db.get("error") and timedelta() <= age <= timedelta(hours=120),
-                    f"{item}: unusable DB")
-              fingerprint = (db["schemaVersion"], db["built"])
-              if database is None:
-                  database = fingerprint
-              check(database == fingerprint, f"{item}: DB changed")
-              check(not report.get("ignoredMatches") and not report.get("alertsByPackage"), f"{item}: incomplete scan")
-              by_id = {p["id"]: p for p in packages}
-              target_paths = set()
-              for match in report["matches"]:
-                  art = match["artifact"]
-                  package = by_id[art["id"]]
-                  check(all(art[k] == package[k] for k in ("type", "name", "version")), f"{item}: SBOM mismatch")
-                  vuln = match["vulnerability"]
-                  ids = {vuln["id"], *(v["id"] for v in match.get("relatedVulnerabilities", []))}
-                  if advisory in ids:
-                      check(item == "baseline" and art["name"] == "golang.org/x/crypto", f"{item}: {advisory}")
-                      target_paths.update(loc["path"] for loc in package["locations"])
-                  if item != "baseline":
-                      check(vuln["severity"] in {"Negligible", "Low", "Medium"}, f"{item}: {vuln['id']} {vuln['severity']}")
-              version = "v0.58.0" if item == "baseline" else "v0.59.0"
-              crypto = paths(packages, "golang.org/x/crypto", version)
-              net = paths(packages, "golang.org/x/net", "v0.62.0")
-              check(not any(p["name"].startswith("golang.org/x/crypto/openpgp") for p in packages),
-                    f"{item}: separate OpenPGP module")
-              if item in {"baseline", "candidate"}:
-                  image_id = Path(f"{item}.id").read_text().strip()
-                  check(sbom["source"]["metadata"]["imageID"] == report["source"]["target"]["imageID"] == image_id,
-                        f"{item}: scanned image differs")
-                  check(crypto == expected_paths and net == {"/usr/local/bin/" + n for n in names}, f"{item}: ELF coverage")
-                  if item == "baseline":
-                      check(target_paths == expected_paths, "baseline did not reproduce both original findings")
-              else:
-                  check(sbom["source"]["type"] == "file" and net and bool(crypto) == (item in linked),
-                        f"{item}: extracted ELF coverage")
-          print("Candidate qualified on the disposable host. The deployed baseline has its own audit.")
-          PY
-
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: "0.12.23"
@@ -323,8 +268,9 @@ jobs:
         id: delivery
         if: >-
           success() && github.repository == 'Abrakadabra124/trusted-mlsecops-platform' &&
-          github.ref == 'refs/heads/qualify/r1-etcd-delivery' &&
-          steps.adoption.outcome == 'success' && steps.cleanup.outcome == 'success'
+          github.ref == 'refs/heads/qualify/r1-etcd-dec12' &&
+          steps.checks.outcome == 'success' && steps.adoption.outcome == 'success' &&
+          steps.cleanup.outcome == 'success'
         working-directory: ${{ runner.temp }}/etcd-qualification/source
         env:
           ETCD_RECIPE_SHA256: ${{ steps.build.outputs.recipe_sha256 }}
