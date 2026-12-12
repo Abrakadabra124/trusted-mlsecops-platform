@@ -116,3 +116,31 @@ checkout на Ubuntu 24.04 прошли 462 теста без пропусков
 [GitHub Actions 44789599236](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/44789599236).
 
 Операторская команда проверена на коммите `f7215d6e82d08234d7ab1a58e52ced975b1a6e56`. В чистом checkout Ubuntu 24.04 прошли 534 теста компонентов и 9 тестов workflow. Для модуля команд покрыты 166 из 166 строк и 18 из 18 ветвей. Все приватные сетевые операции в этих тестах используют контролируемое хранилище. [Прогон 44797082254](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/44797082254).
+
+## Проверка двух архивов на опубликованной ревизии
+
+13 декабря 2026 года. На Windows из GitHub получена чистая копия проекта на [коммите `a1b26d4`](https://github.com/Abrakadabra124/trusted-mlsecops-platform/commit/a1b26d46ce5fc64f63ceec157c4482c6b4d03a95) с деревом `9854801e40ab12507a3fd3f5242b5783f2b7c84b`. До старта и после окончания рабочий каталог Git был чист. Использованы ранее подготовленные зависимости, Python 3.12.15 и coverage.py 7.16.2. SHA-256 файла `uv.lock` в проверенной копии равен `e1513e0c90bc5bbd8bb17c13325b957160eeb16d1f15968ed9da70b4c10ba16a`. Установка с нуля в этом прогоне не проверялась.
+
+В этом окружении все 63 теста прошли за 335,689 с. Отчёт покрытия для трёх модулей приведён ниже. Показатели относятся только к этому набору тестов.
+
+| Модуль | Исполненные строки | Проверенные ветви |
+|---|---:|---:|
+|`ci_primary_draft`|98/98|10/10|
+|`ci_primary_handoff`|106/106|6/6|
+|`ci_terminal_primary`|92/92|14/14|
+
+Для повторения в отдельной копии репозитория с подготовленными зависимостями выполните следующие команды. Если в локальной истории нет этого коммита, сначала получите его через `git fetch origin a1b26d46ce5fc64f63ceec157c4482c6b4d03a95`.
+
+```console
+git checkout --detach a1b26d46ce5fc64f63ceec157c4482c6b4d03a95
+git show -s --format="%H %T"
+git status --porcelain
+python -B -W error -m coverage run --branch --source=scripts.ci_primary_draft,scripts.ci_terminal_primary,scripts.ci_primary_handoff -m unittest scripts.ci_primary_draft_qualification scripts.ci_terminal_primary_qualification scripts.ci_primary_handoff_qualification scripts.ci_origin_backup_qualification.TerminalIntegrationTests scripts.ci_campaign_workflow_qualification scripts.ci_campaign_terminal_qualification scripts.ci_primary_carrier_qualification scripts.ci_operator_tip_qualification
+python -m coverage report -m
+python -B -W error scripts/check_docs.py
+git status --porcelain
+```
+
+После удаления исходных каталогов тест восстановил восемь отчётов и прочитал объекты по их хешам. Повтор дал тот же индекс. Подмена ID задания или плана при чтении, потеря объекта и потеря индекса привели к отказу. Проверка не подключалась к приватным релизам GitHub.
+
+На этом же коммите отдельно прошли [три задания M23](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/49041270588/attempts/1). Они проверяют события безопасности. Доступ к приватному хранилищу между заданиями, совместный инфраструктурный запуск и приёмка M18 остаются открытыми.
