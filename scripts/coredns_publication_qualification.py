@@ -151,7 +151,7 @@ class CoreAuthorityTests(unittest.TestCase):
                 "qualify/r1-coredns-kind-candidate",
                 "coredns-dependency-candidate.yml",
             ),
-            (etcd.PUBLISHER, "etcd", "qualify/r1-etcd-delivery", "etcd-candidate.yml"),
+            (etcd.PUBLISHER, "etcd", "qualify/r1-etcd-dec12", "etcd-candidate.yml"),
         ):
             package = f"abrakadabra124/trusted-mlsecops-platform/{name}"
             self.assertEqual(pub.REGISTRY, "ghcr.io/" + package)

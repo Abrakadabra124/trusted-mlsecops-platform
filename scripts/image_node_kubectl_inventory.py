@@ -88,7 +88,7 @@ def build_info(text):
     return verify_build(text, "go1.26.5", "v1.36.4", REVISION, ROWS_SHA)
 
 
-def verify_build(text, toolchain, version_pin, revision, rows_sha):
+def verify_build(text, toolchain, version_pin, revision, rows_sha, *, patched=False):
     lines = text.splitlines()
     need(lines and lines[0].endswith(": " + toolchain), "toolchain")
     versions = {"stdlib": toolchain}
@@ -114,7 +114,14 @@ def verify_build(text, toolchain, version_pin, revision, rows_sha):
     need(
         paths == ["k8s.io/kubernetes/cmd/kubectl"]
         and mains == [("k8s.io/kubernetes", version_pin)]
-        and all(settings.get(k) == v for k, v in {**SETTINGS, "vcs.revision": revision}.items()),
+        and all(
+            settings.get(k) == v
+            for k, v in {
+                **SETTINGS,
+                "vcs.revision": revision,
+                "vcs.modified": "true" if patched else "false",
+            }.items()
+        ),
         "source_identity",
     )
     rows = sorted((row(k, v) for k, v in versions.items()), key=canonical)
