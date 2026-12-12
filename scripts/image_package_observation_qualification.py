@@ -34,18 +34,18 @@ def local_path_observation():
     }
 
 
-# Version delta measured by the two-image qualification at a008a2e, run 45024790177.
+# Version delta measured by the two-image qualification at 639c4c1, run 49013755781.
 _REBUILD_VERSIONS = {
     "github.com/coredns/coredns": "v1.15.0+dirty",
     "github.com/klauspost/compress": "v1.20.2",
-    "golang.org/x/crypto": "v0.59.0",
+    "golang.org/x/crypto": "v0.60.0",
     "golang.org/x/mod": "v0.42.0",
-    "golang.org/x/net": "v0.62.0",
+    "golang.org/x/net": "v0.64.0",
     "golang.org/x/sync": "v0.25.0",
     "golang.org/x/sys": "v0.50.0",
     "golang.org/x/term": "v0.48.0",
     "golang.org/x/text": "v0.44.0",
-    "stdlib": "go1.27.4",
+    "stdlib": "go1.27.5",
 }
 
 
@@ -303,6 +303,15 @@ class PackageObservationTests(unittest.TestCase):
         profile = contract.coredns_coverage_profile
         self.assertEqual(profile(obs, pin.reference), contract.PUBLISHED_COREDNS_PROFILE)
         self.assertEqual(profile(coredns_observation(), contract.COREDNS_REFERENCE), "coredns")
+        for name, old_version in (
+            ("stdlib", "go1.27.4"),
+            ("golang.org/x/net", "v0.62.0"),
+            ("golang.org/x/crypto", "v0.59.0"),
+        ):
+            previous = copy.deepcopy(obs)
+            next(p for p in previous["packages"] if p["name"] == name)["version"] = old_version
+            with self.subTest(stale=name):
+                self.assertIsNone(profile(previous, pin.reference))
         for ref in (
             pin.reference.replace("ghcr.io", "mirror"),
             pin.reference.replace("/coredns@", "/other@"),
@@ -315,7 +324,10 @@ class PackageObservationTests(unittest.TestCase):
                 self.assertIsNone(profile(obs, ref))
         for change in (
             lambda o: o.update(image_id=contract.COREDNS_CONFIG),
-            # The earlier unpublished build in 45024790177 had identical normalized rows.
+            # A previous release cannot inherit the new package coverage.
+            lambda o: o.update(
+                image_id="sha256:d2c1556be74ac5be00316f062c317b9a964cc5da83d7d1141b2ce5b9083ca7f6"
+            ),
             lambda o: o.update(
                 image_id="sha256:a8426fd4b9b65a0aa360d299954cac8a044d0ea5138970c84f4c2e757cbce3b5"
             ),
