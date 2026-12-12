@@ -1,0 +1,58 @@
+name: Build a source-bound kubectl candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rebuild:
+    if: github.repository == 'Abrakadabra124/trusted-mlsecops-platform' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: "0.12.23"
+          python-version: "3.12.15"
+          enable-cache: false
+      - name: Require clean source and offline contracts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          uv sync --locked --no-build
+          uv run --locked ruff check scripts/kubectl*.py scripts/image_node_kubectl_*.py
+          uv run --locked ruff format --check scripts/kubectl*.py scripts/image_node_kubectl_*.py
+          uv run --locked python -B -W error -m unittest scripts.kubectl_candidate_smoke_qualification scripts.kubectl_pair_qualification scripts.image_node_kubectl_qualification scripts.kubectl_rebuild_qualification
+      - name: Prepare the disposable workspace
+        run: |
+          uv run --locked python -m mlsecops bootstrap
+          uv run --locked python scripts/install_ci_tools.py
+          echo "$GITHUB_WORKSPACE/.runtime/bin" >> "$GITHUB_PATH"
+      - name: Require an unused cluster name
+        id: vacant
+        run: |
+          set -euo pipefail
+          clusters=$(kind get clusters)
+          if grep -Fxq trusted-mlsecops <<<"$clusters"; then exit 1; fi
+          nodes=$(docker ps -aq --filter label=io.x-k8s.kind.cluster=trusted-mlsecops)
+          test -z "$nodes"
+      - name: Bootstrap the pinned cluster
+        run: uv run --locked python -m mlsecops.cluster bootstrap
+      - name: Rebuild and compare three clients against one API and scanner database
+        run: uv run --locked python -B -m scripts.kubectl_rebuild
+      - name: Remove the disposable cluster and verify absence
+        if: ${{ always() && steps.vacant.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          if test -f .runtime/cluster.json; then
+            uv run --locked python -m mlsecops.cluster status
+          fi
+          kind delete cluster --name trusted-mlsecops --kubeconfig .runtime/kubeconfig
+          clusters=$(kind get clusters)
+          if grep -Fxq trusted-mlsecops <<<"$clusters"; then exit 1; fi
+          nodes=$(docker ps -aq --filter label=io.x-k8s.kind.cluster=trusted-mlsecops)
+          test -z "$nodes"
+          echo kubectl_rebuild_cluster_absent=pass
