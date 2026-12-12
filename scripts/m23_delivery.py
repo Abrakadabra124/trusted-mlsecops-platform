@@ -245,9 +245,37 @@ def authority(root, state, env):
         name: read_pinned(safe_child(state, "M23-retired-serving/kubernetes-security/" + name), pin)
         for name, pin in record["owner_files"].items()
     }
+    directory = safe_child(state, "kubernetes-security")
+    if not directory.exists():
+        # A refusal before the next serving phase can leave no later owner.
+        # Restore only this exact absence, never treat a partial owner as absent.
+        print("M23 offline owner: no later directory", file=sys.stderr)
+        directory.mkdir(mode=0o700)
+        try:
+            for name, raw in originals.items():
+                target = safe_child(directory, name)
+                atomic_write(target, raw)
+                same(digest(bounded_read(target)), digest(raw))
+            yield
+        finally:
+            try:
+                for name, raw in originals.items():
+                    target = safe_child(directory, name)
+                    if target.exists():
+                        same(digest(bounded_read(target)), digest(raw))
+                        target.unlink()
+                materials = safe_child(directory, "materials")
+                if materials.exists():
+                    materials.rmdir()
+                directory.rmdir()
+            except (OSError, Rejected):
+                raise Rejected("M23_delivery_owner_restore") from None
+            same(shared_serving_receipt.offline_pin(state), offline)
+        return
     current = {
         name: bounded_read(safe_child(state, "kubernetes-security/" + name)) for name in OWNER_FILES
     }
+    print("M23 offline owner: preserve later files", file=sys.stderr)
     try:
         for name, raw in originals.items():
             atomic_write(safe_child(state, "kubernetes-security/" + name), raw)

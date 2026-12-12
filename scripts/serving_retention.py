@@ -20,6 +20,7 @@ from scripts.controller_delivery import intake_gates
 FREEZE = "evidence/M18-frozen-inputs.json"
 RECEIPT = "evidence/serving-retention-private.json"
 PHASES = ("M23", "M13", "M14", "M15", "M11-M12")
+MINIMUM_SECONDS = 600
 # Exact output of m23_delivery.gates("M11-M12"). The sidecar must be integrated
 # before using this workflow; a legacy 17-gate receipt is deliberately rejected.
 PARENT_GATES = tuple(sorted((*intake_gates("M11-M12"), "M23")))
@@ -33,7 +34,7 @@ CANDIDATE = (
 )
 
 
-def window(values, clock, minimum=600):
+def window(values, clock, minimum=MINIMUM_SECONDS):
     """Reserve the existing maximum qualification window, without changing expiry."""
     current = math.ceil(time.time()) if clock is None else clock
     issued, expires = values["proposal_issued_at"], values["proposal_expires_at"]
@@ -94,7 +95,14 @@ def preflight(root, state, pin, revision, phase, *, clock=None):
     delivery.require(phase in PHASES)
     receipt, values = load(root, state, pin, revision)
     live_source(state, receipt["source_sql"])
-    current = window(values, clock)
+    observed = math.ceil(time.time()) if clock is None else clock
+    if type(observed) is int and values["proposal_expires_at"] - observed < MINIMUM_SECONDS:
+        remaining = max(0, values["proposal_expires_at"] - observed)
+        print(
+            f"proposal_window_refused remaining_seconds={remaining} required_seconds={MINIMUM_SECONDS}",
+            file=sys.stderr,
+        )
+    current = window(values, observed)
     return dict(
         phase=phase,
         proposal_reference=values["proposal_reference"],

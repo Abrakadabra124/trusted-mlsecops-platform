@@ -494,6 +494,68 @@ class DeliveryContracts(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.receipt()
 
+    def test_no_late_owner_after_early_refusal_leaves_no_temporary_owner(self):
+        self.make_receipt()
+        directory = self.state / "kubernetes-security"
+        directory.rename(self.state / "unrelated-fixture")
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+
+                def verify(root, state):
+                    for name in delivery.OWNER_FILES:
+                        self.assertEqual(
+                            delivery.decode((directory / name).read_bytes()), {"M23": name}
+                        )
+                    if fail:
+                        raise Rejected("invalid_signature")
+                    return self.replayed
+
+                self.replay.side_effect = verify
+                if fail:
+                    with self.assertRaisesRegex(Rejected, "invalid_signature"):
+                        self.receipt()
+                else:
+                    self.receipt()
+                self.assertFalse(directory.exists())
+        self.cleanup_check.side_effect = Rejected("cluster_still_running")
+        with self.assertRaises(Rejected):
+            self.receipt()
+        self.assertFalse(directory.exists())
+
+    def test_partial_late_owner_is_not_treated_as_an_absent_owner(self):
+        self.make_receipt()
+        directory = self.state / "kubernetes-security"
+        (directory / delivery.OWNER_FILES[0]).unlink()
+        with self.assertRaises((OSError, Rejected)):
+            self.receipt()
+        self.replay.assert_not_called()
+        self.assertFalse((directory / delivery.OWNER_FILES[0]).exists())
+        for name in delivery.OWNER_FILES[1:]:
+            self.assertEqual(delivery.decode((directory / name).read_bytes()), {"late": name})
+
+    def test_absent_owner_write_failure_and_unowned_files_fail_closed(self):
+        self.make_receipt()
+        directory = self.state / "kubernetes-security"
+        directory.rename(self.state / "unrelated-fixture")
+        with (
+            patch.object(delivery, "atomic_write", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.receipt()
+        self.assertFalse(directory.exists())
+        self.replay.assert_not_called()
+
+        def extra(root, state):
+            (directory / "unrelated").write_bytes(b"leave intact")
+            return self.replayed
+
+        self.replay.side_effect = extra
+        with self.assertRaisesRegex(Rejected, "M23_delivery_owner_restore"):
+            self.receipt()
+        self.assertEqual((directory / "unrelated").read_bytes(), b"leave intact")
+        for name in delivery.OWNER_FILES:
+            self.assertFalse((directory / name).exists())
+
     def test_owner_file_substitution_rejected_before_swap(self):
         self.make_receipt()
         retired = self.state / "M23-retired-serving/kubernetes-security/resources.json"

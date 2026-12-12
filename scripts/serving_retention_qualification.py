@@ -5,7 +5,7 @@ import io
 import os
 import runpy
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from unittest.mock import patch
 
@@ -136,6 +136,30 @@ class RetentionTests(unittest.TestCase):
                 )
         with self.assertRaises(Rejected):
             retention.preflight(self.root, self.state, pin, self.revision, "M22", clock=self.clock)
+
+    def test_refusal_exposes_only_the_remaining_time_without_renewal(self):
+        pin = self.capture()
+        expiry = self.fx.values["proposal_expires_at"]
+
+        def check(remaining):
+            return retention.preflight(
+                self.root, self.state, pin, self.revision, "M13", clock=expiry - remaining
+            )
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(check(600)["remaining_seconds"], 600)
+            self.assertEqual(errors.getvalue(), "")
+            for remaining in (599, 0, -1):
+                with self.assertRaises(Rejected):
+                    check(remaining)
+        self.assertEqual(
+            errors.getvalue().splitlines(),
+            [
+                "proposal_window_refused remaining_seconds=599 required_seconds=600",
+                "proposal_window_refused remaining_seconds=0 required_seconds=600",
+                "proposal_window_refused remaining_seconds=0 required_seconds=600",
+            ],
+        )
 
     def parent(self):
         values = self.fx.values
