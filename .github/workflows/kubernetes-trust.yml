@@ -47,9 +47,9 @@ jobs:
           set -euo pipefail
           node=trusted-mlsecops-control-plane
           repository=ghcr.io/abrakadabra124/trusted-mlsecops-platform/etcd
-          tag=3.6.17-xcrypto-v0.59.0-r1-13ef78c65cf212706b1bbb4495a33ef6437d1fc2
-          manifest=sha256:1d1803f6520e4a8f35a3ee71972cd3d38b205eeb041d9340f500877ce3a06ebe
-          config=sha256:b58a5d62eedb953d96c32200fcfafd40928b7514b40a32667c1f2fc4d8265976
+          tag=3.6.17-go1.26.12-xnet0.64.0-r1-0b36b28797852de1662e0a8d5847f7ad29c9f27d
+          manifest=sha256:9136ee21874b9bb7ca584406c9ab67bf12a9a059bb922964352f151471346a73
+          config=sha256:1eda83bcea4730d0c84aef42888bf0a962bf8bf8270797417c94cc84a18a18e1
           kube=(kubectl --kubeconfig .runtime/kubeconfig --context kind-trusted-mlsecops -n kube-system)
           uv run --locked python -m mlsecops.cluster status >/dev/null
           pod="$("${kube[@]}" get pod "etcd-$node" -o json)"

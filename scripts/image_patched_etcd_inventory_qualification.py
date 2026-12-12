@@ -1,4 +1,4 @@
-"""Offline tests. A controlled GHCR identity exercises the future join without authorizing one."""
+"""Reject rebinding or inventory drift for the published etcd image."""
 
 import copy
 import unittest
@@ -13,11 +13,12 @@ from scripts.image_etcd_inventory_fixture import sbom as upstream_sbom
 TEST_CONFIG = "sha256:" + "1" * 64
 TEST_MANIFEST = "sha256:" + "2" * 64
 TEST_REFERENCE = "ghcr.io/example/etcd@" + TEST_MANIFEST
+TEST_PROOF = "5766b517b7bd95bc45ab4f2326380494534ebf32d6a28fcf4e1d20ce7af2e71a"
 PREFIX = "go.etcd.io/etcd/"
 VERSION = "v3.6.17"
 
 
-def sbom(config):
+def previous_sbom(config):
     # All eleven differences from the pristine fixture were checked independently
     # against BOTH buildinfo transcripts. Never use this fixture as registry proof.
     value = upstream_sbom()
@@ -34,6 +35,21 @@ def sbom(config):
     return value
 
 
+def sbom(config):
+    # Eight rows change from the previous build. etcdctl does not link x/crypto.
+    value = previous_sbom(config)
+    changes = {
+        ("stdlib", "go1.26.11"): "go1.26.12",
+        ("golang.org/x/net", "v0.62.0"): "v0.64.0",
+        ("golang.org/x/crypto", "v0.59.0"): "v0.60.0",
+    }
+    for package in value["artifacts"]:
+        key = package["name"], package["version"]
+        if key in changes:
+            package["version"] = changes[key]
+    return value
+
+
 class PatchedEtcdTests(unittest.TestCase):
     def test_reviewed_recipe_and_independent_static_proof(self):
         root = Path(__file__).resolve().parents[1]
@@ -46,10 +62,39 @@ class PatchedEtcdTests(unittest.TestCase):
     def published(self):
         self.enterContext(
             patch.multiple(
-                registry, REFERENCE=TEST_REFERENCE, CONFIG=TEST_CONFIG, _MANIFEST=TEST_MANIFEST
+                registry,
+                REFERENCE=TEST_REFERENCE,
+                CONFIG=TEST_CONFIG,
+                _MANIFEST=TEST_MANIFEST,
+                _PUBLICATION_PROOF_SHA256=TEST_PROOF,
             )
         )
         return observe_packages(sbom(TEST_CONFIG), TEST_CONFIG)
+
+    def test_published_proof_rejects_rebinding_even_to_well_formed_digests(self):
+        reference = registry.REFERENCE.split("@")[0] + "@" + TEST_MANIFEST
+        for change in (
+            {"CONFIG": TEST_CONFIG},
+            {"_MANIFEST": TEST_MANIFEST},
+            {"REFERENCE": reference},
+            {"REFERENCE": reference, "_MANIFEST": TEST_MANIFEST},
+        ):
+            with self.subTest(change=change), patch.multiple(registry, **change):
+                with self.assertRaisesRegex(Rejected, "publication"):
+                    registry.proof_digest()
+
+    def test_previous_inventory_cannot_borrow_published_identity(self):
+        self.assertEqual(
+            registry.proof_digest(),
+            "383e71a36f8e828e494850f7d7dfd9257491a9bdef61c8cff50a8eec714f2223",
+        )
+        observed = observe_packages(sbom(registry.CONFIG), registry.CONFIG)
+        self.assertEqual(
+            registry.resolve(observed, registry.REFERENCE)["image_config_id"], registry.CONFIG
+        )
+        previous = observe_packages(previous_sbom(registry.CONFIG), registry.CONFIG)
+        with self.assertRaisesRegex(Rejected, "inventory_mismatch"):
+            registry.resolve(previous, registry.REFERENCE)
 
     def test_pending_publication_cannot_authorize_any_entry_point(self):
         with patch.multiple(registry, REFERENCE=None, CONFIG=None, _MANIFEST=None):
@@ -73,7 +118,7 @@ class PatchedEtcdTests(unittest.TestCase):
         self.assertEqual(mapping["image_config_id"], TEST_CONFIG)
         self.assertEqual(
             mapping["full_rows_sha256"],
-            "3009716cb46e683a5826568ade37aa6760ffe4ded64c7066b7d6a5e1154c1c62",
+            "c861279a158ea8ad9c6ecb665326f06016313512ccac5ec349b57cbb12258dc3",
         )
         self.assertEqual(mapping["proof_digest"], registry.proof_digest())
         self.assertEqual(
@@ -117,6 +162,11 @@ class PatchedEtcdTests(unittest.TestCase):
         self.assertFalse(
             {"coverage_profile", "sbom_validated", "decision", "status"} & mapping.keys()
         )
+
+    def test_invalid_or_missing_config_fails_before_mapping(self):
+        for value in (None, {}, {"image_id": 1}, {"image_id": "sha256:abc"}):
+            with self.subTest(value=value), self.assertRaisesRegex(Rejected, "config_invalid"):
+                registry.resolve(value, registry.REFERENCE)
 
     def test_pristine_and_foreign_not_interchangeable(self):
         o = self.published()
