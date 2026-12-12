@@ -20,8 +20,8 @@ from scripts.image_coredns_pair import scan_image
 
 CAPABILITY = bytes.fromhex("0100000200040000000000000000000000000000")
 SOURCE_ELF = "190dccd1d78f0f9df015076457c88cf3e92600667523282de942caaba86d2f59"
-# Pin only after reviewing the hosted reproducibility and archive measurements.
-APPROVED_ELF: str | None = None
+# Both offline builds in 49011684421 agreed. Verify again against the scanned archive.
+APPROVED_ELF = "a73bbe44012171b9de4603cc07761bf6b9b912c8883d1854cadaa37727575a16"
 UPDATES = {
     "github.com/coredns/coredns": ("v0.0.0-20261021021732-a6fde3fe339c", "v1.15.0+dirty"),
     "github.com/klauspost/compress": ("v1.19.1", "v1.20.2"),

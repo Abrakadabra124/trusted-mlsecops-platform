@@ -78,7 +78,7 @@ LC_ALL=C sort /tmp/offline-imports >/tmp/sorted-imports
 awk '$1=="dep" {print $2, $3, $4}' /tmp/buildinfo | LC_ALL=C sort >/tmp/deps
 # Report all three measurements even if the package set changed. Never learn pins here.
 sha256sum /out/coredns /tmp/sorted-imports /tmp/deps
-echo '1b075628aba0c1e1d53b377a635bac2e48d19e30a4ffe5a0569baf1620bd23a5  /tmp/sorted-imports' | sha256sum -c -
+echo 'b00b0c0279132b2e1d2740b993d9d81bee8defe649ae2e7a2d98f8db9b4942c3  /tmp/sorted-imports' | sha256sum -c -
 echo '1bda426ab1bbcf83dad274d270842698c542af49ca419e39a73b02a61d78ffcb  /tmp/deps' | sha256sum -c -
 if grep -Eq '^[[:space:]]*=>' /tmp/buildinfo; then exit 1; fi
 awk '$1=="mod" {n++; if ($2!="github.com/coredns/coredns" || $3!="v1.15.0+dirty") exit 1}

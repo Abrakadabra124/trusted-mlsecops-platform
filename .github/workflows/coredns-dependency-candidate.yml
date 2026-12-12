@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      QUALIFIED_RECIPE_SHA256: d9317d646d4c4816b16915c99a2945e4613b9e9e5e132a80378caabc2fe2db8b
+      QUALIFIED_RECIPE_SHA256: 3769cef5759733e5cf193bd912260f56ac42b2668df534b181659712d4cf7bcb
     defaults:
       run:
         shell: bash
