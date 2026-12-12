@@ -17,7 +17,7 @@ class AdversarialRetentionContracts(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))
 
-    def build(self, gate):
+    def build(self, gate, frozen_values=None, root=ROOT):
         name = retention.NAMES[gate]
         self.campaign = self.state / name / ("c" * 32)
         names = retention.material_names(gate)
@@ -33,7 +33,7 @@ class AdversarialRetentionContracts(unittest.TestCase):
         manifest = {n: digest((self.campaign / n).read_bytes()) for n in names}
         binding = canonical({"fixture": "original worker prediction receipt"}) + b"\n"
         (self.campaign / "candidate-binding.json").write_bytes(binding)
-        contracts = retention.contract_manifest(ROOT, gate)
+        contracts = retention.contract_manifest(root, gate)
         refs = {
             "campaign": digest(
                 (self.campaign / "report.json").read_bytes() if gate == "M08" else canonical(native)
@@ -47,11 +47,13 @@ class AdversarialRetentionContracts(unittest.TestCase):
             for key in ("policy", "source_fingerprint", *final.BINDINGS[gate].split())
         }
         values["source_revision"] = "a" * 40
+        if frozen_values is not None:
+            values = frozen_values
         inputs = {key: values[key] for key in ("source_fingerprint", *final.BINDINGS[gate].split())}
         if gate == "M08":
             inputs["source"] = values["source_fingerprint"]
         inputs.update({k: digest(k.encode()) for k in final.OTHER_INPUTS[gate].split()})
-        cases = [{"id": k, "status": "pass"} for k in sorted(retention.case_inventory(ROOT, gate))]
+        cases = [{"id": k, "status": "pass"} for k in sorted(retention.case_inventory(root, gate))]
         packet = dict(
             status="pass",
             campaign_id="c" * 32,
@@ -83,6 +85,28 @@ class AdversarialRetentionContracts(unittest.TestCase):
         path = self.state / f"evidence/{gate}.json"
         write_json(path, report)
         return values, report, digest(path.read_bytes())
+
+    def test_self_contained_report_replay_after_source_removal(self):
+        for gate in retention.NAMES:
+            with self.subTest(gate=gate):
+                values, report, pin = self.build(gate)
+                path = self.state / f"evidence/{gate}.json"
+                if gate == "M08":
+                    write_json(path, dict(report, report_sha256=pin))
+                expected = retention.retain(ROOT, self.state, values, gate, pin)
+                path.unlink()
+                self.assertEqual(retention.replay(ROOT, self.state, values, gate, pin), expected)
+                with self.assertRaises((Rejected, OSError)):
+                    retention.replay(ROOT, self.state, values, gate, "a" * 64)
+                with self.assertRaises(Rejected):
+                    retention.replay(
+                        ROOT, self.state, values | {"model_digest": "0" * 64}, gate, pin
+                    )
+                with self.assertRaises(Rejected):
+                    retention.replay(ROOT, self.state, values, "M22", pin)
+                (self.state / "evidence/M18-objects" / pin).write_bytes(b"corrupt")
+                with self.assertRaises(Rejected):
+                    retention.replay(ROOT, self.state, values, gate, pin)
 
     def test_missing_primary_fails_without_creating_an_archive(self):
         for gate in retention.NAMES:

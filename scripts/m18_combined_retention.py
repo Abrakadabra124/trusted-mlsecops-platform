@@ -1,10 +1,15 @@
-"""Offline private M18 draft from two independently replayed archives."""
+"""Offline private M18 draft with independent replay of each source archive."""
+
+from itertools import combinations
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from mlsecops import final_evidence as final
 from mlsecops.contracts import atomic_write, canonical, decode, digest, require_fields, safe_child
 from mlsecops.storage import object_id
 from scripts import ci_serving_retention as serving
 from scripts import frozen_candidate_transfer as transfer
+from scripts import m18_adversarial_retention as adversarial
 from scripts import m18_serving_retention as primary
 from scripts import m18_shared_retention as shared
 from scripts import serving_campaign as campaign
@@ -83,7 +88,45 @@ def _shared_inputs(archive, result, owner):
     return dict(proposal_reference=receipt["proposal_reference"], reports=reports, retained={})
 
 
-def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin):
+def _frozen_values(root, archive, owner):
+    # Re-open just the signed closure. Never derive expected training digests
+    # from the M08/M09 reports that are being checked against them.
+    named = {**owner["freeze"], transfer.RECEIPT: owner["freeze_pin"]}
+
+    def read(name, limit):
+        pin = name[len(transfer.CAS) :] if name.startswith(transfer.CAS) else named[name]
+        return final.blob(archive, object_id(pin), limit)
+
+    files, index, _ = transfer.checked_files(
+        read, **{k: owner[k] for k in ("freeze_pin", "freeze", "expected")}
+    )
+    with TemporaryDirectory(prefix="m18-frozen-", dir=archive.parent) as tmp:
+        view = Path(tmp)
+        for name, raw in files.items():
+            atomic_write(safe_child(view, name), raw)
+        values, _, _ = transfer.delivery.frozen(root, view, index)
+    final.same(
+        {k: values[k] for k in transfer.IDENTITY},
+        owner["expected"],
+        "combined-original-identity",
+    )
+    return values
+
+
+def _adversarial_reports(root, archive, pins, values, plan):
+    for gate, pin in pins.items():
+        adversarial.replay(root, archive, values, gate, pin)
+        report = decode(final.blob(archive, pin))
+        for name, members in (
+            ("cases", [row["id"] for row in report["cases"]]),
+            ("artifacts", report["artifact_hashes"]),
+        ):
+            final.same(
+                digest(canonical(sorted(members))), plan[name][gate], "combined-adversarial-" + name
+            )
+
+
+def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, pins):
     pin = digest(raw)
     result = dict(status="inconclusive", release_ready=False, index_sha256=pin)
     # Keep the draft schema unchanged. Its private receipt binds both source indexes.
@@ -95,6 +138,7 @@ def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin):
                 serving_index_sha256=serving_index_pin,
                 shared_index_sha256=shared_index_pin,
                 plan_sha256=plan_pin,
+                **({"adversarial_reports": pins} if pins is not None else {}),
             )
         )
         + b"\n"
@@ -118,8 +162,10 @@ def assemble_draft(
     serving_index_pin,
     shared_index_pin,
     plan_pin,
+    adversarial_archive=None,
+    adversarial_pins=None,
 ):
-    """Replay both original archives with external owner arguments, never a saved summary."""
+    """Include the optional M08/M09 pair together or reject the entire draft."""
     left, right = _owners(serving_owner, shared_owner)
     for pin in (serving_index_pin, shared_index_pin, plan_pin):
         object_id(pin)
@@ -127,7 +173,17 @@ def assemble_draft(
     six = serving.location(root, serving_archive)
     pair = serving.location(root, shared_archive)
     output = serving.location(root, runtime / DRAFTS)
-    for a, b in ((six, pair), (six, output), (pair, output)):
+    locations = [six, pair, output]
+    pins = None
+    final.need((adversarial_archive is None) == (adversarial_pins is None), "combined-partial-pair")
+    if adversarial_archive is not None:
+        third = serving.location(root, adversarial_archive)
+        locations.append(third)
+        pins = decode(canonical(adversarial_pins), final.LIMIT)
+        require_fields(pins, tuple(adversarial.NAMES))
+        for pin in pins.values():
+            object_id(pin)
+    for a, b in combinations(locations, 2):
         final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
     path = safe_child(runtime, "evidence/M18-plan.json")
     plan = final.pinned(path, plan_pin)
@@ -159,9 +215,12 @@ def assemble_draft(
     extra = fragment(pair, _shared_inputs(pair, second, right))
     final.same(extra, dict(draft, reports=right["report_pins"], retained={}), "combined-header")
     draft["reports"].update(extra["reports"])
-    require_fields(draft["reports"], (*campaign.GATES, *shared.GATES))
+    if pins is not None:
+        _adversarial_reports(root, third, pins, _frozen_values(root, six, left), decode(plan))
+        draft["reports"].update(pins)
+    require_fields(draft["reports"], (*campaign.GATES, *shared.GATES, *(pins or {})))
     raw = canonical(draft) + b"\n"
     final.need(len(raw) <= final.LIMIT, "combined-draft-size")
     final.pinned(path, plan_pin)
     final.clean(root, left["expected"]["source_revision"], left["expected"]["source_fingerprint"])
-    return _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin)
+    return _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, pins)

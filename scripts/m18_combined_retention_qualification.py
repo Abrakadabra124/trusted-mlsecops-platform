@@ -23,6 +23,8 @@ from mlsecops.contracts import (
 from scripts import ci_serving_retention as serving
 from scripts import ci_serving_retention_qualification as six
 from scripts import frozen_candidate_transfer as transfer
+from scripts import m18_adversarial_retention as adversarial
+from scripts import m18_adversarial_retention_qualification as adversarial_fixtures
 from scripts import m18_combined_retention as combined
 from scripts import m18_shared_retention as shared
 from scripts import m18_shared_retention_qualification as pair
@@ -41,6 +43,7 @@ class CombinedTests(unittest.TestCase):
         create_key, sign = signing.create_key, signing.sign
         fx.setUp()
         cls.root, cls.six = fx.root, fx.destination
+        cls.frozen_values = copy.deepcopy(fx.fx.values)
         cls.runtime = cls.root / ".runtime"
         cls.pair = cls.runtime / "shared-archive"
         cls.output = cls.runtime / "m18-combined-drafts"
@@ -66,6 +69,14 @@ class CombinedTests(unittest.TestCase):
         for name in pair.method_maps(ROOT)[1]:
             if name != "data.lock":
                 shutil.copyfile(ROOT / name, cls.root / name)
+        # M11 measures all Python files. Prepare the complete fixture before sealing it.
+        for gate in adversarial.NAMES:
+            for name in adversarial.contract_manifest(ROOT, gate):
+                rel = Path("scripts") / name if gate == "M08" else Path(name)
+                target = cls.root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    shutil.copyfile(ROOT / rel, target)
         # Only the synthetic producer signs its original permit. The fixture blocks
         # key creation, signatures and subprocesses during all archival operations.
         with patch.object(signing, "create_key", create_key), patch.object(signing, "sign", sign):
@@ -317,6 +328,114 @@ class CombinedTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 self.assemble()
             self.assertEqual(obj.read_bytes(), b"corrupt")
+
+    def _retained_pair(self):
+        plan = decode(self.plan)
+        archive = self.runtime / "adversarial-objects"
+        self.addCleanup(shutil.rmtree, archive, True)
+        fixture = adversarial_fixtures.AdversarialRetentionContracts()
+        fixture.state = archive
+        pins = {}
+        for gate in adversarial.NAMES:
+            values, report, pin = fixture.build(gate, self.frozen_values, root=self.root)
+            adversarial.retain(self.root, archive, values, gate, pin)
+            plan["cases"][gate] = digest(canonical(sorted(c["id"] for c in report["cases"])))
+            plan["artifacts"][gate] = digest(canonical(sorted(report["artifact_hashes"])))
+            pins[gate] = pin
+        # The third source carries only immutable objects, no named evidence.
+        for item in archive.iterdir():
+            if item.name != "evidence":
+                shutil.rmtree(item)
+        for item in (archive / "evidence").iterdir():
+            if item.name != "M18-objects":
+                item.unlink()
+        write_json(self.plan_path, plan)
+        return dict(
+            adversarial_archive=archive,
+            adversarial_pins=pins,
+            plan_pin=digest(bounded_read(self.plan_path)),
+        )
+
+    def test_ten_reports_replay_without_consumer_or_named_gate_files(self):
+        args = self._retained_pair()
+        pins = args["adversarial_pins"]
+        result = self.assemble(**args)
+        self.assertFalse(result["release_ready"])
+        pin = result["index_sha256"]
+        draft = decode(final.blob(self.output, pin))
+        self.assertEqual(draft["status"], "inconclusive")
+        self.assertEqual(
+            draft["reports"],
+            self.args["serving_owner"]["report_pins"]
+            | self.args["shared_owner"]["report_pins"]
+            | pins,
+        )
+        self.assertEqual(len(draft["reports"]), 10)
+        receipt = decode(bounded_read(self.output / "receipts" / (pin + ".json")))
+        self.assertEqual(receipt["adversarial_reports"], pins)
+        with self.replay_results():
+            self.assertEqual(result, self.assemble(**args))
+            for field in ("cases", "artifacts"):
+                changed = decode(bounded_read(self.plan_path))
+                changed[field]["M08"] = digest(b"wrong")
+                raw = bounded_read(self.plan_path)
+                try:
+                    write_json(self.plan_path, changed)
+                    with self.assertRaises(Rejected):
+                        self.assemble(**(args | {"plan_pin": digest(bounded_read(self.plan_path))}))
+                finally:
+                    self.plan_path.write_bytes(raw)
+            (args["adversarial_archive"] / transfer.CAS / pins["M09"]).unlink()
+            with self.assertRaises((Rejected, OSError)):
+                self.assemble(**args)
+        self.assertFalse(list(self.runtime.glob("m18-frozen-*")))
+
+    def test_repinned_other_model_fails_before_publication(self):
+        args = self._retained_pair()
+        store = args["adversarial_archive"]
+        pins = args["adversarial_pins"]
+        report = decode(final.blob(store, pins["M08"]))
+        report["input_digests"]["model_digest"] = digest(b"other model")
+        pins["M08"] = final.retain(store, canonical(report) + b"\n")
+        with self.replay_results(), self.assertRaisesRegex(Rejected, "candidate-inputs"):
+            self.assemble(**args)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.runtime.glob("m18-frozen-*")))
+
+    def test_missing_campaign_object_cannot_come_from_serving(self):
+        args = self._retained_pair()
+        store = args["adversarial_archive"]
+        pin = args["adversarial_pins"]["M09"]
+        report = decode(final.blob(store, pin))
+        material = report["artifact_hashes"]["candidate_binding"]
+        original = final.blob(store, material)
+        # Even identical data present elsewhere cannot repair the third archive.
+        with TemporaryDirectory(dir=self.runtime) as name:
+            copy_of_six = shutil.copytree(self.six, Path(name) / "copy")
+            self.assertEqual(final.retain(copy_of_six, original), material)
+            (store / transfer.CAS / material).unlink()
+            with self.replay_results(), self.assertRaises((Rejected, OSError)):
+                combined.assemble_draft(self.root, copy_of_six, self.pair, **(self.args | args))
+        self.assertFalse(self.output.exists())
+
+    def test_optional_pair_is_all_or_nothing_and_disjoint(self):
+        pins = {"M08": "a" * 64, "M09": "b" * 64}
+        with self.replay_results() as (left, right):
+            for archive, supplied in (
+                (self.runtime / "third", None),
+                (None, pins),
+                (self.six / "nested", pins),
+                (self.pair, pins),
+                (self.output, pins),
+                (self.runtime / "third", {"M08": pins["M08"]}),
+                (self.runtime / "third", pins | {"M22": "c" * 64}),
+                (self.runtime / "third", pins | {"M09": "invalid"}),
+            ):
+                with self.subTest(path=archive, supplied=supplied), self.assertRaises(Rejected):
+                    self.assemble(adversarial_archive=archive, adversarial_pins=supplied)
+            left.assert_not_called()
+            right.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_roundtrip_replays_both_archives_after_consumer_deletion(self):
         def snapshot():

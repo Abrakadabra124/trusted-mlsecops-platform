@@ -158,9 +158,28 @@ def retain(root, state, values, gate, pin):
     # Validate the complete graph before writing. Partial output from an I/O failure
     # cannot become a pass: verify always traverses every externally pinned object.
     check(root, gate, report, values, objects.__getitem__)
+    # Retain exact report bytes. A published summary is only a projection of the
+    # original canonical report, and must reproduce its independent pin.
+    raw = bounded_read(safe_child(state, f"evidence/{gate}.json"), 16 * final.LIMIT)
+    if digest(raw) != pin:
+        projected = decode(raw)
+        final.same(projected.pop("report_sha256", None), pin, "adversarial-receipt")
+        final.same(projected, report, "adversarial-projection")
+        raw = canonical(report) + b"\n"
+    add(raw, pin)
     for raw in objects.values():
         final.retain(state, raw)
-    return verify(root, state, values, gate, pin)
+    return replay(root, state, values, gate, pin)
+
+
+def replay(root, archive, values, gate, pin):
+    """Read the report and every referenced byte from the same private object store."""
+    final.need(gate in NAMES, "adversarial-gate")
+    raw = final.blob(archive, pin)
+    final.evidence_text(raw)
+    report = decode(raw)
+    final.need("report_sha256" not in report, "adversarial-unprojected-receipt")
+    return check(root, gate, report, values, lambda ref: final.blob(archive, ref))
 
 
 def verify(root, state, values, gate, pin):
