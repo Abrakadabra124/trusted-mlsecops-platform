@@ -1,0 +1,380 @@
+"""Refusal first. Signed fixture, two private archives, no live infrastructure."""
+
+import copy
+import io
+import shutil
+import unittest
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from mlsecops import final_evidence as final
+from mlsecops import signing
+from mlsecops.contracts import (
+    Rejected,
+    atomic_write,
+    bounded_read,
+    canonical,
+    decode,
+    digest,
+    write_json,
+)
+from scripts import ci_serving_retention as serving
+from scripts import ci_serving_retention_qualification as six
+from scripts import frozen_candidate_transfer as transfer
+from scripts import m18_combined_retention as combined
+from scripts import m18_shared_retention as shared
+from scripts import m18_shared_retention_qualification as pair
+
+ROOT = Path(__file__).resolve().parents[1]
+COMMON = ("freeze_pin", "freeze", "expected", "run_owner")
+
+
+class CombinedTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        six.ServingExportTests.setUpClass()
+        cls.addClassCleanup(six.ServingExportTests.doClassCleanups)
+        fx = six.ServingExportTests()
+        cls.addClassCleanup(fx.doCleanups)
+        create_key, sign = signing.create_key, signing.sign
+        fx.setUp()
+        cls.root, cls.six = fx.root, fx.destination
+        cls.runtime = cls.root / ".runtime"
+        cls.pair = cls.runtime / "shared-archive"
+        cls.output = cls.runtime / "m18-combined-drafts"
+        # The shared fixture records run 123456. Choose it before either export.
+        fx.owner["run_owner"]["run_id"] = 123456
+        cls.six_result = fx.retain()
+        cls.plan_path, _ = fx.draft_plan()
+        plan = decode(bounded_read(cls.plan_path))
+
+        # Build a separate consumer from the very same signed closure. In particular,
+        # the fixtures can use overlapping campaign paths without sharing mutable files.
+        other = pair.SharedRetentionTests()
+        other.fx, other.root, other.state = fx, cls.root, cls.runtime / "second-consumer"
+        other.pins = copy.deepcopy({k: fx.owner[k] for k in COMMON})
+        files, _, _ = transfer.checked_files(
+            lambda name, limit: bounded_read(fx.state / name, limit),
+            **{k: other.pins[k] for k in ("freeze_pin", "freeze", "expected")},
+        )
+        for name, raw in files.items():
+            atomic_write(other.state / name, raw)
+        for name in ("uv.lock", "pyproject.toml", ".python-version", "Dockerfile"):
+            shutil.copyfile(ROOT / name, cls.root / name)
+        for name in pair.method_maps(ROOT)[1]:
+            if name != "data.lock":
+                shutil.copyfile(ROOT / name, cls.root / name)
+        # Only the synthetic producer signs its original permit. The fixture blocks
+        # key creation, signatures and subprocesses during all archival operations.
+        with patch.object(signing, "create_key", create_key), patch.object(signing, "sign", sign):
+            other.build()
+        for gate in ("M11", "M12"):
+            report = decode(bounded_read(other.state / f"evidence/{gate}.json"))
+            plan["cases"][gate] = digest(canonical(sorted(c["id"] for c in report["cases"])))
+            plan["artifacts"][gate] = digest(canonical(sorted(report["artifact_hashes"])))
+        write_json(cls.plan_path, plan)
+        cls.plan = bounded_read(cls.plan_path)
+        pin = shared.retain(cls.root, other.state, cls.pair, **other.pins)
+        cls.args = dict(
+            serving_owner=fx.owner,
+            shared_owner=other.pins,
+            serving_index_pin=cls.six_result.pop("index_pin"),
+            shared_index_pin=pin,
+            plan_pin=digest(cls.plan),
+        )
+        shutil.rmtree(fx.state)
+        shutil.rmtree(other.state)
+        cls.pair_result = shared.replay(cls.root, cls.pair, index_pin=pin, **other.pins)
+        cls.final_path = cls.runtime / final.INDEX
+        cls.final_path.write_bytes(b"existing final M18")
+        cls.previous = cls.runtime / serving.DRAFTS / "existing"
+        atomic_write(cls.previous, b"existing six-gate draft")
+
+    def setUp(self):
+        self.addCleanup(self.plan_path.write_bytes, self.plan)
+        self.addCleanup(self.cleanup_draft)
+
+    def cleanup_draft(self):
+        if self.output.exists():
+            shutil.rmtree(self.output)
+        self.assertEqual(self.final_path.read_bytes(), b"existing final M18")
+        self.assertEqual(self.previous.read_bytes(), b"existing six-gate draft")
+        self.assertFalse(list(self.runtime.glob("*-replay-*")))
+        self.assertFalse(list(self.runtime.glob("serving-reader-*")))
+
+    def assemble(self, **changes):
+        return combined.assemble_draft(self.root, self.six, self.pair, **(self.args | changes))
+
+    @contextmanager
+    def replay_results(self):
+        # Isolate the join from expensive archive I/O in mutation tests only.
+        with (
+            patch.object(serving, "replay", return_value=copy.deepcopy(self.six_result)) as left,
+            patch.object(shared, "replay", return_value=copy.deepcopy(self.pair_result)) as right,
+        ):
+            yield left, right
+
+    def test_reject_mixed_frozen_inputs_identity_and_run_before_replay(self):
+        with self.replay_results() as (left, right):
+            for field in COMMON:
+                original = self.args["shared_owner"][field]
+                for key in original if isinstance(original, dict) else [None]:
+                    owner = copy.deepcopy(self.args["shared_owner"])
+                    if key is None:
+                        owner[field] = "f" * 64
+                    else:
+                        owner[field][key] = {
+                            "repository": "example/other",
+                            "producer_job": "other",
+                            "run_id": 321,
+                            "run_attempt": 2,
+                            "source_revision": "e" * 40,
+                            "image_id": "sha256:" + "e" * 64,
+                        }.get(key, digest(b"foreign"))
+                    with self.subTest(field=field, key=key), self.assertRaises(Rejected):
+                        self.assemble(shared_owner=owner)
+            left.assert_not_called()
+            right.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_original_indexes_and_external_owners_are_mandatory(self):
+        for role, field in (("shared", "native_pin"), ("serving", "consumer_storage_pin")):
+            key = role + "_owner"
+            owner = copy.deepcopy(self.args[key])
+            owner[field] = digest(b"foreign")
+            with self.subTest(role=role), self.assertRaises(Rejected):
+                self.assemble(**{key: owner})
+            with self.assertRaises(Rejected):
+                self.assemble(**{role + "_index_pin": digest(b"wrong index")})
+        with self.assertRaises(Rejected):
+            self.assemble(plan_pin=digest(b"wrong plan"))
+        self.assertFalse(self.output.exists())
+
+    def test_missing_original_preimages_cannot_fall_back_to_other_archive(self):
+        for directory in (self.six, self.pair):
+            # The signed proposal exists in both archives. Each must verify its own copy.
+            pin = self.args["serving_owner"]["expected"]["proposal_reference"]
+            path = directory / transfer.CAS / pin
+            raw = bounded_read(path)
+            try:
+                path.unlink()
+                with self.subTest(archive=directory.name), self.assertRaises((Rejected, OSError)):
+                    self.assemble()
+            finally:
+                atomic_write(path, raw)
+        self.assertFalse(self.output.exists())
+
+    def test_repinned_m12_cannot_grant_release_authority(self):
+        # A self-consistent set of hashes cannot change the allowed report mode.
+        with TemporaryDirectory(dir=self.runtime) as name:
+            archive = shutil.copytree(self.pair, Path(name) / "copy")
+            owner = copy.deepcopy(self.args["shared_owner"])
+            old_index = self.args["shared_index_pin"]
+            old_report = owner["report_pins"]["M12"]
+            index = decode(final.blob(archive, old_index))
+            report = decode(final.blob(archive, old_report))
+            raw = canonical(dict(report, release_ready=True)) + b"\n"
+            pin = final.retain(archive, raw)
+            owner["report_pins"]["M12"] = pin
+            index["report_pins"]["M12"] = pin
+            index["files"]["evidence/M12.json"] = pin
+            del index["objects"][old_report]
+            index["objects"][pin] = len(raw)
+            for ref in (old_index, old_report):
+                (archive / transfer.CAS / ref).unlink()
+            index_pin = final.retain(archive, canonical(index) + b"\n")
+            args = self.args | dict(shared_owner=owner, shared_index_pin=index_pin)
+            with (
+                patch.object(serving, "replay", return_value=self.six_result),
+                patch.object(shared, "replay", wraps=shared.replay) as reader,
+                self.assertRaisesRegex(Rejected, "performance_delivery_binding"),
+            ):
+                combined.assemble_draft(self.root, self.six, archive, **args)
+            reader.assert_called_once()
+        self.assertFalse(self.output.exists())
+
+    def test_plan_covers_all_eight_gates_and_exact_negative_outcomes(self):
+        with self.replay_results():
+            for field, gates in (
+                ("cases", ("M02", "M03", "M07", "M11", "M12", "M13", "M14", "M15")),
+                ("artifacts", ("M07", "M11", "M12", "M15")),
+                ("rejections", ("M02", "M03")),
+            ):
+                for gate in gates:
+                    plan = decode(self.plan)
+                    plan[field][gate] = digest(b"foreign inventory")
+                    write_json(self.plan_path, plan)
+                    with self.subTest(field=field, gate=gate), self.assertRaises(Rejected):
+                        self.assemble(plan_pin=digest(bounded_read(self.plan_path)))
+            plan = decode(self.plan)
+            del plan["cases"]["M23"]
+            write_json(self.plan_path, plan)
+            with self.assertRaises(Rejected):
+                self.assemble(plan_pin=digest(bounded_read(self.plan_path)))
+        self.assertFalse(self.output.exists())
+
+    def test_no_overlapping_archives_or_draft_destination(self):
+        with self.replay_results() as (left, right):
+            for a, b in (
+                (self.six, self.six),
+                (self.pair / "nested", self.pair),
+                (self.output, self.pair),
+                (self.six, self.output / "nested"),
+                (self.six, self.root / "outside"),
+                (self.runtime / ".." / ".runtime" / "alias", self.pair),
+            ):
+                with self.subTest(a=a.name, b=b.name), self.assertRaises(Rejected):
+                    combined.assemble_draft(self.root, a, b, **self.args)
+            left.assert_not_called()
+            right.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_no_inferred_owner_or_extra_gates(self):
+        with self.replay_results() as (left, right):
+            for role in ("serving_owner", "shared_owner"):
+                owner = copy.deepcopy(self.args[role])
+                owner["report_pins"]["M01"] = digest(b"unexpected")
+                with self.assertRaises(Rejected):
+                    self.assemble(**{role: owner})
+                del owner["report_pins"]["M01"]
+                del owner["run_owner"]
+                with self.assertRaises(Rejected):
+                    self.assemble(**{role: owner})
+            left.assert_not_called()
+            right.assert_not_called()
+
+    def test_wrong_replay_receipts_cannot_supply_a_draft(self):
+        for side, keys in (
+            (0, ("release_ready",)),
+            (1, ("classification",)),
+            (0, ("receipt", "proposal_reference")),
+            (0, ("receipt", "reports", "M02")),
+            (0, ("replay", "reports", "M14")),
+            (0, ("replay", "retained", "M13")),
+            (0, ("replay", "retained", "M15")),
+            (1, ("receipt", "release_ready")),
+            (1, ("receipt", "actual_sha256")),
+            (1, ("receipt", "native_sha256")),
+            (1, ("receipt", "proposal_reference")),
+            (1, ("receipt", "proposal_packet")),
+            (1, ("receipt", "reports", "M11", "report_sha256")),
+            (1, ("receipt", "reports", "M12", "report_sha256")),
+        ):
+            with self.subTest(keys=keys), self.replay_results() as calls:
+                target = calls[side].return_value
+                for key in keys[:-1]:
+                    target = target[key]
+                target[keys[-1]] = True if keys[-1] == "release_ready" else digest(b"other")
+                with self.assertRaises(Rejected):
+                    self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_snapshot_and_source_or_plan_change_at_end(self):
+        caller = copy.deepcopy(self.args["shared_owner"])
+
+        def mutate(*args, **kwargs):
+            caller["report_pins"].clear()
+            self.plan_path.write_bytes(self.plan + b" ")
+            return self.six_result
+
+        with self.replay_results() as (left, right):
+            left.side_effect = mutate
+            with self.assertRaisesRegex(Rejected, "digest-mismatch"):
+                self.assemble(shared_owner=caller)
+            self.assertEqual(
+                right.call_args.kwargs["report_pins"], self.args["shared_owner"]["report_pins"]
+            )
+        self.plan_path.write_bytes(self.plan)
+        with self.replay_results(), patch.object(final, "clean", side_effect=Rejected("changed")):
+            with self.assertRaisesRegex(Rejected, "changed"):
+                self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_each_replay_failure_blocks_even_an_existing_draft(self):
+        with self.replay_results():
+            pinned = self.assemble()
+        for index in (0, 1):
+            with self.replay_results() as calls:
+                calls[index].side_effect = Rejected("ordinary reader refused")
+                with self.assertRaisesRegex(Rejected, "ordinary reader refused"):
+                    self.assemble()
+        final.blob(self.output, pinned["index_sha256"])
+
+    def test_receipt_collision_and_corrupt_draft_are_never_repaired(self):
+        with self.replay_results():
+            pin = self.assemble()["index_sha256"]
+            marker = self.output / "receipts" / (pin + ".json")
+            original = bounded_read(marker)
+            marker.write_bytes(b"foreign receipt")
+            with self.assertRaises(Rejected):
+                self.assemble()
+            self.assertEqual(marker.read_bytes(), b"foreign receipt")
+            marker.write_bytes(original)
+            obj = self.output / transfer.CAS / pin
+            obj.write_bytes(b"corrupt")
+            with self.assertRaises(Rejected):
+                self.assemble()
+            self.assertEqual(obj.read_bytes(), b"corrupt")
+
+    def test_roundtrip_replays_both_archives_after_consumer_deletion(self):
+        def snapshot():
+            return {
+                p.relative_to(self.runtime): digest(bounded_read(p))
+                for archive in (self.six, self.pair)
+                for p in archive.rglob("*")
+                if p.is_file()
+            }
+
+        before = snapshot()
+        with (
+            patch.object(serving, "replay", wraps=serving.replay) as left,
+            patch.object(shared, "replay", wraps=shared.replay) as right,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            result = self.assemble()
+            self.assertEqual(self.assemble(), result)
+            self.assertEqual((left.call_count, right.call_count), (2, 2))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(set(result), {"index_sha256", "status", "release_ready"})
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIs(result["release_ready"], False)
+        pin = result["index_sha256"]
+        raw = final.blob(self.output, pin)
+        draft = decode(raw)
+        self.assertEqual(raw, canonical(draft) + b"\n")
+        self.assertIs(draft["release_ready"], False)
+        self.assertEqual(draft["status"], "inconclusive")
+        self.assertEqual(draft["scope"], "M18-private-index-draft")
+        self.assertEqual(draft["plan"], self.args["plan_pin"])
+        self.assertEqual(draft["retained"], self.six_result["replay"]["retained"])
+        self.assertEqual(set(draft["retained"]), {"M13", "M15"})
+        owner = self.args["serving_owner"]
+        self.assertEqual(draft["freeze_sha256"], owner["freeze_pin"])
+        self.assertEqual(draft["proposal_reference"], owner["expected"]["proposal_reference"])
+        self.assertEqual(
+            draft["reports"], owner["report_pins"] | self.args["shared_owner"]["report_pins"]
+        )
+        self.assertEqual(
+            set(draft["reports"]), {"M02", "M03", "M07", "M11", "M12", "M13", "M14", "M15"}
+        )
+        for gate, ref in draft["reports"].items():
+            archive = self.pair if gate in ("M11", "M12") else self.six
+            report = decode(final.blob(archive, ref))
+            self.assertEqual(report["gate"], gate)
+            for artifact in report["artifact_hashes"].values():
+                final.blob(archive, artifact)
+        marker = self.output / "receipts" / (pin + ".json")
+        self.assertEqual(
+            decode(bounded_read(marker)),
+            dict(
+                **result,
+                plan_sha256=self.args["plan_pin"],
+                serving_index_sha256=self.args["serving_index_pin"],
+                shared_index_sha256=self.args["shared_index_pin"],
+            ),
+        )
+        self.assertEqual(self.plan_path.read_bytes(), self.plan)
+        self.assertEqual([p.name for p in (self.output / transfer.CAS).iterdir()], [pin])

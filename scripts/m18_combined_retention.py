@@ -1,0 +1,167 @@
+"""Offline private M18 draft from two independently replayed archives."""
+
+from mlsecops import final_evidence as final
+from mlsecops.contracts import atomic_write, canonical, decode, digest, require_fields, safe_child
+from mlsecops.storage import object_id
+from scripts import ci_serving_retention as serving
+from scripts import frozen_candidate_transfer as transfer
+from scripts import m18_serving_retention as primary
+from scripts import m18_shared_retention as shared
+from scripts import serving_campaign as campaign
+
+DRAFTS = "m18-combined-drafts"
+COMMON = ("freeze_pin", "freeze", "expected", "run_owner")
+
+
+def _owners(serving_owner, shared_owner):
+    # Take one snapshot before either reader can observe mutable caller-owned maps.
+    left, right = decode(canonical([serving_owner, shared_owner]), final.LIMIT)
+    require_fields(
+        left, (*COMMON, "report_pins", "admission_pins", "transitions", "consumer_storage_pin")
+    )
+    require_fields(right, (*COMMON, "report_pins", "actual_pin", "native_pin"))
+    final.same({k: left[k] for k in COMMON}, {k: right[k] for k in COMMON}, "combined-owner")
+    require_fields(left["report_pins"], campaign.GATES)
+    require_fields(right["report_pins"], shared.GATES)
+    return left, right
+
+
+def _serving_inputs(archive, result, owner):
+    receipt, trio = result["receipt"], result["replay"]
+    expected = owner["expected"]
+    final.subset(
+        receipt,
+        dict(
+            **expected,
+            source_files=owner["freeze"],
+            reports=owner["report_pins"],
+            release_ready=False,
+        ),
+        "combined-serving-receipt",
+    )
+    final.subset(
+        trio,
+        dict(
+            scope=primary.SCOPE,
+            source_revision=expected["source_revision"],
+            proposal_reference=expected["proposal_reference"],
+            reports={g: receipt["reports"][g] for g in primary.GATES},
+            release_ready=False,
+        ),
+        "combined-serving-primary",
+    )
+    require_fields(trio["retained"], ("M13", "M15"))
+    final.same(trio["retained"]["M13"], owner["admission_pins"]["M13"], "combined-privacy")
+    for pin in trio["retained"].values():
+        final.blob(archive, pin)
+    return dict(trio, reports=receipt["reports"])
+
+
+def _shared_inputs(archive, result, owner):
+    receipt = result["receipt"]
+    expected = owner["expected"]
+    final.subset(
+        receipt,
+        dict(
+            actual_sha256=owner["actual_pin"],
+            native_sha256=owner["native_pin"],
+            proposal_packet=owner["freeze"][transfer.delivery.PROPOSAL],
+            proposal_reference=expected["proposal_reference"],
+            release_ready=False,
+        ),
+        "combined-shared-receipt",
+    )
+    require_fields(receipt["reports"], shared.GATES)
+    reports = {g: row["report_sha256"] for g, row in receipt["reports"].items()}
+    final.same(reports, owner["report_pins"], "combined-shared-reports")
+    # Apply the same strict status, no-skips and input checks as the serving campaign.
+    values = dict(
+        expected, model=expected["model_sha256"], release_subject=expected["subject_sha256"]
+    )
+    for gate, pin in reports.items():
+        campaign.bind_report(gate, decode(final.blob(archive, pin)), values)
+    return dict(proposal_reference=receipt["proposal_reference"], reports=reports, retained={})
+
+
+def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin):
+    pin = digest(raw)
+    result = dict(status="inconclusive", release_ready=False, index_sha256=pin)
+    # Keep the draft schema unchanged. Its private receipt binds both source indexes.
+    path = safe_child(output, f"receipts/{pin}.json")
+    receipt = (
+        canonical(
+            dict(
+                **result,
+                serving_index_sha256=serving_index_pin,
+                shared_index_sha256=shared_index_pin,
+                plan_sha256=plan_pin,
+            )
+        )
+        + b"\n"
+    )
+    if not path.exists():
+        primary.put(output, raw)
+        final.blob(output, pin, final.LIMIT)
+        atomic_write(path, receipt)
+    final.pinned(path, digest(receipt))
+    final.blob(output, pin, final.LIMIT)
+    return result
+
+
+def assemble_draft(
+    root,
+    serving_archive,
+    shared_archive,
+    *,
+    serving_owner,
+    shared_owner,
+    serving_index_pin,
+    shared_index_pin,
+    plan_pin,
+):
+    """Replay both original archives with external owner arguments, never a saved summary."""
+    left, right = _owners(serving_owner, shared_owner)
+    for pin in (serving_index_pin, shared_index_pin, plan_pin):
+        object_id(pin)
+    runtime = safe_child(serving.plain(root), ".runtime")
+    six = serving.location(root, serving_archive)
+    pair = serving.location(root, shared_archive)
+    output = serving.location(root, runtime / DRAFTS)
+    for a, b in ((six, pair), (six, output), (pair, output)):
+        final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
+    path = safe_child(runtime, "evidence/M18-plan.json")
+    plan = final.pinned(path, plan_pin)
+    first = serving.replay(root, six, index_pin=serving_index_pin, **left)
+    second = shared.replay(root, pair, index_pin=shared_index_pin, **right)
+    for result, scope in ((first, serving.SCOPE), (second, shared.SCOPE)):
+        final.subset(
+            result,
+            dict(scope=scope, classification=transfer.CLASSIFICATION, release_ready=False),
+            "combined-private-replay",
+        )
+
+    # The six-gate assembler's plan check runs against each archive's own CAS.
+    # Never materialize a union in which one archive could supply missing bytes for the other.
+    def fragment(archive, verified):
+        return decode(
+            primary._draft_bytes(
+                archive,
+                verified,
+                freeze_pin=left["freeze_pin"],
+                proposal_reference=left["expected"]["proposal_reference"],
+                plan_raw=plan,
+                plan_pin=plan_pin,
+            ),
+            final.LIMIT,
+        )
+
+    draft = fragment(six, _serving_inputs(six, first, left))
+    extra = fragment(pair, _shared_inputs(pair, second, right))
+    final.same(extra, dict(draft, reports=right["report_pins"], retained={}), "combined-header")
+    draft["reports"].update(extra["reports"])
+    require_fields(draft["reports"], (*campaign.GATES, *shared.GATES))
+    raw = canonical(draft) + b"\n"
+    final.need(len(raw) <= final.LIMIT, "combined-draft-size")
+    final.pinned(path, plan_pin)
+    final.clean(root, left["expected"]["source_revision"], left["expected"]["source_fingerprint"])
+    return _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin)
