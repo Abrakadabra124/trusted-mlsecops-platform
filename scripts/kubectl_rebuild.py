@@ -263,10 +263,12 @@ def qualify(work, report):
 
     out, versions = build(work, report)
     pinned(report)
-    pair.qualify(work, report)
+    measurements = work / "measurements"
+    measurements.mkdir(mode=0o700)
+    pair.qualify(measurements, report)
     report["upstream_smoke"] = report.pop("smoke")
     report.update(stage="rebuilt-scan", status="inconclusive")
-    cache, db, snapshot = work / "cache", report["database"], report["database_files"]
+    cache, db, snapshot = measurements / "cache", report["database"], report["database_files"]
     match_binary(pair.audit.file_hash(out), REBUILD["binary_sha256"])
     result = pair.measure(
         work / "rebuilt", cache, db, snapshot, versions, report["rows_sha256"], pair.STAGED

@@ -1,7 +1,9 @@
 """Offline contracts for the isolated kubectl rebuild."""
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from mlsecops.contracts import Rejected
@@ -29,6 +31,27 @@ class RebuildTests(unittest.TestCase):
             with self.subTest(field=k), self.assertRaises(Rejected):
                 rebuild.pinned({**rebuild.REBUILD, k: "0" * 64})
         rebuild.pinned(dict(rebuild.REBUILD))
+
+    def test_scanner_gets_a_fresh_root_even_after_the_go_build(self):
+        class ScannerReached(Exception):
+            pass
+
+        def built(path, report):
+            (path / "cache").mkdir()
+            report.update(rebuild.REBUILD)
+            return path / "client", {}
+
+        def scan(path, report):
+            (path / "cache").mkdir()
+            raise ScannerReached
+
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.object(rebuild, "build", side_effect=built),
+            patch.object(rebuild.pair, "qualify", side_effect=scan),
+            self.assertRaises(ScannerReached),
+        ):
+            rebuild.qualify(Path(work), {})
 
     def test_target_identity(self):
         record = rebuild.lock()[0]
