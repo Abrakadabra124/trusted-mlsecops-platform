@@ -1,5 +1,7 @@
 # Эксплуатационные процедуры
 
+- [Проверка образов после обновления базы уязвимостей и восстановление от 12 декабря](operations/image-audit-troubleshooting.md). Порядок проверок etcd, PostgreSQL, MLflow и привязки данных.
+
 ## Проверка DNS после смены CoreDNS
 
 CoreDNS отвечает на DNS-запросы внутри Kubernetes. Ошибка его конфигурации может оставить Pod в состоянии Ready и при этом нарушить поиск сервисов. После смены образа создать новый одноразовый кластер через `kubernetes-trust.yml`. Проверка ждёт завершения rollout, сверяет образ каждой готовой реплики по данным Kubernetes и containerd, затем отправляет запрос к сервису `kube-dns` из сетевого пространства узла. Адрес службы Kubernetes берётся из API в том же запуске. [Проверка](../scripts/kube_coredns_probe.py), [workflow](../.github/workflows/kubernetes-trust.yml).

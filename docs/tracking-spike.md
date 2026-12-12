@@ -1,6 +1,8 @@
 # MLflow: проверка совместимости и доступа до deployment
 
-Scope T07/T08, [ADR 0017](decisions/0017-experiment-tracking.md). Текущий probe использует настоящий MLflow 3.17.2 с HTTP requests и тремя реальными обучениями. Это **одноразовый offline SQLite spike**; сам probe не заменяет PostgreSQL/TLS service или M06. [Native обновление 2026-10-28](evidence/cp2-runtime-adoption-2026-10-28.md) отдельно подтвердило 53 probe checks, 70 persistent checks и M06. Production/release readiness остаётся false.
+Scope T07/T08, [ADR 0017](decisions/0017-experiment-tracking.md). Одноразовая проверка с SQLite использует HTTP и результаты трёх обучений. [Проверки от 2026-10-28](evidence/cp2-runtime-adoption-2026-10-28.md) относятся к MLflow 3.17.2. Для этой версии прошли 53 проверки probe, 70 проверок постоянного сервиса и M06.
+
+2026-12-12. После High в CP2 (запуск `49009683081`) для tracking закрепили `mlflow[auth]`, `mlflow-skinny` и `mlflow-tracing` версии 3.18.0. [Метаданные PyPI для 3.17.2](https://pypi.org/pypi/mlflow/3.17.2/json) указывают 3.18.0 как исправление GHSA-wqmh-qccw-pqwf. Для `mlflow-skinny` добавили `python-multipart==0.0.34`. [Локальный тест](../scripts/tracking_version_qualification.py) сверяет версии в lock, наличие хешей и строгие проверки версии в probe и на хосте. [Повторный аудит образа](evidence/cp2-refresh-2026-12-12.md) не выявил Critical, High или Unknown в tracking. Доступ проверяется отдельным workflow с отключёнными фоновыми заданиями. Допуск к выпуску остаётся закрытым.
 
 Следующий increment вынесен отдельно: [постоянный local PostgreSQL/TLS service](tracking-service.md). Это не меняет исторический scope и counts данного SQLite probe.
 
@@ -14,7 +16,7 @@ Docker запускает probe и tracking server внутри одного и�
 
 ## Как работает
 
-1. Отдельный hashed lock фиксирует **91 пакет**, включая `mlflow[auth]==3.17.2` и `psycopg[binary]==3.3.6`. Tracking requirements отделены от worker dependencies. Native wheel install выполняется с `--require-hashes --only-binary :all:`; uv не копируется в final image. Builder и runtime используют одну закреплённую Wolfi Python closure из 34 APK.
+1. Отдельный lock с хешами фиксирует **92 пакета**, включая зависимости `mlflow[auth]==3.18.0` и `psycopg[binary]==3.3.6`. Tracking requirements отделены от worker dependencies. Native wheel install выполняется с `--require-hashes --only-binary :all:`. uv не копируется в final image. Builder и runtime используют одну закреплённую Wolfi Python closure из 34 APK.
 2. Build label связывает Dockerfile, Docker-specific ignore, requirements input/lock и probe. Перед запуском проверяются digest label, immutable image ID, Linux amd64 и UID 65532. В контекст сборки не попадает `.runtime` или весь checkout.
 3. Host runner создаёт новый UUID state и выполняет existing developer qualification: **74 проверки**, включая три fresh-process обучения и независимые оценки. Worker остаётся offline, не получает MLflow SDK, пароль или API.
 4. Host projection выбирает только allowlisted IDs/digests, seeds и метрики. Проверяет разные run IDs, одинаковые input/image/materials/version/policy/source bindings, probability tolerance <=1e-6 и AUPRC difference <=1e-4. Модели, строки dataset, ключи и произвольные поля metadata в MLflow не экспортируются.
@@ -31,6 +33,7 @@ Docker запускает probe и tracking server внутри одного и�
 
 ```bash
 uv sync --locked --python 3.12.15
+uv run --locked python -m unittest scripts.tracking_version_qualification
 uv run --locked pip-audit -r images/tracking/requirements.lock --disable-pip --require-hashes --strict --progress-spinner off
 uv run --locked python -m scripts.tracking_records_qualification
 uv run --locked python -m scripts.tracking_spike_qualification
@@ -44,7 +47,7 @@ uv run --locked python -m scripts.tracking_spike qualify
 Rebuild dependency lock выполняется осознанно, не автоматически в CI:
 
 ```bash
-uv pip compile images/tracking/requirements.in --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-build --generate-hashes --output-file images/tracking/requirements.lock
+uv pip compile images/tracking/requirements.in --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-python-downloads --no-build --generate-hashes --output-file images/tracking/requirements.lock
 ```
 
 Новый lock требует нового audit/build/native probe. Dependency audit без findings не является полной security приёмкой image или всей MLflow HTTP surface. Отдельная publisher provenance verification ещё требуется.

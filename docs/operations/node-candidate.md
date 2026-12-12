@@ -1,5 +1,11 @@
 # Изолированный Kubernetes node candidate
 
+## Новая проверка 12 декабря 2026 года
+
+[Контрольные результаты](../evidence/cp2-refresh-2026-12-12.md) относятся к отдельным диагностикам. Установленный сервер остаётся `v1.36.4`. Проверка [двух официальных kubectl](../../.github/workflows/kubectl-pair.yml) сверяет хеш каждого бинарника, ревизию, полный список модулей, девять локальных замен и идентичность базы на всех этапах. Для версии 1.36.8 проверяется совпадение исходных файлов Go с опубликованными модулями. Проверка [доступа к API](../../scripts/kubectl_candidate_smoke.py) читает объекты того же кластера, проверяет их идентичность и требует точный ответ NotFound для случайного имени. В отчёт не записываются адрес сервиса и UID.
+
+Запустите `kubectl-pair.yml` и `node-candidate.yml` вручную на одной проверенной ревизии. Каждый workflow использует свою базу, сравнивайте пары только внутри одного запуска. При несовпадении источников или ответов API не переносите бинарник в runtime. При Unknown сохраняйте отказ до обновления зависимостей и повторной проверки. Удаление временного кластера подтверждается отсутствием имени и контейнера узла. Измерение узла не меняет pin в `infra/kind.yaml`.
+
 ## Подготовка следующей сборки kubectl по результатам аудита
 
 В полном списке исходного ELF все 24 совпадения с оценками Critical или High приходятся на три зависимости. В 17 случаях сканер указал стандартную библиотеку Go 1.26.5, в шести случаях `golang.org/x/net v0.56.0`, в одном случае `golang.org/x/text v0.39.0`. Во всех 24 записях поле `fix.state` равно `fixed`. Для изолированной пересборки можно проверить сочетание Go 1.27.4, x/net v0.62.0 и x/text v0.43.0. Эти версии уже измерены в образе контроллера томов на той же базе Grype. Для kubectl ещё предстоят сборка, сравнение исходных находок и проверка работы клиента. [Измерение kubectl](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/45053630761/attempts/1), [полный аудит](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/45055336132/attempts/1).
@@ -30,10 +36,10 @@
 
 [Builder](../../scripts/image_node_candidate.py) использует:
 
-- server archive `v1.36.6`, SHA-256 `702d6529b5eb7bfb919dab3542cd420ccf316fca6aa7c506b69169bd12b26a7c`, сверенный с [официальным checksum](https://dl.k8s.io/release/v1.36.6/kubernetes-server-linux-amd64.tar.gz.sha256);
+- серверный архив `v1.36.8`, SHA-256 `c0cf933a34c31d39c30a5201730bb4841d74e8e577f7dcadf4178c797bbc845d`, сверенный с [контрольной суммой](https://dl.k8s.io/release/v1.36.8/kubernetes-server-linux-amd64.tar.gz.sha256)
 - kind `v0.33.0`, установленный [checksum-pinned installer](../../scripts/install_ci_tools.py);
 - base `docker.io/kindest/base:v20260820-69b56db7@sha256:8098fa3cae05bc15d9c4b93a566d19e1f8e65a25e26ebeb993b6cb41142cf791`; registry response hash сверён, Linux/amd64 child manifest `sha256:49207c7d517ca84ea87c880d314e2ebf25ae7f5dc85f54238f543a8b6681970f`;
-- baseline `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` и отдельный candidate tag `trusted-mlsecops:node-v1.36.6-candidate`.
+- baseline `kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed` и отдельный тег `trusted-mlsecops:node-v1.36.8-candidate`.
 
 Архив загружается потоково с лимитом 2 GiB в новый каталог. До сборки проверяются checksum, hosted Linux x86_64, чистый checkout, версия kind и свободное место. Existing path не перезаписывается. После сборки фиксируются image config IDs, source revision и hashes исходных материалов; перед и после audit binding читается заново. Чужой/изменившийся candidate или source запрещает результат.
 
