@@ -14,16 +14,11 @@ from scripts import image_candidates
 
 def qualify():
     cases = []
-    # Historical APK inventories from the strict machine audit, not a fresh scan:
-    # https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/43559420357
-    # Source: 26e84ae571a9010504f25558ecab00518171211f; canonical report SHA-256:
-    # b85b99bf9d852fde4f932ccb459d1480a908cbb79f3435de24195e089fada4f5
-    # Catch partial adoption: updating the deployed storage digest alone left
-    # worker and both candidate recipes vulnerable in run 43560835791.
-    python_inventory = "e376b3427a09b38181b8563265ef63f19f69727c21253b916ab2d2cbaf8d50be"
-    # Storage candidate only: PostgreSQL 18.7-r0 and ICU 79.1-r2, before native qualification.
-    # Wolfi x86_64 APKINDEX.tar.gz SHA-256 b4427db0e47b2b4047532ca4aed7cef9d1c878b8a6edecb000125fed7c452762
-    storage_inventory = "1304cdca7e66e507628480ee9dad5bcdc3e29d161f94714c047ec761b35ba651"
+    # Candidate APKs for blocking findings in run 49009683081. The runtime
+    # storage image remains pinned independently until signed restore and publication.
+    # Wolfi x86_64 APKINDEX.tar.gz SHA-256 7decc747154f291b4ae19052399599d1a3dfb6dd1a18b44fa48d28be6beb29d3
+    python_inventory = "b1367a129c73fdabeffe0f480ade968e4276f2a2c4352e2314e1ded201f959fd"
+    storage_inventory = "64d658ec1d9121b0f7c6321e9ab910ef0fda35aa21e3c6d94df1cfd86be0e3ab"
     repository = Path(__file__).resolve().parents[1]
     for recipe, expected in (
         ("Dockerfile", python_inventory),
