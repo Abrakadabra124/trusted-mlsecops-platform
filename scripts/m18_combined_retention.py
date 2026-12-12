@@ -10,6 +10,7 @@ from mlsecops.storage import object_id
 from scripts import ci_serving_retention as serving
 from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_adversarial_retention as adversarial
+from scripts import m18_isolation_retention as isolation
 from scripts import m18_serving_retention as primary
 from scripts import m18_shared_retention as shared
 from scripts import serving_campaign as campaign
@@ -113,20 +114,19 @@ def _frozen_values(root, archive, owner):
     return values
 
 
-def _adversarial_reports(root, archive, pins, values, plan):
+def _planned_reports(archive, pins, plan):
     for gate, pin in pins.items():
-        adversarial.replay(root, archive, values, gate, pin)
         report = decode(final.blob(archive, pin))
         for name, members in (
             ("cases", [row["id"] for row in report["cases"]]),
             ("artifacts", report["artifact_hashes"]),
         ):
             final.same(
-                digest(canonical(sorted(members))), plan[name][gate], "combined-adversarial-" + name
+                digest(canonical(sorted(members))), plan[name][gate], "combined-plan-" + name
             )
 
 
-def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, pins):
+def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups):
     pin = digest(raw)
     result = dict(status="inconclusive", release_ready=False, index_sha256=pin)
     # Keep the draft schema unchanged. Its private receipt binds both source indexes.
@@ -138,7 +138,7 @@ def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, pins):
                 serving_index_sha256=serving_index_pin,
                 shared_index_sha256=shared_index_pin,
                 plan_sha256=plan_pin,
-                **({"adversarial_reports": pins} if pins is not None else {}),
+                **{name + "_reports": pins for name, (_, pins) in groups.items()},
             )
         )
         + b"\n"
@@ -164,8 +164,10 @@ def assemble_draft(
     plan_pin,
     adversarial_archive=None,
     adversarial_pins=None,
+    isolation_archive=None,
+    isolation_pins=None,
 ):
-    """Include the optional M08/M09 pair together or reject the entire draft."""
+    """Each supplied private archive must be complete, verified and disjoint."""
     left, right = _owners(serving_owner, shared_owner)
     for pin in (serving_index_pin, shared_index_pin, plan_pin):
         object_id(pin)
@@ -174,15 +176,21 @@ def assemble_draft(
     pair = serving.location(root, shared_archive)
     output = serving.location(root, runtime / DRAFTS)
     locations = [six, pair, output]
-    pins = None
-    final.need((adversarial_archive is None) == (adversarial_pins is None), "combined-partial-pair")
-    if adversarial_archive is not None:
-        third = serving.location(root, adversarial_archive)
-        locations.append(third)
-        pins = decode(canonical(adversarial_pins), final.LIMIT)
-        require_fields(pins, tuple(adversarial.NAMES))
+    groups = {}
+    for name, folder, external, gates in (
+        ("adversarial", adversarial_archive, adversarial_pins, adversarial.NAMES),
+        ("isolation", isolation_archive, isolation_pins, isolation.GATES),
+    ):
+        final.need((folder is None) == (external is None), "combined-partial-group")
+        if folder is None:
+            continue
+        archive = serving.location(root, folder)
+        locations.append(archive)
+        pins = decode(canonical(external), final.LIMIT)
+        require_fields(pins, gates)
         for pin in pins.values():
             object_id(pin)
+        groups[name] = (archive, pins)
     for a, b in combinations(locations, 2):
         final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
     path = safe_child(runtime, "evidence/M18-plan.json")
@@ -215,12 +223,27 @@ def assemble_draft(
     extra = fragment(pair, _shared_inputs(pair, second, right))
     final.same(extra, dict(draft, reports=right["report_pins"], retained={}), "combined-header")
     draft["reports"].update(extra["reports"])
-    if pins is not None:
-        _adversarial_reports(root, third, pins, _frozen_values(root, six, left), decode(plan))
+    if groups:
+        values = _frozen_values(root, six, left)
+    optional = []
+    for name, (archive, pins) in groups.items():
+        if name == "isolation":
+            isolation.replay(
+                root,
+                archive,
+                pins=pins,
+                values=values,
+                proposal=left["freeze"][transfer.delivery.PROPOSAL],
+            )
+        else:
+            for gate, pin in pins.items():
+                adversarial.replay(root, archive, values, gate, pin)
+        _planned_reports(archive, pins, decode(plan))
         draft["reports"].update(pins)
-    require_fields(draft["reports"], (*campaign.GATES, *shared.GATES, *(pins or {})))
+        optional.extend(pins)
+    require_fields(draft["reports"], (*campaign.GATES, *shared.GATES, *optional))
     raw = canonical(draft) + b"\n"
     final.need(len(raw) <= final.LIMIT, "combined-draft-size")
     final.pinned(path, plan_pin)
     final.clean(root, left["expected"]["source_revision"], left["expected"]["source_fingerprint"])
-    return _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, pins)
+    return _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups)

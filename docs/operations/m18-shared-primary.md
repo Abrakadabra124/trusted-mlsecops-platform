@@ -206,9 +206,13 @@ from mlsecops.contracts import decode
 from scripts.m18_combined_retention import assemble_draft
 
 result = assemble_draft(
-    root, serving_archive, shared_archive,
-    serving_owner=serving_owner, serving_index_pin=serving_index_pin,
-    shared_owner=shared_owner, shared_index_pin=shared_index_pin,
+    root,
+    serving_archive,
+    shared_archive,
+    serving_owner=serving_owner,
+    serving_index_pin=serving_index_pin,
+    shared_owner=shared_owner,
+    shared_index_pin=shared_index_pin,
     plan_pin=plan_pin,
 )
 output = root / ".runtime/m18-combined-drafts"
@@ -242,6 +246,8 @@ assert set(draft["retained"]) == {"M13", "M15"}
 
 ## Расширение до десяти отчётов с M08 и M09
 
+Для добавления к этим десяти отчётам M01, M04, M05 и M20 используйте [отдельный архив изоляции](m18-isolation-primary.md). Исторические результаты ниже относятся к версии на десять отчётов.
+
 Этот режим добавляет к восьми исходным проверкам два отчёта об устойчивости модели и обучении. Он нужен для восстановления после утраты рабочих каталогов. Результат является частным черновиком, который нельзя использовать как разрешение на выпуск.
 
 ### Что подготовить
@@ -253,16 +259,29 @@ assert set(draft["retained"]) == {"M13", "M15"}
 
 ```python
 result = assemble_draft(
-    root, serving_archive, shared_archive,
-    serving_owner=serving_owner, serving_index_pin=serving_index_pin,
-    shared_owner=shared_owner, shared_index_pin=shared_index_pin,
+    root,
+    serving_archive,
+    shared_archive,
+    serving_owner=serving_owner,
+    serving_index_pin=serving_index_pin,
+    shared_owner=shared_owner,
+    shared_index_pin=shared_index_pin,
     plan_pin=plan_pin,
     adversarial_archive=private_gate_archive,
     adversarial_pins={"M08": m08_pin, "M09": m09_pin},
 )
 draft = decode(final.blob(root / ".runtime/m18-combined-drafts", result["index_sha256"]))
 assert set(draft["reports"]) == {
-    "M02", "M03", "M07", "M08", "M09", "M11", "M12", "M13", "M14", "M15"
+    "M02",
+    "M03",
+    "M07",
+    "M08",
+    "M09",
+    "M11",
+    "M12",
+    "M13",
+    "M14",
+    "M15",
 }
 assert draft["status"] == "inconclusive" and draft["release_ready"] is False
 ```

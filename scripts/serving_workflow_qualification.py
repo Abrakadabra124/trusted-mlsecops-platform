@@ -87,6 +87,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('phase == "M15" and not retention', action)
         self.assertEqual(action.count("preflight(root, state, retention"), 2)
 
+    def test_retained_isolation_and_authority_use_original_producer_pins(self):
+        capture = next(s for s in self.steps if "scripts.m18_isolation_retention capture" in s)
+        replay = next(s for s in self.steps if "scripts.m18_isolation_retention replay" in s)
+        self.assertIn(
+            "authority=$(sha256sum .runtime/evidence/M20.json",
+            next(s for s in self.steps if "id: evaluated\n" in s),
+        )
+        self.assertGreater(self.text.index(capture), self.text.index("id: isolated\n"))
+        self.assertLess(
+            self.text.index(capture), self.text.index("Replace fenced training cluster")
+        )
+        self.assertGreater(self.text.index(replay), self.text.index("id: stop_cluster"))
+        for step in (capture, replay):
+            self.assertIn("M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}", step)
+            for g, source in (
+                ("M01", "foundation.outputs.sha256"),
+                ("M04", "evaluated.outputs.access"),
+                ("M05", "isolated.outputs.sha256"),
+                ("M20", "evaluated.outputs.authority"),
+            ):
+                self.assertIn(g + "_REPORT_SHA256: ${{ steps." + source + " }}", step)
+        for name in ("isolation_primary", "stop_cluster", "stop_sql"):
+            self.assertIn("steps." + name + ".outcome == 'success'", replay)
+
     def test_adversarial_retention_precedes_cluster_replacement_and_replay_requires_cleanup(self):
         capture = next(s for s in self.steps if "scripts.m18_delivery_freeze retain-m08-m09" in s)
         replay = next(s for s in self.steps if "scripts.m18_delivery_freeze replay-m08-m09" in s)
