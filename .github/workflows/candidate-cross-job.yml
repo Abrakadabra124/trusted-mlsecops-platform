@@ -68,7 +68,7 @@ jobs:
               "ci_campaign_journal", "ci_campaign_terminal", "ci_serving_job",
               "ci_campaign_image", "ci_source_image", "ci_source_image_native",
               "ci_campaign_source", "ci_primary_carrier", "ci_primary_store", "ci_primary_handoff",
-              "ci_primary_job", "ci_terminal_primary",
+              "ci_primary_job", "ci_terminal_primary", "ci_primary_draft",
               "ci_original_bootstrap", "ci_original_publish", "ci_origin_backup",
               "ci_tip_witness", "ci_operator_tip",
           )

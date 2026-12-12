@@ -1,6 +1,7 @@
 """Private transport of a completed receiver's primary evidence for historical replay."""
 
 import secrets
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -109,8 +110,9 @@ def seal(root, result, *, role, key, run_owner, source):
     return MAGIC + nonce + aead.encrypt(nonce, plain, MAGIC + canonical(binding)), public
 
 
-def replay(root, packet, *, role, key, run_owner, source, trusted_public, owner, origin):
-    """Require receiver key and producer expectations from independent channels."""
+@contextmanager
+def restored(root, packet, *, role, key, run_owner, source, trusted_public, owner, origin):
+    """Keep the original objects alive only while a verified reader needs them."""
     binding = context(role, run_owner, source)
     require_fields(owner, OWNER)
     need(
@@ -139,6 +141,26 @@ def replay(root, packet, *, role, key, run_owner, source, trusted_public, owner,
     with TemporaryDirectory(prefix="primary-restore-", dir=runtime) as temporary:
         destination = Path(temporary) / "retained"
         carrier.unpack(root, destination, payload, role=role, index_pin=record["index_pin"])
+        del plain, payload, packet
         result = ROLES[role].replay(root, destination, index_pin=record["index_pin"], **args)
-    need(result["release_ready"] is False and digest(canonical(result)) == record["replay_sha256"])
-    return result
+        need(
+            result["release_ready"] is False
+            and digest(canonical(result)) == record["replay_sha256"]
+        )
+        yield dict(archive=destination, index_pin=record["index_pin"], owner=args, result=result)
+
+
+def replay(root, packet, *, role, key, run_owner, source, trusted_public, owner, origin):
+    """Require receiver key and producer expectations from independent channels."""
+    with restored(
+        root,
+        packet,
+        role=role,
+        key=key,
+        run_owner=run_owner,
+        source=source,
+        trusted_public=trusted_public,
+        owner=owner,
+        origin=origin,
+    ) as view:
+        return view["result"]

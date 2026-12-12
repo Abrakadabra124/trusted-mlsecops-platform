@@ -44,6 +44,12 @@ class CampaignWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.flow = FLOW.read_text(encoding="utf-8")
 
+    def test_operator_draft_checked_offline_only(self):
+        contracts = job(self.flow, "contracts")
+        self.assertIn('"ci_primary_draft"', contracts)
+        self.assertNotIn("-m scripts.ci_primary_draft", self.flow)
+        self.assertNotIn("CANDIDATE_DRAFT_CONFIG", self.flow)
+
     def test_dispatch_graph_and_closed_permissions(self):
         self.assertIn("          - run-original-campaign\n", self.flow)
         image = job(self.flow, "image")

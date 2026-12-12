@@ -12,15 +12,14 @@ from scripts import ci_serving_retention as serving
 from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_shared_retention as shared
 
-ROOT = Path(__file__).resolve().parents[1]
 MAGIC = b"MLSCAS\x00\x01"
 
 
 class CarrierTests(unittest.TestCase):
     def setUp(self):
-        runtime = ROOT / ".runtime"
-        runtime.mkdir(exist_ok=True)
-        self.root = Path(self.enterContext(TemporaryDirectory(dir=runtime)))
+        # A nested checkout plus the full object digest can exceed Windows MAX_PATH.
+        # Keep the real .runtime boundary under a private, independent fixture root.
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.runtime = self.root / ".runtime"
         self.source = self.runtime / "source"
         self.target = self.runtime / "received"
@@ -146,13 +145,13 @@ class CarrierTests(unittest.TestCase):
                 patch.object(retention, "inventory", return_value=(self.files, self.objects, last)),
                 patch.object(retention, "verify", return_value={}),
             ):
-                with TemporaryDirectory(dir=ROOT / ".runtime") as name:
+                with TemporaryDirectory(dir=self.runtime) as name:
                     archive = Path(name)
                     archive.rmdir()  # retain owns creation; the context owns test cleanup.
-                    result = retention.retain(ROOT, self.source, archive, **owner)
+                    result = retention.retain(self.root, self.source, archive, **owner)
                     pin = result if role == "shared" else result["index_pin"]
                     expected = final.blob(archive, pin)
-                    data = carrier.pack(ROOT, archive, role=role, index_pin=pin)
+                    data = carrier.pack(self.root, archive, role=role, index_pin=pin)
                 restored = self.runtime / role
                 carrier.unpack(self.root, restored, data, role=role, index_pin=pin)
                 retention.replay(self.root, restored, index_pin=pin, **owner)

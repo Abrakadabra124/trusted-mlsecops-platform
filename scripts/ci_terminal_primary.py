@@ -1,5 +1,6 @@
 """Independent historical primary replay for ci_campaign_terminal.cleanup."""
 
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 
 from mlsecops.contracts import Rejected, canonical, digest, require_fields
@@ -16,7 +17,7 @@ def _need(ok):
         raise Rejected("terminal_primary_unconfirmed")
 
 
-def replayer(root, *, api, release, key, receiver_keys, read_asset):
+def pair_reader(root, *, api, release, key, receiver_keys, read_asset):
     """Bind an operator-pinned primary release and independent retained asset reader.
 
     receiver_keys maps each role to {job_id, public} from that exact job's
@@ -35,11 +36,8 @@ def replayer(root, *, api, release, key, receiver_keys, read_asset):
         keys[role] = (assets._number(row["job_id"]), journal._public(row["public"]))
     _need(callable(read_asset))
 
-    def replay(*, run_owner, source, tip, checkpoint, terminal):
-        binding = dict(
-            run_owner=run_owner, source=source, tip=tip, checkpoint=checkpoint, terminal=terminal
-        )
-        binding_pin = digest(canonical(binding))
+    @contextmanager
+    def restore(*, run_owner, source, checkpoint, terminal):
         jobs = terminal["jobs"]
         same(jobs.get("producer"), {"conclusion": "success"})
         job_ids = {assets._number(jobs["producer"]["id"])}
@@ -69,22 +67,43 @@ def replayer(root, *, api, release, key, receiver_keys, read_asset):
         )
         for stem in assets.PACKETS:
             retained(stem)
-        for role, (_, public) in keys.items():
-            packet = store.get_unverified(api, release=release, role=role, **context)
-            result = primary.replay(
-                root,
-                packet,
-                role=role,
-                key=key,
-                trusted_public=public,
-                owner=identity["owner"],
-                origin=identity["origin"],
-                **context,
-            )
-            del packet
-            same(result, {"release_ready": False})
-            if role == "serving":
-                same(result["receipt"]["reports"], identity["reports"])
+        with ExitStack() as stack:
+            views = {}
+            for role, (_, public) in keys.items():
+                packet = store.get_unverified(api, release=release, role=role, **context)
+                views[role] = stack.enter_context(
+                    primary.restored(
+                        root,
+                        packet,
+                        role=role,
+                        key=key,
+                        trusted_public=public,
+                        owner=identity["owner"],
+                        origin=identity["origin"],
+                        **context,
+                    )
+                )
+                del packet
+                result = views[role]["result"]
+                same(result, {"release_ready": False})
+                if role == "serving":
+                    same(result["receipt"]["reports"], identity["reports"])
+            yield views
+
+    return restore
+
+
+def replayer(root, *, api, release, key, receiver_keys, read_asset):
+    """Cleanup receives only a verification result after both temporary views close."""
+    restore = pair_reader(
+        root, api=api, release=release, key=key, receiver_keys=receiver_keys, read_asset=read_asset
+    )
+
+    def replay(*, run_owner, source, tip, checkpoint, terminal):
+        context = dict(run_owner=run_owner, source=source, checkpoint=checkpoint, terminal=terminal)
+        binding_pin = digest(canonical(dict(context, tip=tip)))
+        with restore(**context):
+            pass
         return dict(verified=True, binding_sha256=binding_pin, read_asset=read_asset)
 
     return replay

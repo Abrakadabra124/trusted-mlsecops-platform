@@ -1,0 +1,471 @@
+"""Two private receiver packets, a pinned plan and read-only operator state."""
+
+import io
+import os
+import runpy
+import sys
+import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+from mlsecops import signing
+from mlsecops.contracts import Rejected, canonical, digest
+from scripts import ci_campaign_handoff_qualification as campaign
+from scripts import ci_campaign_journal_qualification as journal_fixture
+from scripts import ci_campaign_terminal_qualification as terminal
+from scripts import ci_terminal_primary_qualification as retained
+
+
+class ParallelRead(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        retained.TerminalPrimaryTests.setUpClass()
+        cls.addClassCleanup(retained.TerminalPrimaryTests.doClassCleanups)
+
+    def setUp(self):
+        from scripts import ci_primary_draft as draft
+
+        self.draft = draft
+        fx = self.fx = retained.TerminalPrimaryTests()
+        self.addCleanup(fx.doCleanups)
+        fx.setUp()
+        root = self.root = fx.fx.root
+        self.output = root / ".runtime" / draft.STORE
+        self.addCleanup(self.check_temporary)
+        jobs = fx.caller.rows[terminal.JOB_LIST]
+        for number, name in enumerate(("contracts", "image", "image_cleanup", "access"), 20):
+            jobs["jobs"].append(
+                dict(
+                    jobs["jobs"][0],
+                    id=number,
+                    name=name,
+                    conclusion="skipped" if name == "access" else "success",
+                )
+            )
+        jobs["total_count"] = len(jobs["jobs"])
+        self.config = dict(
+            **fx.binding,
+            journal_release=journal_fixture.PIN.copy(),
+            origin_release=dict(fx.release, release_id=702, name="ci-origin-123-1"),
+            primary_release=fx.release.copy(),
+            trusted_public=signing.encode64(b"p" * 32),
+            receiver_keys=deepcopy(fx.keys),
+            expected_jobs=[j["name"] for j in jobs["jobs"]],
+            plan_sha256=digest(b"pre-registered"),
+        )
+        self.opts = dict(
+            reader_api=fx.api,
+            source_api=fx.caller.public_api,
+            key=campaign.KEY,
+            tip_folder=Path("outside"),
+            config=self.config,
+        )
+        self.tip = self.enterContext(
+            patch.object(draft.operator, "read_pin", return_value=terminal.TIP)
+        )
+        self.journal = self.enterContext(
+            patch.object(
+                draft.journal,
+                "recover",
+                return_value=dict(complete=True, tip=terminal.TIP, checkpoint=fx.fx.journal[-1]),
+            )
+        )
+        self.backup = self.enterContext(patch.object(draft.backup, "reader", return_value=fx.read))
+        self.enterContext(patch.object(draft.final, "clean"))
+        self.plan = root / ".runtime/evidence/M18-plan.json"
+        self.plan.parent.mkdir(parents=True, exist_ok=True)
+        self.plan.write_bytes(b"pre-registered")
+        self.addCleanup(self.plan.unlink, missing_ok=True)
+        self.assemble = self.enterContext(
+            patch.object(
+                draft.combined,
+                "assemble_draft",
+                return_value=dict(
+                    index_sha256=digest(b"draft"), status="inconclusive", release_ready=False
+                ),
+            )
+        )
+
+    def check_temporary(self):
+        self.assertFalse(list((self.root / ".runtime").glob("primary-restore-*")))
+        self.assertFalse(self.fx.api.uploads)
+        self.assertFalse(self.fx.caller.private.mutations)
+
+    def refuse(self):
+        with self.assertRaises(Rejected):
+            self.draft.assemble(self.root, **self.opts)
+        self.assemble.assert_not_called()
+
+    def test_refuse_before_private_import(self):
+        jobs = self.fx.caller.rows[terminal.JOB_LIST]["jobs"]
+        for target, delta in (
+            (self.config, dict(plan_sha256="0" * 64)),
+            (self.config, dict(origin_release=self.config["primary_release"])),
+            (self.config, dict(expected_jobs=["shared", "serving", "producer"])),
+            (jobs[-2], dict(conclusion="failure")),
+            (jobs[-1], dict(conclusion="success")),
+            (jobs[1], dict(status="in_progress")),
+            (self.fx.caller.rows[terminal.ATTEMPT], dict(conclusion="failure")),
+            (self.config["run_owner"], dict(run_attempt=2)),
+        ):
+            with self.subTest(field=next(iter(delta))), patch.dict(target, delta):
+                self.refuse()
+        self.tip.assert_not_called()
+        self.journal.assert_not_called()
+        self.assertEqual(self.fx.api.calls, [])
+
+    def test_no_draft_if_journal_or_receiver_changes(self):
+        with patch.dict(self.journal.return_value, complete=False):
+            self.refuse()
+        working = self.fx.fx.journal[-1]["storage"]["release_id"]
+        with patch.dict(self.config["primary_release"], release_id=working):
+            self.refuse()
+        with patch.dict(self.config["receiver_keys"]["serving"], job_id=11):
+            self.refuse()
+        self.fx.api.rows.pop()
+        self.refuse()
+        self.assertEqual(self.fx.replayed, ["shared"])
+        self.assertFalse(self.output.exists())
+
+    def test_public_job_or_plan_change_while_reading_blocks_draft(self):
+        normal = self.opts["source_api"]
+        for late in ("owner", "plan"):
+
+            def during(method, path):
+                result = normal(method, path)
+                if self.fx.replayed and path == terminal.JOB_LIST:
+                    if late == "owner":
+                        result["jobs"][1]["id"] += 500
+                    else:
+                        self.plan.write_bytes(b"changed")
+                return result
+
+            with self.subTest(late=late), patch.dict(self.opts, source_api=during):
+                self.fx.replayed.clear()
+                self.refuse()
+                self.assertEqual(self.fx.replayed, ["shared", "serving"])
+                self.plan.write_bytes(b"pre-registered")
+        self.assertFalse(self.output.exists())
+
+    def test_command_has_no_writer_or_public_receipt(self):
+        env = dict(
+            CANDIDATE_STORE_READ="reader",
+            CANDIDATE_PUBLIC_TOKEN="public",
+            CANDIDATE_TRANSFER_KEY=signing.encode64(campaign.KEY),
+            CANDIDATE_DRAFT_CONFIG="config",
+            CANDIDATE_TIP_DIRECTORY="witness",
+        )
+
+        def command(override, args):
+            stream = io.StringIO()
+            with patch.dict(os.environ, env | override, clear=True), redirect_stdout(stream):
+                code = self.draft.main(args)
+            return code, stream.getvalue().strip()
+
+        with (
+            patch.object(self.draft.operator, "_outside"),
+            patch.object(self.draft.key_files, "read", return_value=canonical(self.config)),
+            patch.object(self.draft, "PrivateClient") as private,
+            patch.object(self.draft, "PublicClient"),
+            patch.object(self.draft, "assemble") as operation,
+        ):
+            for change in (
+                dict(CANDIDATE_STORE_WRITE=""),
+                dict(GITHUB_ACTIONS="true"),
+                dict(CANDIDATE_PUBLIC_TOKEN="reader"),
+            ):
+                self.assertEqual(command(change, ["assemble"]), (1, "primary_draft=refused"))
+            self.assertEqual(command({}, ["publish"]), (1, "primary_draft=refused"))
+            operation.assert_not_called()
+            self.assertEqual(command({}, ["assemble"]), (0, "primary_draft=inconclusive"))
+            private.assert_called_once_with("reader", write=False)
+            operation.side_effect = RuntimeError("private diagnostic")
+            self.assertEqual(command({}, ["assemble"]), (1, "primary_draft=refused"))
+
+
+class OperatorCommand(unittest.TestCase):
+    def test_module_refuses_an_unsupported_operation_without_credentials(self):
+        from scripts import ci_primary_draft as draft
+
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(sys, "argv", ["ci_primary_draft", "publish"]),
+            redirect_stdout(output),
+            self.assertRaises(SystemExit) as status,
+        ):
+            runpy.run_path(draft.__file__, run_name="__main__")
+        self.assertEqual(status.exception.code, 1)
+        self.assertEqual(output.getvalue(), "primary_draft=refused\n")
+
+
+class RetainedIndex(unittest.TestCase):
+    def test_existing_missing_index_cannot_be_repaired_by_a_new_download(self):
+        from scripts import ci_primary_carrier_qualification as carrier
+        from scripts import ci_primary_draft as draft
+
+        fx = carrier.CarrierTests()
+        self.addCleanup(fx.doCleanups)
+        fx.setUp()
+        pin, _ = fx.archive()
+        view = dict(archive=fx.source, index_pin=pin, owner=fx.authority("shared"))
+        target = draft._archive(fx.root, "shared", view)
+        index = target / carrier.transfer.CAS / pin
+        index.unlink()
+        with self.assertRaises(Rejected):
+            draft._archive(fx.root, "shared", view)
+        self.assertFalse(index.exists())
+
+
+class EncryptedPair(unittest.TestCase):
+    """Actual signed model closure and receiver packets. Network and live services are fixtures."""
+
+    def publish_originals(self, owner, binding, origin, reports, api, key):
+        """Controlled synthetic upstream payloads, original signatures and journal checks."""
+        import time
+        from tempfile import TemporaryDirectory
+
+        from mlsecops import ci_transfer
+        from scripts import ci_campaign_control as control
+        from scripts import ci_campaign_handoff as publication
+        from scripts import ci_candidate_transfer as candidate
+        from scripts import ci_operator_tip as operator
+        from scripts import ci_origin_backup_qualification as originals
+        from scripts import ci_private_assets_qualification as working
+        from scripts import ci_tip_witness as witness
+
+        run = binding["run_owner"]
+        tag = f"ci-candidate-{run['run_id']}-{run['run_attempt']}"
+        self.enterContext(patch.object(working, "TAG", tag))
+        self.enterContext(patch.object(working, "REF", "refs/tags/" + tag))
+        store = originals.PrivateStore()
+        descriptor = originals.RELEASE | dict(name="ci-origin-123456-1")
+        store.origin.update(name=descriptor["name"], tag_name=descriptor["name"])
+        remote = journal_fixture.JournalAPI()
+        parent = Path(self.enterContext(TemporaryDirectory())).resolve()
+        signer = parent / "journal.pem"
+        trusted = signing.create_key(signer)
+        pins = dict(
+            **binding,
+            trusted_public=trusted,
+            origin_release=descriptor,
+            journal_release=journal_fixture.PIN.copy(),
+        )
+        append = originals.journal.publisher(
+            remote,
+            key_path=signer,
+            key=key,
+            journal=pins["journal_release"],
+            trusted_public=trusted,
+            **binding,
+        )
+        packets = {}
+        now = int(time.time())
+        for name, phase in control.PHASES.items():
+            raw = b"controlled-original" if name.startswith("candidate-") else name.encode()
+            ctx = candidate._context(owner, phase, digest(raw), now - 1, now + 1600)
+            envelope = ci_transfer.seal(raw, key=key, context=ctx)
+            packets[name] = dict(
+                context=ctx,
+                envelope=envelope,
+                ciphertext_sha256=digest(envelope),
+                handling="private",
+                release_ready=False,
+            )
+            if name.startswith("candidate-"):
+                packets[name]["manifest_sha256"] = digest(raw)
+        steps = []
+
+        def record(value):
+            steps.append((append(value), deepcopy(value)))
+
+        publication.publish(
+            store,
+            owner=owner,
+            origin=origin,
+            reports=reports,
+            packets=packets,
+            key=key,
+            checkpoint=record,
+        )
+        self.assertEqual(len(steps), 8)
+        tip, closed = steps[-1]
+        bound = dict(**binding, release=descriptor, checkpoint=closed)
+        originals.backup.copy_originals(store, key=key, **bound)
+        signed = witness.seal(tip, key=key, key_path=signer, **pins)
+        originals.backup.put_witness(store, signed, **bound)
+
+        # Expose only retained assets. No operation can read the working originals.
+        class ReadOnly:
+            def route(self, path):
+                if path.startswith(originals.ASSETS):
+                    identifier = int(path.removeprefix(originals.ASSETS))
+                    if identifier in store.saved:
+                        return store
+                    if identifier in remote.data:
+                        return remote
+                    return api
+                if path.startswith(originals.PATH):
+                    return store
+                if path.startswith(working.ROOT + "/releases/701"):
+                    return api
+                return remote
+
+            def json(self, method, path):
+                if method != "GET":
+                    raise AssertionError("read only")
+                return self.route(path).json(method, path)
+
+            def download(self, path, limit):
+                return self.route(path).download(path, limit)
+
+        folder = parent / "tip"
+        reader = ReadOnly()
+        self.assertEqual(operator.capture(folder, api=reader, key=key, **pins), tip)
+        return reader, folder, pins
+
+    def test_eight_reports_survive_both_encrypted_transfers_and_directory_removal(self):
+        import shutil
+
+        from mlsecops.contracts import decode
+        from scripts import ci_primary_draft as draft
+        from scripts import ci_primary_handoff as handoff
+        from scripts import ci_primary_store_qualification as remote
+        from scripts import m18_combined_retention_qualification as joint
+
+        class Fixture(joint.CombinedTests):
+            pass
+
+        original = joint.six.ServingExportTests.setUp
+        create, sign = signing.create_key, signing.sign
+
+        def campaign_owner(fx):
+            original(fx)
+            fx.owner["run_owner"].update(
+                repository=terminal.OWNER["repository"], producer_job="producer"
+            )
+
+        self.addCleanup(Fixture.doClassCleanups)
+        with patch.object(joint.six.ServingExportTests, "setUp", campaign_owner):
+            Fixture.setUpClass()
+        fx = Fixture()
+        self.addCleanup(fx.doCleanups)
+        fx.setUp()
+        root = fx.root
+        serving = fx.args["serving_owner"]
+        owner = {k: serving[k] for k in joint.COMMON}
+        run = owner["run_owner"]
+        source = {k: owner["expected"][k] for k in joint.transfer.delivery.SOURCE}
+        origin = dict(workspace_id="a" * 32, container_id="c" * 64, offline_pin="e" * 64)
+        binding = dict(run_owner=run, source=source)
+        key = campaign.KEY
+        api = remote.ReleaseAPI()
+        primary = remote.RELEASE | dict(name="ci-primary-123456-1", release_id=701)
+        api.release["id"] = 701
+        api.next_id = 500
+        self.enterContext(patch.object(remote, "PATH", remote.ROOT + "/releases/701"))
+        api.release.update(name=primary["name"], tag_name=primary["name"])
+        keys = {}
+        with patch.object(signing, "create_key", create), patch.object(signing, "sign", sign):
+            for job, (role, archive, replay) in enumerate(
+                (("shared", fx.pair, fx.pair_result), ("serving", fx.six, fx.six_result)), 11
+            ):
+                args = fx.args[role + "_owner"]
+                counts = {
+                    g: len(decode(joint.final.blob(archive, args["report_pins"][g]))["cases"])
+                    for g in handoff.GATES[role]
+                }
+                captured = dict(
+                    destination=archive,
+                    index_pin=fx.args[role + "_index_pin"],
+                    arguments=args,
+                    replay=replay,
+                    release_ready=False,
+                    origin=origin,
+                    cleanup_owner=run | dict(producer_job=role),
+                    cleanup=dict.fromkeys(handoff.CLEANUP[role], True),
+                    consumer_offline=digest(role.encode()),
+                    gate_counts=counts,
+                )
+                packet, public = handoff.seal(root, captured, role=role, key=key, **binding)
+                api.install(role + ".bin", packet)
+                keys[role] = dict(job_id=job, public=public)
+                shutil.rmtree(archive)
+
+        # Public job responses come only from the controlled network fixture.
+        # The real terminal reader validates both signed carriers and their owner.
+        caller = terminal.TerminalTests()
+        caller.setUp()
+        rows = caller.rows
+        jobs = rows[terminal.JOB_LIST]
+        for number, name in enumerate(("contracts", "image", "image_cleanup"), 20):
+            jobs["jobs"].append(dict(jobs["jobs"][0], name=name, id=number))
+        jobs["total_count"] = len(jobs["jobs"])
+        sha = source["source_revision"]
+        rows[terminal.BASE + "/commits/" + sha] = {"sha": sha}
+        path = terminal.BASE + "/actions/runs/" + str(run["run_id"])
+        for old, new in (
+            (terminal.RUN, path),
+            (terminal.ATTEMPT, path + "/attempts/1"),
+            (terminal.JOB_LIST, path + "/attempts/1/jobs?per_page=100"),
+        ):
+            rows[new] = rows[old]
+        for row in (rows[path], rows[path + "/attempts/1"], *jobs["jobs"]):
+            row.update(head_sha=sha, conclusion="success")
+            row["run_id" if "name" in row else "id"] = run["run_id"]
+
+        reports = {g: serving["report_pins"][g] for g in ("M02", "M03", "M07")}
+        with patch.object(signing, "create_key", create), patch.object(signing, "sign", sign):
+            reader, folder, pins = self.publish_originals(owner, binding, origin, reports, api, key)
+        config = dict(
+            **pins,
+            primary_release=primary,
+            receiver_keys=keys,
+            expected_jobs=[j["name"] for j in jobs["jobs"]],
+            plan_sha256=fx.args["plan_pin"],
+        )
+
+        def assemble():
+            return draft.assemble(
+                root,
+                reader_api=reader,
+                source_api=caller.public_api,
+                config=config,
+                key=key,
+                tip_folder=folder,
+            )
+
+        with redirect_stdout(io.StringIO()) as output:
+            result = assemble()
+            self.assertEqual((result["status"], result["release_ready"]), ("inconclusive", False))
+            self.assertEqual(assemble(), result)
+            self.assertFalse(list(fx.runtime.glob("primary-restore-*")))
+            index = decode(joint.final.blob(fx.output, result["index_sha256"]))
+            self.assertEqual(
+                set(index["reports"]), {"M02", "M03", "M07", "M11", "M12", "M13", "M14", "M15"}
+            )
+            for name, pin in index["reports"].items():
+                role = "shared" if name in ("M11", "M12") else "serving"
+                archive = fx.runtime / draft.STORE / "123456-1" / role
+                report = decode(joint.final.blob(archive, pin))
+                self.assertEqual(report["gate"], name)
+                for ref in report["artifact_hashes"].values():
+                    joint.final.blob(archive, ref)
+            damaged = (
+                fx.runtime
+                / draft.STORE
+                / "123456-1"
+                / "shared"
+                / joint.transfer.CAS
+                / index["reports"]["M11"]
+            )
+            damaged.unlink()
+            with self.assertRaises(Rejected):
+                assemble()
+            self.assertFalse(damaged.exists())
+            self.assertFalse(list(fx.runtime.glob("primary-restore-*")))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(api.uploads, [])
+        self.assertEqual(caller.private.mutations, [])
