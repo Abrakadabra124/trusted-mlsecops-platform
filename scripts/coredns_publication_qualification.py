@@ -51,27 +51,27 @@ FAILED_PRODUCER = {
 class CoreAuthorityTests(unittest.TestCase):
     def test_reviewed_producer_and_artifact_pins(self):
         pub = core.PUBLISHER
-        self.assertEqual(pub.dispatch(ENV, "45027909018"), 45027909018)
+        self.assertEqual(pub.dispatch(ENV, "49013755781"), 49013755781)
         self.assertEqual(
             (pub.EXPECTED_SOURCE, pub.JOB_ID, pub.JOB_NAME),
-            ("75ed1469660bb69bf0fc2157b9b3e4ed38993910", 137224861240, "qualify"),
+            ("639c4c13d25a3292871ba4ab6c074ca5441addbd", 150758914150, "qualify"),
         )
         self.assertEqual(
-            pub.WORKFLOW_SHA256, "5a3637fcd3e64f49eb76d077d33b1a2ca57c640c0f0eea98fd79f2f3c6fdb15e"
+            pub.WORKFLOW_SHA256, "85f338ec18ed0eb0af67c15982c82245d6cf586f30463c8345d8975727e8cdd9"
         )
         self.assertEqual(
-            pub.RECIPE, "1d7bde1eaa8639468a9e6ed2d7a71033e6536e7f0b1ae2915b58770ddeb61b3a"
+            pub.RECIPE, "3769cef5759733e5cf193bd912260f56ac42b2668df534b181659712d4cf7bcb"
         )
         self.assertEqual(
             sha256(("\n".join(pub.STEPS) + "\n").encode()).hexdigest(),
-            "cce4c76885172727fbc899874521c02371326861e67e6659834c4346a6edac29",
+            "88e17e9dc8b72432863fd4d9e2706ee88ce08506bfddcaac9f547272eb301d3e",
         )
         self.assertEqual(
             (pub.ARTIFACT_ID, pub.ZIP_SIZE, pub.ZIP_DIGEST),
             (
-                14756383824,
-                159623877,
-                "sha256:7199a842682c7579a444429efd67fe9bd5fa347eec888a46c77e0727cd7dd988",
+                16633179008,
+                159648453,
+                "sha256:02dd88c9ab221090cbf09f4277d052b19bd573010ede6a8beafc010e5f9a5815",
             ),
         )
 
@@ -148,7 +148,7 @@ class CoreAuthorityTests(unittest.TestCase):
             (
                 core.PUBLISHER,
                 "coredns",
-                "qualify/r1-coredns-kind-candidate",
+                "qualify/r1-coredns-dec12",
                 "coredns-dependency-candidate.yml",
             ),
             (etcd.PUBLISHER, "etcd", "qualify/r1-etcd-dec12", "etcd-candidate.yml"),
