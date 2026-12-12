@@ -9,6 +9,8 @@ from scripts import poisoning, poisoning_contracts, robustness_contracts, robust
 from scripts.evaluation_contracts import case_ids
 
 NAMES = {"M08": "poisoning", "M09": "robustness"}
+# The native readers and final.blob allow 16 MiB for bulk data, not for envelopes.
+BULK_LIMIT = 16 * final.LIMIT
 
 
 def contract_manifest(root, gate):
@@ -147,14 +149,20 @@ def retain(root, state, values, gate, pin):
         manifest = native["artifact_hashes"]
         final.same(sorted(manifest), sorted(material_names(gate)), "adversarial-material-inventory")
         for filename, expected in manifest.items():
-            add(final.pinned(safe_child(campaign, filename), expected))
+            limit = BULK_LIMIT if filename in ("train.json", "request-0.json") else final.LIMIT
+            add(final.pinned(safe_child(campaign, filename), expected, limit))
     add(canonical(manifest), refs["primary_materials"])
     contracts = contract_manifest(root, gate)
     add(canonical(contracts), refs["contracts"])
     base = root / "scripts" if gate == "M08" else root
     for filename, expected in contracts.items():
         add(final.pinned(safe_child(base, filename), expected))
-    add(final.pinned(safe_child(campaign, "candidate-binding.json"), refs["candidate_binding"]))
+    # Prediction receipts include the worker's entire request and response.
+    add(
+        final.pinned(
+            safe_child(campaign, "candidate-binding.json"), refs["candidate_binding"], BULK_LIMIT
+        )
+    )
     # Validate the complete graph before writing. Partial output from an I/O failure
     # cannot become a pass: verify always traverses every externally pinned object.
     check(root, gate, report, values, objects.__getitem__)

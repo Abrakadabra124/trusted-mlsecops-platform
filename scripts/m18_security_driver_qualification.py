@@ -94,6 +94,24 @@ class SecurityDriver(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.run_driver("replay", index_pin="0" * 64)
 
+    def test_isolated_export_cannot_borrow_or_silently_replace_a_shared_object(self):
+        extra = retention.final.retain(self.state, b"other gate")
+        index = self.run_driver()["index_sha256"]
+        objects = self.state / retention.ARCHIVE / "evidence/M18-objects"
+        self.assertFalse((objects / extra).exists())
+        pin = self.fixture.pins["proposal"]
+        original = retention.object_bytes(self.state, pin)
+        path = objects / pin
+        self.assertEqual(path.read_bytes(), original)
+        path.unlink()
+        with self.assertRaises(Rejected):
+            self.run_driver("replay", index_pin=index)
+        path.write_bytes(b"corrupt")
+        with self.assertRaises(Rejected):
+            self.run_driver()
+        self.assertEqual(path.read_bytes(), b"corrupt")
+        self.assertEqual(retention.object_bytes(self.state, pin), original)
+
     def test_independent_cases_seven_pins_and_original_owner_are_required(self):
         for changes in (
             {"expected_cases": "0" * 64},

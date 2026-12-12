@@ -26,11 +26,53 @@ from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_adversarial_retention as adversarial
 from scripts import m18_adversarial_retention_qualification as adversarial_fixtures
 from scripts import m18_combined_retention as combined
+from scripts import m18_security_retention_qualification as security_fixtures
 from scripts import m18_shared_retention as shared
 from scripts import m18_shared_retention_qualification as pair
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMON = ("freeze_pin", "freeze", "expected", "run_owner")
+
+
+class SecurityFragment(unittest.TestCase):
+    """Use M23's own signed fixture. Its proposal differs from the serving fixture."""
+
+    @classmethod
+    def setUpClass(cls):
+        security_fixtures.RetentionContract.setUpClass()
+        cls.addClassCleanup(security_fixtures.RetentionContract.doClassCleanups)
+
+    def test_external_index_owner_freeze_and_case_inventory_are_required(self):
+        fx = security_fixtures.RetentionContract()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        pins = dict(fx.pins, index=fx.collect()["index_sha256"])
+        archive = fx.state / combined.security.ARCHIVE
+        owner = dict(
+            freeze={transfer.delivery.PROPOSAL: pins["proposal"]},
+            run_owner=dict(
+                run_id=int(fx.owner["GITHUB_RUN_ID"]),
+                run_attempt=int(fx.owner["GITHUB_RUN_ATTEMPT"]),
+            ),
+        )
+        self.enterContext(
+            patch.object(combined.security, "case_inventory", return_value=fx.expected_cases)
+        )
+
+        def replay(external=pins, source=owner, cases=fx.expected_cases):
+            return combined._security_report(ROOT, archive, external, fx.values, source, cases)
+
+        self.assertEqual(replay(), {"M23": pins["report"]})
+        for key in pins:
+            with self.subTest(key=key), self.assertRaises(Rejected):
+                replay(external=pins | {key: digest(b"foreign")})
+        for key in ("run_id", "run_attempt"):
+            other = copy.deepcopy(owner)
+            other["run_owner"][key] += 1
+            with self.subTest(key=key), self.assertRaises(Rejected):
+                replay(source=other)
+        with self.assertRaises(Rejected):
+            replay(cases=digest(b"foreign cases"))
 
 
 class CombinedTests(unittest.TestCase):
@@ -44,6 +86,14 @@ class CombinedTests(unittest.TestCase):
         fx.setUp()
         cls.root, cls.six = fx.root, fx.destination
         cls.frozen_values = copy.deepcopy(fx.fx.values)
+        # Retain this controlled producer's signed denial and its separate successful
+        # control before the fixture deletes the source. The performance fixture adds
+        # a campaign id to the original proposal file when creating the freeze.
+        cls.promotion_report = copy.deepcopy(fx.fx.reports["M10"])
+        cls.promotion_packet = decode(
+            final.blob(fx.state, cls.promotion_report["artifact_hashes"]["promotion_primary"])
+        )
+        cls.promotion_packet["input_files"] = copy.deepcopy(fx.owner["freeze"])
         cls.runtime = cls.root / ".runtime"
         cls.pair = cls.runtime / "shared-archive"
         cls.output = cls.runtime / "m18-combined-drafts"
@@ -240,6 +290,30 @@ class CombinedTests(unittest.TestCase):
                     combined.assemble_draft(self.root, a, b, **self.args)
             left.assert_not_called()
             right.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_security_join_refuses_partial_or_overlapping_inputs_and_foreign_plan(self):
+        owner = self.args["serving_owner"]
+        pins = dict.fromkeys(("index", *combined.security.PIN_FIELDS), digest(b"foreign"))
+        pins["proposal"] = owner["freeze"][transfer.delivery.PROPOSAL]
+        archive = self.runtime / "security-archive"
+        with self.replay_results() as (left, right):
+            for path, refs in (
+                (archive, None),
+                (None, pins),
+                (self.six, pins),
+                (archive, {k: v for k, v in pins.items() if k != "workspace"}),
+            ):
+                with self.assertRaises(Rejected):
+                    self.assemble(security_archive=path, security_pins=refs)
+            left.assert_not_called()
+            right.assert_not_called()
+            with (
+                patch.object(combined.security, "case_inventory", return_value=digest(b"other")),
+                patch.object(combined.security, "replay", side_effect=AssertionError),
+                self.assertRaises(Rejected),
+            ):
+                self.assemble(security_archive=archive, security_pins=pins)
         self.assertFalse(self.output.exists())
 
     def test_no_inferred_owner_or_extra_gates(self):

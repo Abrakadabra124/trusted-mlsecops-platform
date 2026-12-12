@@ -121,14 +121,19 @@ def replay(
         verify_integrity(root, state, values, integrity_pin)
         summary.setdefault("verified_source_reports", {})["M03"] = integrity_pin
     if promotion_pin is not None:
+        from scripts.m18_decision_retention import capture as retain_promotion
         from scripts.m18_promotion_replay import verify
 
         verify(state, values, receipt["freeze"], keys, promotion_pin)
+        retain_promotion(state, "M10", promotion_pin, values, receipt["freeze"], keys)
         summary.setdefault("verified_source_reports", {})["M10"] = promotion_pin
     if reproducibility_pin is not None:
+        from scripts.m18_decision_retention import capture as retain_repeat
+
         summary["reproducibility_metrics"] = verify_reproducibility(
             state, values, reproducibility_pin
         )
+        retain_repeat(state, "M06", reproducibility_pin, values, receipt["freeze"], keys)
         summary.setdefault("verified_source_reports", {})["M06"] = reproducibility_pin
     if access_pin is not None:
         verify_access(state, values, access_pin)
@@ -149,7 +154,7 @@ def replay(
             else m18_adversarial_retention.verify
         )
         summary["adversarial_materials"] = {
-            gate: action(root, state, values, gate, report_pin)
+            gate: final_evidence.checked_at(gate, action, root, state, values, gate, report_pin)
             for gate, report_pin in adversarial_pins.items()
         }
         summary.setdefault("verified_source_reports", {}).update(adversarial_pins)

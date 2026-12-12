@@ -67,6 +67,10 @@ def run(root, state, mode, *, freeze_pin, pins, owner, expected_cases, index_pin
         result = retention.collect(root, state, **args)
     else:
         result = retention.replay(root, state, index_pin=index_pin, **args)
+        archived = retention.replay(
+            root, safe_child(state, retention.ARCHIVE), index_pin=index_pin, **args
+        )
+        final.same(archived, result, "security-archive-replay")
         result["index_sha256"] = index_pin
     return dict(
         schema_version=1,

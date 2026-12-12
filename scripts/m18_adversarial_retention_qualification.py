@@ -17,7 +17,7 @@ class AdversarialRetentionContracts(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))
 
-    def build(self, gate, frozen_values=None, root=ROOT):
+    def build(self, gate, frozen_values=None, root=ROOT, *, files=None):
         name = retention.NAMES[gate]
         self.campaign = self.state / name / ("c" * 32)
         names = retention.material_names(gate)
@@ -26,12 +26,15 @@ class AdversarialRetentionContracts(unittest.TestCase):
         for filename in sorted(names - {"report.json"}):
             path = self.campaign / filename
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(canonical({"fixture": filename}) + b"\n")
+            path.write_bytes((files or {}).get(filename, canonical({"fixture": filename}) + b"\n"))
             native["artifact_hashes"][filename] = digest(path.read_bytes())
         write_json(self.campaign / "report.json", native)
         write_json(self.state / f"evidence/{name}.json", native)
         manifest = {n: digest((self.campaign / n).read_bytes()) for n in names}
-        binding = canonical({"fixture": "original worker prediction receipt"}) + b"\n"
+        binding = (files or {}).get(
+            "candidate-binding.json",
+            canonical({"fixture": "original worker prediction receipt"}) + b"\n",
+        )
         (self.campaign / "candidate-binding.json").write_bytes(binding)
         contracts = retention.contract_manifest(root, gate)
         refs = {
@@ -85,6 +88,39 @@ class AdversarialRetentionContracts(unittest.TestCase):
         path = self.state / f"evidence/{gate}.json"
         write_json(path, report)
         return values, report, digest(path.read_bytes())
+
+    def test_native_size_inputs_survive_replay_without_raising_the_document_limit(self):
+        # Use the locked 14k training rows and real request layout. No worker or model.
+        profile, train, golden, _ = retention.robustness_native.materials(ROOT)
+        request = dict(
+            action="train",
+            train=train,
+            seed=profile["training_seed"],
+            features=[row["features"] for row in golden],
+        )
+        files = {
+            "train.json": canonical(train) + b"\n",
+            "request-0.json": canonical(request) + b"\n",
+            "candidate-binding.json": canonical({"fixture": [request]}) + b"\n",
+        }
+        self.assertTrue(all(len(raw) > final.LIMIT for raw in files.values()))
+        values, _, pin = self.build("M09", files=files)
+        with self.assertRaisesRegex(Rejected, "artifact_too_large"):
+            final.pinned(self.campaign / "train.json", digest(files["train.json"]))
+        expected = retention.retain(ROOT, self.state, values, "M09", pin)
+        for name, raw in files.items():
+            path = self.campaign / name
+            path.write_bytes(raw[:-1] + b" ")
+            with self.assertRaisesRegex(Rejected, "digest-mismatch"):
+                retention.retain(ROOT, self.state, values, "M09", pin)
+            path.write_bytes(raw)
+            self.assertEqual(final.blob(self.state, digest(raw)), raw)
+        with (self.campaign / "train.json").open("wb") as stream:
+            stream.truncate(16 * final.LIMIT + 1)
+        with self.assertRaisesRegex(Rejected, "artifact_too_large"):
+            retention.retain(ROOT, self.state, values, "M09", pin)
+        shutil.rmtree(self.campaign)
+        self.assertEqual(retention.replay(ROOT, self.state, values, "M09", pin), expected)
 
     def test_self_contained_report_replay_after_source_removal(self):
         for gate in retention.NAMES:

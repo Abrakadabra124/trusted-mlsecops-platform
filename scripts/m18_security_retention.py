@@ -27,6 +27,7 @@ from mlsecops.contracts import (
 from scripts import m23_delivery
 
 PIN_FIELDS = ("report", "proposal", "sources", "inventory", "outage", "transition", "workspace")
+ARCHIVE = "m18-M23-originals"
 TRANSITION = "evidence/M23-delivery-transition.json"
 SOURCE_FIELDS = ("source_revision", "source_fingerprint")
 LIMIT = max(candidate.OUTAGE_LIMIT, 17 * 1024 * 1024)
@@ -301,6 +302,20 @@ def collect(root, state, *, values, pins, owner, expected_cases):
     )
     index_raw = canonical(index) + b"\n"
     objects[digest(index_raw)] = index_raw
+    # Keep the shared verifier's CAS and a self-contained export. The latter must
+    # never acquire an unrelated object's bytes from another gate's directory.
+    _store(state, objects)
+    _store(safe_child(state, ARCHIVE), objects)
+    return dict(
+        index_sha256=digest(index_raw),
+        report_sha256=pins["report"],
+        artifact_count=len(report["artifact_hashes"]),
+        object_count=len(objects),
+        release_ready=False,
+    )
+
+
+def _store(state, objects):
     # Validate existing objects before writing anything; never repair corruption silently.
     missing = []
     for pin, raw in objects.items():
@@ -314,13 +329,6 @@ def collect(root, state, *, values, pins, owner, expected_cases):
         final.retain(state, raw)
     for pin, raw in objects.items():
         final.need(object_bytes(state, pin) == raw, "security-object-readback")
-    return dict(
-        index_sha256=digest(index_raw),
-        report_sha256=pins["report"],
-        artifact_count=len(report["artifact_hashes"]),
-        object_count=len(objects),
-        release_ready=False,
-    )
 
 
 def replay(root, state, *, index_pin, values, pins, owner, expected_cases):

@@ -10,7 +10,9 @@ from mlsecops.storage import object_id
 from scripts import ci_serving_retention as serving
 from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_adversarial_retention as adversarial
+from scripts import m18_decision_retention as decisions
 from scripts import m18_isolation_retention as isolation
+from scripts import m18_security_retention as security
 from scripts import m18_serving_retention as primary
 from scripts import m18_shared_retention as shared
 from scripts import serving_campaign as campaign
@@ -105,13 +107,13 @@ def _frozen_values(root, archive, owner):
         view = Path(tmp)
         for name, raw in files.items():
             atomic_write(safe_child(view, name), raw)
-        values, _, _ = transfer.delivery.frozen(root, view, index)
+        values, keys, _ = transfer.delivery.frozen(root, view, index)
     final.same(
         {k: values[k] for k in transfer.IDENTITY},
         owner["expected"],
         "combined-original-identity",
     )
-    return values
+    return values, keys
 
 
 def _planned_reports(archive, pins, plan):
@@ -124,6 +126,29 @@ def _planned_reports(archive, pins, plan):
             final.same(
                 digest(canonical(sorted(members))), plan[name][gate], "combined-plan-" + name
             )
+
+
+def _security_report(root, archive, external, values, owner, cases):
+    pins = dict(external)
+    index = pins.pop("index")
+    final.same(pins["proposal"], owner["freeze"][transfer.delivery.PROPOSAL], "combined-proposal")
+    final.same(cases, security.case_inventory(root), "combined-security-cases")
+    run = owner["run_owner"]
+    result = security.replay(
+        root,
+        archive,
+        index_pin=index,
+        values=values,
+        pins=pins,
+        owner=dict(GITHUB_RUN_ID=str(run["run_id"]), GITHUB_RUN_ATTEMPT=str(run["run_attempt"])),
+        expected_cases=cases,
+    )
+    final.subset(
+        result,
+        dict(report_sha256=pins["report"], release_ready=False),
+        "combined-security-receipt",
+    )
+    return {"M23": pins["report"]}
 
 
 def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups):
@@ -166,6 +191,12 @@ def assemble_draft(
     adversarial_pins=None,
     isolation_archive=None,
     isolation_pins=None,
+    repeat_archive=None,
+    repeat_pin=None,
+    promotion_archive=None,
+    promotion_pin=None,
+    security_archive=None,
+    security_pins=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
     left, right = _owners(serving_owner, shared_owner)
@@ -180,6 +211,14 @@ def assemble_draft(
     for name, folder, external, gates in (
         ("adversarial", adversarial_archive, adversarial_pins, adversarial.NAMES),
         ("isolation", isolation_archive, isolation_pins, isolation.GATES),
+        ("repeat", repeat_archive, None if repeat_pin is None else {"M06": repeat_pin}, ("M06",)),
+        ("security", security_archive, security_pins, ("index", *security.PIN_FIELDS)),
+        (
+            "promotion",
+            promotion_archive,
+            None if promotion_pin is None else {"M10": promotion_pin},
+            ("M10",),
+        ),
     ):
         final.need((folder is None) == (external is None), "combined-partial-group")
         if folder is None:
@@ -224,7 +263,7 @@ def assemble_draft(
     final.same(extra, dict(draft, reports=right["report_pins"], retained={}), "combined-header")
     draft["reports"].update(extra["reports"])
     if groups:
-        values = _frozen_values(root, six, left)
+        values, keys = _frozen_values(root, six, left)
     optional = []
     for name, (archive, pins) in groups.items():
         if name == "isolation":
@@ -235,6 +274,11 @@ def assemble_draft(
                 values=values,
                 proposal=left["freeze"][transfer.delivery.PROPOSAL],
             )
+        elif name == "security":
+            pins = _security_report(root, archive, pins, values, left, decode(plan)["cases"]["M23"])
+        elif name in ("repeat", "promotion"):
+            ((gate, pin),) = pins.items()
+            decisions.replay(archive, gate, pin, values, left["freeze"], keys)
         else:
             for gate, pin in pins.items():
                 adversarial.replay(root, archive, values, gate, pin)
