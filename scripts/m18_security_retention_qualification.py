@@ -123,6 +123,13 @@ class RetentionContract(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw)
             owner_files[name] = digest(raw)
+        self.freeze = {
+            name: digest(name.encode())
+            for name in retention.m23_delivery.FILES.values()
+            if name != "storage.json"
+        }
+        self.freeze[retention.candidate.PROPOSAL] = self.pins["proposal"]
+        sql = digest(b"synthetic sql record")
         transition = dict(
             schema_version=1,
             inputs=dict(
@@ -139,13 +146,17 @@ class RetentionContract(unittest.TestCase):
                     )
                 },
                 policy_digest=self.values["policy"],
-                files={retention.candidate.PROPOSAL: self.pins["proposal"]},
+                files=self.freeze | {"storage.json": sql},
             ),
-            transition={},
-            outage_delivery="4" * 64,
+            transition=dict(
+                before=dict(namespace="1" * 64, volume="2" * 64),
+                after=dict(namespace="3" * 64, volume="4" * 64),
+                source_sql=sql,
+            ),
+            outage_delivery=None,
             owner_files=owner_files,
         )
-        self.pins["transition"] = self.put(retention.TRANSITION, transition)
+        self.seal_transition(transition)
         self.pins["workspace"] = digest((self.state / "workspace.json").read_bytes())
         evidence = retention.gate.reconcile(self.source_result, self.fixture.replay(), self.source)
         evidence["artifact_hashes"].update(
@@ -177,7 +188,11 @@ class RetentionContract(unittest.TestCase):
 
     def collect(self, **changes):
         args = dict(
-            values=self.values, pins=self.pins, owner=self.owner, expected_cases=self.expected_cases
+            values=self.values,
+            pins=self.pins,
+            owner=self.owner,
+            freeze=self.freeze,
+            expected_cases=self.expected_cases,
         )
         return retention.collect(ROOT, self.state, **(args | changes))
 
@@ -185,11 +200,60 @@ class RetentionContract(unittest.TestCase):
         args = dict(
             index_pin=index_pin,
             values=self.values,
+            freeze=self.freeze,
             pins=self.pins,
             owner=self.owner,
             expected_cases=self.expected_cases,
         )
         return retention.replay(ROOT, self.state, **(args | changes))
+
+    def seal_transition(self, transition):
+        # Independently reproduce the native delivery records, including the final LF.
+        previous = None
+        for stage in ("sources", "inventory", "outage"):
+            record = dict(
+                schema_version=1,
+                stage=stage,
+                owner=self.owner,
+                inputs=transition["inputs"],
+                stage_sha256=self.pins[stage],
+                previous=previous,
+            )
+            previous = digest(canonical(record) + b"\n")
+        transition["outage_delivery"] = previous
+        self.pins["transition"] = self.put(retention.TRANSITION, transition)
+
+    def test_resealed_transition_cannot_reuse_cluster_or_replace_source_files(self):
+        record = decode((self.state / retention.TRANSITION).read_bytes())
+        for field in ("namespace", "volume"):
+            changed = copy.deepcopy(record)
+            packet = changed["transition"]
+            packet["after"][field] = packet["before"][field]
+            self.seal_transition(changed)
+            with self.subTest(field=field), self.assertRaises(Rejected):
+                self.collect()
+        for name in (
+            "trusted-keys.json",
+            "storage-demo.json",
+            "storage-trust.json",
+            "storage.json",
+        ):
+            changed = copy.deepcopy(record)
+            changed["inputs"]["files"][name] = digest(b"foreign")
+            self.seal_transition(changed)
+            with self.subTest(name=name), self.assertRaises(Rejected):
+                self.collect()
+        self.assertFalse((self.state / retention.ARCHIVE).exists())
+
+    def test_resealed_index_cannot_swap_outage_chain_after_collection(self):
+        index = decode(retention.final.blob(self.state, self.collect()["index_sha256"]))
+        record = decode((self.state / retention.TRANSITION).read_bytes())
+        record["outage_delivery"] = digest(b"another run")
+        pin = retention.final.retain(self.state, canonical(record) + b"\n")
+        index["files"][retention.TRANSITION] = index["pins"]["transition"] = pin
+        changed = retention.final.retain(self.state, canonical(index) + b"\n")
+        with self.assertRaises(Rejected):
+            self.replay(changed, pins=index["pins"])
 
     def test_every_original_report_artifact_has_exact_M18_preimage(self):
         before = (self.state / "evidence/M23.json").read_bytes()
@@ -372,6 +436,7 @@ class RetentionContract(unittest.TestCase):
         stage = copy.deepcopy(self.stages["inventory"])
         stage["binding"].update(primary_sha256=primary_pin, public_sha256=public_pin)
         self.pins["inventory"] = self.put("evidence/M23-inventory.json", stage)
+        self.seal_transition(decode((self.state / retention.TRANSITION).read_bytes()))
         self.report["artifact_hashes"].update(
             {
                 "candidate-inventory-primary_sha256": primary_pin,

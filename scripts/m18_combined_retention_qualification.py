@@ -49,7 +49,7 @@ class SecurityFragment(unittest.TestCase):
         pins = dict(fx.pins, index=fx.collect()["index_sha256"])
         archive = fx.state / combined.security.ARCHIVE
         owner = dict(
-            freeze={transfer.delivery.PROPOSAL: pins["proposal"]},
+            freeze=fx.freeze.copy(),
             run_owner=dict(
                 run_id=int(fx.owner["GITHUB_RUN_ID"]),
                 run_attempt=int(fx.owner["GITHUB_RUN_ATTEMPT"]),
@@ -63,6 +63,11 @@ class SecurityFragment(unittest.TestCase):
             return combined._security_report(ROOT, archive, external, fx.values, source, cases)
 
         self.assertEqual(replay(), {"M23": pins["report"]})
+        for name in owner["freeze"]:
+            other = copy.deepcopy(owner)
+            other["freeze"][name] = digest(b"other frozen file")
+            with self.subTest(frozen=name), self.assertRaises(Rejected):
+                replay(source=other)
         for key in pins:
             with self.subTest(key=key), self.assertRaises(Rejected):
                 replay(external=pins | {key: digest(b"foreign")})

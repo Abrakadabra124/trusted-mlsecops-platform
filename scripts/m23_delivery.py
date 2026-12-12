@@ -115,6 +115,18 @@ def path(state, stage):
     return safe_child(state, "evidence/M23-delivery-" + stage + ".json")
 
 
+def delivery_record(stage, owner, inputs, stage_pin, previous):
+    """Canonical link shared by the live producer and the offline M18 reader."""
+    return dict(
+        schema_version=1,
+        stage=stage,
+        owner=owner,
+        inputs=inputs,
+        stage_sha256=stage_pin,
+        previous=previous,
+    )
+
+
 def chain(root, state, env, count=3):
     current = inputs(state, env)
     source = security_gate.source_state(root)
@@ -129,17 +141,7 @@ def chain(root, state, env, count=3):
         )
         schema.version(record["schema_version"])
         stage_pin = schema.hexadecimal(env["M23_" + stage.upper() + "_SHA256"])
-        same(
-            record,
-            dict(
-                schema_version=1,
-                stage=stage,
-                owner=owner,
-                inputs=current,
-                stage_sha256=stage_pin,
-                previous=previous,
-            ),
-        )
+        same(record, delivery_record(stage, owner, current, stage_pin, previous))
         packet = security_gate.read_stage(state, stage, stage_pin, source, methods, owner)
         times.extend(datetime.fromisoformat(packet[k]) for k in ("started_at", "finished_at"))
         records[stage], previous = record, pin
@@ -167,16 +169,8 @@ def capture(root, state, stage, env):
     require(not destination.exists() and not security_gate.stage_path(state, stage).exists())
     pin = security_gate.capture(root, state, stage, operations()[stage])
     same(inputs(state, env), original)
-    record = dict(
-        schema_version=1,
-        stage=stage,
-        owner=security_gate.runner(),
-        inputs=original,
-        stage_sha256=pin,
-        previous=None
-        if index == 0
-        else env["M23_" + STAGES[index - 1].upper() + "_DELIVERY_SHA256"],
-    )
+    previous = None if index == 0 else env["M23_" + STAGES[index - 1].upper() + "_DELIVERY_SHA256"]
+    record = delivery_record(stage, security_gate.runner(), original, pin, previous)
     write_json(destination, record)
     return dict(sha256=pin, delivery=digest(canonical(record) + b"\n"))
 

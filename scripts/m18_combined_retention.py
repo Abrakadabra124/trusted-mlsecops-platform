@@ -140,6 +140,7 @@ def _security_report(root, archive, external, values, owner, cases):
         archive,
         index_pin=index,
         values=values,
+        freeze=owner["freeze"],
         pins=pins,
         owner=dict(GITHUB_RUN_ID=str(run["run_id"]), GITHUB_RUN_ATTEMPT=str(run["run_attempt"])),
         expected_cases=cases,

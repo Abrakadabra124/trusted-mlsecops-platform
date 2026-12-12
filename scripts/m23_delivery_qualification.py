@@ -253,6 +253,27 @@ class DeliveryContracts(unittest.TestCase):
             delivery.transition(self.root, self.state, self.env)
         native.assert_not_called()
 
+    def test_archived_transition_matches_native_chain_only_for_the_original_attempt(self):
+        from scripts import m18_security_retention as archive
+
+        self.make_transition()
+        record = delivery.pinned(self.state / archive.TRANSITION, self.env["M23_TRANSITION_SHA256"])
+        subject = delivery.inputs(self.state, self.env)
+        freeze = subject.pop("files")
+        freeze.pop("storage.json")
+        subject["policy"] = subject.pop("policy_digest")
+        owner = delivery.security_gate.runner()
+        pins = {k: self.env["M23_" + k.upper() + "_SHA256"] for k in delivery.STAGES}
+        pins["proposal"] = self.env["M23_PROPOSAL_SHA256"]
+        for stage in delivery.STAGES:
+            delivery.path(self.state, stage).unlink()
+        for stage in delivery.STAGES:
+            with self.subTest(stage=stage), self.assertRaises(Rejected):
+                archive._transition(record, subject, pins | {stage: "0" * 64}, owner, freeze)
+        with self.assertRaises(Rejected):
+            archive._transition(record, subject, pins, owner | {"GITHUB_RUN_ATTEMPT": "3"}, freeze)
+        archive._transition(record, subject, pins, owner, freeze)
+
     def test_occupied_retirement_directory_prevents_any_cluster_mutation(self):
         self.capture_all()
         (self.state / "M23-retired-serving").mkdir()

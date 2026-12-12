@@ -39,7 +39,7 @@ class SecurityDriver(unittest.TestCase):
             schema_version=1,
             **self.fixture.source,
             image_id=self.fixture.values["image_id"],
-            freeze={retention.candidate.PROPOSAL: self.fixture.pins["proposal"]},
+            freeze=self.fixture.freeze.copy(),
             policy_reference="a" * 64,
         )
         self.freeze_pin = self.fixture.put(driver.freeze.RECEIPT, self.receipt)
@@ -212,6 +212,7 @@ class OriginalFreeze(unittest.TestCase):
             self.root,
             self.state,
             values=self.fixture.values,
+            freeze=self.receipt["freeze"],
             pins=self.pins,
             owner=self.owner,
             expected_cases=self.expected_cases,

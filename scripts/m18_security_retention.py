@@ -97,7 +97,39 @@ def anchors(root, values, pins, owner, expected_cases):
     final.clean(root, values["source_revision"], values["source_fingerprint"])
 
 
-def gather(root, read, pins, values):
+def _transition(record, values, pins, owner, freeze):
+    """Bind the live handoff to the four frozen files and all three original stages."""
+    schema.shape(freeze, tuple(k for k in m23_delivery.FILES.values() if k != "storage.json"))
+    for pin in freeze.values():
+        schema.hexadecimal(pin)
+    final.same(freeze[candidate.PROPOSAL], pins["proposal"], "security-owner-proposal")
+    # The disposable SQL descriptor is outside the signed freeze. Its hash is
+    # anchored by the external transition pin, never by a current SQL instance.
+    schema.shape(record["inputs"]["files"], tuple(m23_delivery.FILES.values()))
+    sql = schema.hexadecimal(record["inputs"]["files"]["storage.json"])
+    expected = {
+        k: values[k]
+        for k in (
+            *SOURCE_FIELDS,
+            "image_id",
+            "candidate_reference",
+            "evaluation_reference",
+            "model_sha256",
+            "release_subject",
+            "proposal_reference",
+        )
+    }
+    expected.update(policy_digest=values["policy"], files=freeze | {"storage.json": sql})
+    previous = None
+    for stage in gate.STAGES:
+        link = m23_delivery.delivery_record(stage, owner, expected, pins[stage], previous)
+        previous = digest(canonical(link) + b"\n")
+    m23_delivery.validate_transition(
+        record, expected, dict(M23_SQL_SHA256=sql, M23_OUTAGE_DELIVERY_SHA256=previous)
+    )
+
+
+def gather(root, read, pins, values, owner, freeze):
     """Resolve known paths, never scan private runtime directories by digest."""
     files, objects = {}, {}
 
@@ -152,29 +184,7 @@ def gather(root, read, pins, values):
         transition, ("schema_version", "inputs", "transition", "outage_delivery", "owner_files")
     )
     schema.version(transition["schema_version"])
-    expected = {
-        k: values[k]
-        for k in (
-            *SOURCE_FIELDS,
-            "image_id",
-            "candidate_reference",
-            "evaluation_reference",
-            "model_sha256",
-            "release_subject",
-            "proposal_reference",
-        )
-    }
-    final.subset(
-        transition["inputs"],
-        expected | {"policy_digest": values["policy"]},
-        "security-owner-candidate",
-    )
-    final.same(
-        transition["inputs"]["files"][candidate.PROPOSAL],
-        pins["proposal"],
-        "security-owner-proposal",
-    )
-    schema.shape(transition["owner_files"], m23_delivery.OWNER_FILES)
+    _transition(transition, values, pins, owner, freeze)
     for name, pin in transition["owner_files"].items():
         take("kubernetes-security/" + name, pin)
     take("workspace.json", pins["workspace"])
@@ -276,7 +286,7 @@ def verify(root, report, files, objects, *, values, pins, owner, expected_cases)
     final.primary("M23", report, objects.__getitem__, values)
 
 
-def collect(root, state, *, values, pins, owner, expected_cases):
+def collect(root, state, *, values, pins, owner, freeze, expected_cases):
     """Return a private object index pin only after verifying every original byte."""
     anchors(root, values, pins, owner, expected_cases)
 
@@ -286,7 +296,7 @@ def collect(root, state, *, values, pins, owner, expected_cases):
         )
         return bounded_read(safe_child(state, original), LIMIT)
 
-    report, files, objects = gather(root, read, pins, values)
+    report, files, objects = gather(root, read, pins, values, owner, freeze)
     verify(
         root,
         report,
@@ -331,7 +341,7 @@ def _store(state, objects):
         final.need(object_bytes(state, pin) == raw, "security-object-readback")
 
 
-def replay(root, state, *, index_pin, values, pins, owner, expected_cases):
+def replay(root, state, *, index_pin, values, pins, owner, freeze, expected_cases):
     """Use only CAS objects and the exact source checkout; original stages may be absent."""
     anchors(root, values, pins, owner, expected_cases)
     raw = object_bytes(state, index_pin)
@@ -344,7 +354,7 @@ def replay(root, state, *, index_pin, values, pins, owner, expected_cases):
     final.same(index["expected_cases"], expected_cases, "security-case-inventory")
     final.need(type(index["files"]) is dict and 1 <= len(index["files"]) <= 64, "security-files")
     report, files, objects = gather(
-        root, lambda name: object_bytes(state, index["files"][name]), pins, values
+        root, lambda name: object_bytes(state, index["files"][name]), pins, values, owner, freeze
     )
     final.same(index["files"], files, "security-file-inventory")
     # Canonical aliases/method manifest must already exist, not merely be reconstructible.

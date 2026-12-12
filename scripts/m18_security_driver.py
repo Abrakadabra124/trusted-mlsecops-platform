@@ -62,7 +62,13 @@ def run(root, state, mode, *, freeze_pin, pins, owner, expected_cases, index_pin
         "security-freeze-proposal",
     )
     values, _, _ = final.frozen(root, state, receipt, revision, fingerprint)
-    args = dict(values=values, pins=pins, owner=owner, expected_cases=expected_cases)
+    args = dict(
+        values=values,
+        pins=pins,
+        owner=owner,
+        freeze=receipt["freeze"],
+        expected_cases=expected_cases,
+    )
     if mode == "capture":
         result = retention.collect(root, state, **args)
     else:
