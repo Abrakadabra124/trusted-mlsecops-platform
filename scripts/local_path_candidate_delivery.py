@@ -18,7 +18,10 @@ REF = "refs/heads/qualify/r1-localpath-dec12"
 RECIPE = "images/candidates/local-path/Dockerfile"
 # Pin (byte count, SHA-256) only after reviewing the hosted build and image readback.
 # A discovery run cannot supply its own approval.
-BINARY_PIN: tuple[int, str] | None = None
+BINARY_PIN: tuple[int, str] | None = (
+    52203644,
+    "85e6256838d397b2c09d6870ba09e0d6fc96157fe952ff04884aafc218a44cb7",
+)
 STOCK_BINARY_SHA256 = "2390c3c8cc37ac3cf05bce7148c54fd51d9618001511684c0eb923ddc80b4fa7"
 LIVE_CHECKS = (
     "pvc_bound",
