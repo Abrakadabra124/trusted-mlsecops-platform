@@ -10,9 +10,13 @@ from mlsecops.contracts import Rejected
 
 COMMANDS = ("etcd", "etcdctl", "etcdutl")
 
-# Populate only after independent review of the hosted two-build measurements.
-# No workflow input, environment variable or discovery result can approve itself.
-REVIEWED_SHA256: dict[str, str] = {}
+# Two independent builds in 49011958352 agreed before any candidate execution.
+# Both archives and all three extracted ELFs passed the scanner controls.
+REVIEWED_SHA256: dict[str, str] = {
+    "etcd": "af11d4536508636625e96b55b21bac91c8c2980fc4c44ea3c2c22082ebb27cc7",
+    "etcdctl": "79b4e81be5adffa66654c2ad9cfba8cae52c0f0fad1d9aa11ce278fad9e59609",
+    "etcdutl": "fc6cc57d1df1e1b37d010c357e537d02bbfe5c58f5d6c44bb0afbe5d786db87d",
+}
 
 
 def verify_binaries(work):
