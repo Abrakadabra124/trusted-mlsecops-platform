@@ -32,6 +32,20 @@ class TrackingVersionTests(unittest.TestCase):
                 for value in hashes:
                     self.assertRegex(value, r"^--hash=sha256:[0-9a-f]{64}$")
 
+    def test_servers_disable_unneeded_job_execution(self):
+        for file in ("probe.py", "server.py"):
+            with self.subTest(file=file):
+                tree = ast.parse((TRACKING / file).read_text(encoding="utf-8"))
+                values = [
+                    ast.literal_eval(value)
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Dict)
+                    for key, value in zip(node.keys, node.values, strict=True)
+                    if isinstance(key, ast.Constant)
+                    and key.value == "MLFLOW_SERVER_ENABLE_JOB_EXECUTION"
+                ]
+                self.assertEqual(values, ["false"])
+
     def test_probe_and_host_require_exact_version(self):
         for path, field in (
             (TRACKING / "probe.py", "mlflow.__version__"),

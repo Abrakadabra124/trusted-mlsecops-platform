@@ -77,6 +77,7 @@ def qualify(records):
             "MLFLOW_DISABLE_TELEMETRY": "true",
             "MLFLOW_ENABLE_REMOTE_ASSISTANT": "false",
             "MLFLOW_ENABLE_ASSISTANT_SANDBOX": "false",
+            "MLFLOW_SERVER_ENABLE_JOB_EXECUTION": "false",
         }
         arguments = [
             sys.executable,
@@ -294,6 +295,12 @@ def qualify(records):
                     "tracking_run_ids": [entry[0] for entry in tracked],
                     "record_digests": [hashlib.sha256(entry[2]).hexdigest() for entry in tracked],
                 }
+            except requests.ConnectionError:
+                # A bounded progress marker, never the URL, credentials or server log.
+                state_code = "running" if process.poll() is None else "exited"
+                raise ProbeFailure(
+                    f"tracking_connection_after_{len(cases)}_checks_{state_code}"
+                ) from None
             finally:
                 stop(process)
                 session.close()
