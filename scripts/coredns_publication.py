@@ -9,25 +9,25 @@ class CoreDNSPublisher(QualifiedPublisher):
     COMPONENT = "coredns"
     TAG_PREFIX = "1.15.0-deps-r1-"
     WORKFLOW = ".github/workflows/coredns-dependency-candidate.yml"
-    BRANCH = "qualify/r1-coredns-kind-candidate"
+    BRANCH = "qualify/r1-coredns-dec12"
     REQUIRE_PUBLIC = True
 
-    EXPECTED_SOURCE = "75ed1469660bb69bf0fc2157b9b3e4ed38993910"
-    WORKFLOW_SHA256 = "5a3637fcd3e64f49eb76d077d33b1a2ca57c640c0f0eea98fd79f2f3c6fdb15e"
-    RECIPE = "1d7bde1eaa8639468a9e6ed2d7a71033e6536e7f0b1ae2915b58770ddeb61b3a"
-    RUN_ID = 45027909018
-    JOB_ID = 137224861240
+    EXPECTED_SOURCE = "639c4c13d25a3292871ba4ab6c074ca5441addbd"
+    WORKFLOW_SHA256 = "85f338ec18ed0eb0af67c15982c82245d6cf586f30463c8345d8975727e8cdd9"
+    RECIPE = "3769cef5759733e5cf193bd912260f56ac42b2668df534b181659712d4cf7bcb"
+    RUN_ID = 49013755781
+    JOB_ID = 150758914150
     JOB_NAME = "qualify"
-    ARTIFACT_ID = 14756383824
-    ZIP_DIGEST = "sha256:7199a842682c7579a444429efd67fe9bd5fa347eec888a46c77e0727cd7dd988"
-    ZIP_SIZE = 159623877
+    ARTIFACT_ID = 16633179008
+    ZIP_DIGEST = "sha256:02dd88c9ab221090cbf09f4277d052b19bd573010ede6a8beafc010e5f9a5815"
+    ZIP_SIZE = 159648453
     STEPS = (
         "Set up job",
         "Read exact public source and check the recipe pin",
         "Run astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7",
         "Test the inventory, capability and finding gates",
         "Build twice offline and export the agreed executable hash",
-        "Compare the original findings and inspect the archived executables",
+        "Compare findings, inspect both archives and require the approved CoreDNS binary",
         "Query the candidate on UDP port 53 in its own network namespace",
         "Prepare the project workspace and pinned kind tools",
         "Verify both running CoreDNS replicas, switch and roll back",
