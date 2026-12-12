@@ -1,0 +1,66 @@
+[
+  {
+    "h1": "h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=",
+    "mod_h1": "h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=",
+    "name": "golang.org/x/net",
+    "old": "v0.62.0",
+    "version": "v0.64.0",
+    "zip_sha256": "d6118fb0b4e314f520d73c7e3eed71f5442cdeeb49e6ef141b8826f95d5080d7"
+  },
+  {
+    "h1": "h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=",
+    "mod_h1": "h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=",
+    "name": "golang.org/x/text",
+    "old": "v0.43.0",
+    "version": "v0.44.0",
+    "zip_sha256": "e51c60a7d121a493048b1638023983ce183bd5d70df1db495423ce1415663202"
+  },
+  {
+    "h1": "h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=",
+    "mod_h1": "h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=",
+    "name": "golang.org/x/crypto",
+    "old": "v0.58.0",
+    "version": "v0.60.0",
+    "zip_sha256": "9e6c799df7d9d95a47ca1773ba0d141ca6068059c9169bc79c18fe0e5b5e27a1"
+  },
+  {
+    "h1": "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+    "mod_h1": "h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=",
+    "name": "golang.org/x/sys",
+    "old": "v0.49.0",
+    "version": "v0.50.0",
+    "zip_sha256": "b115e8a144a7c9d1df3ffb8af20b283e162844b5b624a97ee342955cca69b9e6"
+  },
+  {
+    "h1": "h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=",
+    "mod_h1": "h1:BRDLHCZr2SUjIeBHHpRyQeC9xzSAVbzY2rvKgafnHf4=",
+    "name": "golang.org/x/term",
+    "old": "v0.47.0",
+    "version": "v0.48.0",
+    "zip_sha256": "3f6dfe1b6031005d556ad54027c191636299aa4496fd631d1b1dcd23ada8bec7"
+  },
+  {
+    "h1": "h1:ryxg4U63oaUYk7uOLTF37n43f4qgtGvqV4Ioit1BaEs=",
+    "mod_h1": "h1:ItcP5UNaVGG+Yc4eIYmaFLNJ4soEopkx5Y2d4lcEurs=",
+    "name": "golang.org/x/tools",
+    "old": "v0.51.0",
+    "version": "v0.52.0",
+    "zip_sha256": "90b2a941aa5f2fe87564b8e38c3f03796de2e3597b7f4c52a9a6a53201b32c48"
+  },
+  {
+    "h1": "h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=",
+    "mod_h1": "h1:u5fzIrRInkL8MaO1cbRkUHT64v303YIT5KEqpNr7jRs=",
+    "name": "golang.org/x/mod",
+    "old": "v0.41.0",
+    "version": "v0.42.0",
+    "zip_sha256": "2770e372e42c30dd498d63bb094fe257edfad6882c611f8e0d82925feac159f3"
+  },
+  {
+    "h1": "h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=",
+    "mod_h1": "h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=",
+    "name": "golang.org/x/sync",
+    "old": "v0.24.0",
+    "version": "v0.25.0",
+    "zip_sha256": "c27da17d7e217dec0c2f8c715e5ce2b92815fa76fc08da13c41a73dd6a67dfe0"
+  }
+]

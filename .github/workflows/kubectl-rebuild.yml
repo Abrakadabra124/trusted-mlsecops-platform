@@ -1,0 +1,32 @@
+name: Build a source-bound kubectl candidate
+on:
+  push:
+    branches: [qualify/r1-kubectl-12612]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rebuild:
+    if: github.repository == 'Abrakadabra124/trusted-mlsecops-platform' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: "0.12.23"
+          python-version: "3.12.15"
+          enable-cache: false
+      - name: Require clean source and offline contracts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          uv sync --locked --no-build
+          uv run --locked ruff check scripts/kubectl*.py scripts/image_node_kubectl_*.py
+          uv run --locked ruff format --check scripts/kubectl*.py scripts/image_node_kubectl_*.py
+          uv run --locked python -B -W error -m unittest scripts.kubectl_candidate_smoke_qualification scripts.kubectl_pair_qualification scripts.image_node_kubectl_qualification scripts.kubectl_rebuild_qualification
+      - name: Compile the isolated candidate from pinned sources
+        run: uv run --locked python -B -m scripts.kubectl_rebuild
