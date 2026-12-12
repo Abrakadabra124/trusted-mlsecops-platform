@@ -15,6 +15,10 @@ from scripts.ci_source_image_native import same
 KIND = "store-access-probe"
 STAGES = ("upload", "reader", "cleanup")
 ROLES = ("publisher", "reader")
+PERMISSION_MESSAGES = (
+    "Resource not accessible by personal access token",
+    "Resource not accessible by integration",
+)
 
 
 def _need(condition):
@@ -69,7 +73,16 @@ def _permission_denial(api, release_id, nonce, run, attempt):
             print("reader_check=denial_empty")
         body = decode(raw, 8192)
         print("reader_check=denial_fields")
-        _need(type(body) is dict and body.keys() <= {"message", "documentation_url", "status"})
+        if type(body) is not dict:
+            print("reader_check=denial_non_object")
+            raise Rejected("access_probe_refused")
+        if not body.keys() <= {"message", "documentation_url", "status"}:
+            # Only emit fixed labels. A known message cannot qualify an unknown schema.
+            if body.get("message") in PERMISSION_MESSAGES:
+                print("reader_check=denial_extra_with_permission_message")
+            else:
+                print("reader_check=denial_extra_fields")
+            raise Rejected("access_probe_refused")
         print("reader_check=denial_status")
         _need(body.get("status", "403") == "403")
         print("reader_check=denial_message")
@@ -78,13 +91,7 @@ def _permission_denial(api, release_id, nonce, run, attempt):
             print("reader_check=denial_generic")
         elif body == {"message": "API rate limit exceeded"}:
             print("reader_check=denial_rate_message")
-        _need(
-            body.get("message")
-            in (
-                "Resource not accessible by personal access token",
-                "Resource not accessible by integration",
-            )
-        )
+        _need(body.get("message") in PERMISSION_MESSAGES)
         print("reader_check=denial_documentation")
         url = body.get("documentation_url", "")
         _need(type(url) is str and not re.search(r"rate[\s_-]*limit|abuse", url, re.I))
