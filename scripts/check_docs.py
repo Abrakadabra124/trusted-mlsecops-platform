@@ -208,6 +208,7 @@ def main():
                 DECISION_FILE,
                 "policies/local-cpu.json",
                 "scripts/image_kubernetes_aliases_registry.json",
+                "scripts/kubectl_rebuild.lock.json",
                 "images/tracking/Dockerfile.dockerignore",
                 "images/tracking/requirements.in",
             }
