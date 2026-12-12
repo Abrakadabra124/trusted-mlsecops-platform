@@ -67,13 +67,24 @@ def inventory_matches(observation, config):
     )
 
 
+# https://vuln.go.dev/ID/GO-2026-6865.json, reviewed SHA-256
+# fc5ec92d487d0906d49662c98bfac60f0b78435ec6c4faed58a96c9641a4b976.
+# Normalize only the historical baseline assertion. Preserve every raw observation.
+COMPRESS_ALIASES = {"GHSA-fpmh-frq8-7rj8", "CVE-2026-116591"}
+
+
 def accepted(source, candidate):
     observed = {
-        (f["id"], f["package"], f["installed"], f["severity"])
+        (
+            "GO-2026-6865" if f["id"] in COMPRESS_ALIASES else f["id"],
+            f["package"],
+            f["installed"],
+            f["severity"],
+        )
         for f in source
         if f["type"] == "go-module"
     }
-    targets = {row[0] for row in BASELINE}
+    targets = {row[0] for row in BASELINE} | COMPRESS_ALIASES
     return (
         BASELINE <= observed
         and candidate["status"] == "pass"

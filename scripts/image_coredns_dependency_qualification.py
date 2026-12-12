@@ -32,6 +32,27 @@ def baseline_findings():
 
 
 class DependencyTests(unittest.TestCase):
+    def test_compress_alias_is_specific_to_the_same_finding(self):
+        rows = baseline_findings()
+        row = next(r for r in rows if r["id"] == "GO-2026-6865")
+        candidate = {"status": "pass", "findings": []}
+        for alias in ("GHSA-fpmh-frq8-7rj8", "GO-2026-6865"):
+            with patch.dict(row, id=alias):
+                self.assertTrue(qualify.accepted(rows, candidate))
+                for bad in (
+                    dict(id="GHSA-other"),
+                    dict(severity="Low"),
+                    dict(package="other"),
+                    dict(installed="v1.20.2"),
+                    dict(type="other"),
+                ):
+                    with patch.dict(row, **bad):
+                        self.assertFalse(qualify.accepted(rows, candidate))
+        for alias in ("GHSA-fpmh-frq8-7rj8", "GO-2026-6865", "CVE-2026-116591"):
+            self.assertFalse(
+                qualify.accepted(rows, dict(candidate, findings=[dict(row, id=alias)]))
+            )
+
     def test_previous_compiler_or_module_cannot_qualify(self):
         config = "sha256:" + "1" * 64
         candidate = candidate_observation(config)
