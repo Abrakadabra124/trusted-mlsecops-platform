@@ -780,9 +780,27 @@ jobs:
           M23_TRANSITION_SHA256: ${{ steps.m23_transition.outputs.sha256 }}
           M23_WORKSPACE_SHA256: ${{ steps.sql.outputs.workspace_file }}
         run: uv run --locked python -B -W error -m scripts.m18_security_driver replay
-      - name: Replay M16 M17 M19 and reconcile the reports of this campaign after verified cleanup
+      - name: Replay the captured M19 inventory after both cleanups even on later refusal
+        id: inventory_gate
+        if: ${{ !cancelled() && steps.inventory_capture.outcome == 'success' && steps.inventory_inputs.outcome == 'success' && steps.stop_sql.outcome == 'success' && steps.stop_cluster.outcome == 'success' }}
+        env:
+          M19_PROPOSAL_SHA256: ${{ steps.source.outputs.proposal }}
+          M19_DEMO_SHA256: ${{ steps.source.outputs.demo }}
+          M19_KEYS_SHA256: ${{ steps.source.outputs.keys }}
+          M19_TRUST_SHA256: ${{ steps.source.outputs.trust }}
+          M19_WORKSPACE_ID: ${{ steps.sql.outputs.workspace }}
+          M19_FLEET_INPUTS_SHA256: ${{ steps.inventory_inputs.outputs.sha256 }}
+          M19_PRIMARY_SHA256: ${{ steps.inventory_capture.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          uv run --locked python -B -W error -m mlsecops.acceptance --gate M19 --output .runtime/evidence/M19.json
+          inventory=$(sha256sum .runtime/evidence/M19.json | cut -d' ' -f1)
+          echo "sha256=$inventory" >> "$GITHUB_OUTPUT"
+          echo "M19 report SHA-256 $inventory"
+      - name: Replay M16 M17 and reconcile the reports of this campaign after verified cleanup
         id: delivery
         env:
+          M19_GATE_SHA256: ${{ steps.inventory_gate.outputs.sha256 }}
           M21_START_SHA256: ${{ steps.intake_start.outputs.start }}
           M21_CAPTURE_SHA256: ${{ steps.evaluated.outputs.capture }}
           M21_GATE_SHA256: ${{ steps.full_intake.outputs.gate }}
@@ -820,7 +838,6 @@ jobs:
           uv run --locked python -B -W error -m scripts.m17_recovery_native replay
           uv run --locked python -B -W error -m mlsecops.acceptance --gate M16 --output .runtime/evidence/M16.json
           uv run --locked python -B -W error -m mlsecops.acceptance --gate M17 --output .runtime/evidence/M17.json
-          uv run --locked python -B -W error -m mlsecops.acceptance --gate M19 --output .runtime/evidence/M19.json
           set -o pipefail
           uv run --locked python -B -W error -m scripts.m23_delivery receipt | tee .runtime/evidence/delivery-candidate.json
           echo "receipt=$(sha256sum .runtime/evidence/delivery-candidate.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

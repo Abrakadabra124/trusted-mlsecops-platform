@@ -518,7 +518,20 @@ class Workflow(unittest.TestCase):
         recovery, _ = step("-m scripts.m17_recovery_native capture")
         stop, _ = step("-m scripts.m17_recovery_native stop")
         cluster, _ = step("kind delete cluster")
-        replay, public = step("--gate M19 --output")
+        replay, inventory_gate = step("--gate M19 --output")
+        reconcile, public = step("-m scripts.m23_delivery receipt")
+        self.assertLess(replay, reconcile)
+        self.assertIn("id: inventory_gate", inventory_gate)
+        self.assertIn(
+            "if: !cancelled() && steps.inventory_capture.outcome == 'success'"
+            " && steps.inventory_inputs.outcome == 'success'"
+            " && steps.stop_sql.outcome == 'success' && steps.stop_cluster.outcome == 'success'",
+            inventory_gate.replace("${{ ", "").replace(" }}", ""),
+        )
+        self.assertNotIn("continue-on-error", inventory_gate)
+        self.assertNotIn("if:", public)
+        self.assertIn("M19_GATE_SHA256: ${{ steps.inventory_gate.outputs.sha256 }}", public)
+        self.assertIn("sha256sum .runtime/evidence/M19.json", inventory_gate)
         self.assertEqual(
             [
                 source,
@@ -561,7 +574,7 @@ class Workflow(unittest.TestCase):
         for block in (full, public):
             self.assertIn("M21_CAPTURE_SHA256: ${{ steps.evaluated.outputs.capture }}", block)
         self.assertIn("M21_GATE_SHA256: ${{ steps.full_intake.outputs.gate }}", public)
-        for block in (prepare, inventory, public):
+        for block in (prepare, inventory, inventory_gate, public):
             for key, value in (
                 ("M19_PROPOSAL_SHA256", "steps.source.outputs.proposal"),
                 ("M19_DEMO_SHA256", "steps.source.outputs.demo"),
@@ -576,14 +589,17 @@ class Workflow(unittest.TestCase):
             "M19_FLEET_INPUTS_SHA256: ${{ steps.inventory_inputs.outputs.sha256 }}", inventory
         )
         self.assertIn("M19_PRIMARY_SHA256: ${{ steps.inventory_capture.outputs.sha256 }}", public)
+        self.assertIn(
+            "M19_PRIMARY_SHA256: ${{ steps.inventory_capture.outputs.sha256 }}", inventory_gate
+        )
+        self.assertIn(
+            "M19_FLEET_INPUTS_SHA256: ${{ steps.inventory_inputs.outputs.sha256 }}", inventory_gate
+        )
         self.assertIn("T19_PRIMARY_SHA256: ${{ steps.canary.outputs.sha256 }}", public)
         self.assertIn("T19_ROLLBACK_SHA256: ${{ steps.rollback.outputs.sha256 }}", public)
         self.assertIn("T19_PRIMARY_SHA256: ${{ steps.canary.outputs.sha256 }}", durable)
         self.assertIn("id: canary", traffic)
-        self.assertLess(
-            public.index("--gate M19 --output"),
-            public.index("-m scripts.m23_delivery receipt"),
-        )
+        self.assertNotIn("--gate M19 --output", public)
         self.assertIn('for gate in intake_gates(os.environ["DELIVERY_SERVING_GATE"]):', public)
         privacy, capture_privacy = step("--gate M13 --output")
         offline, _ = step("ingress_retained(Path(")

@@ -734,6 +734,7 @@ class DeliveryContracts(unittest.TestCase):
             M17_DEMO_SHA256="a" * 64,
             M17_PROPOSAL_SHA256="b" * 64,
             M17_KEYS_SHA256="c" * 64,
+            M19_GATE_SHA256="1" * 64,
         )
         with (
             patch.dict(os.environ, env),
@@ -756,6 +757,7 @@ class DeliveryContracts(unittest.TestCase):
                 delivery.main()
             for mode in ("M11-M12", "M12", "M13"):
                 stream = io.StringIO()
+                parent = {"reports": {"M19": env["M19_GATE_SHA256"]}}
                 with (
                     patch.dict(os.environ, DELIVERY_SERVING_GATE=mode),
                     patch.object(sys, "argv", ["m23_delivery", "receipt"]),
@@ -763,15 +765,23 @@ class DeliveryContracts(unittest.TestCase):
                     patch.object(
                         delivery.controller_delivery,
                         "intake_delivery",
-                        return_value={"parent": True},
+                        return_value=parent,
                     ),
                     patch.object(delivery, "receipt", return_value={"joint": True}) as joint,
                     redirect_stdout(stream),
                 ):
+                    for foreign in ("", "2" * 64):
+                        with (
+                            patch.dict(os.environ, M19_GATE_SHA256=foreign),
+                            self.assertRaises(Rejected),
+                        ):
+                            delivery.main()
+                        self.assertEqual(stream.getvalue(), "")
+                        joint.assert_not_called()
                     delivery.main()
                 self.assertEqual(
                     delivery.decode(stream.getvalue().encode()),
-                    {"joint": True} if mode == "M11-M12" else {"parent": True},
+                    {"joint": True} if mode == "M11-M12" else parent,
                 )
                 self.assertEqual(joint.call_count, int(mode == "M11-M12"))
 

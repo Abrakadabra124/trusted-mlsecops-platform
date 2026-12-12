@@ -425,6 +425,7 @@ def main():
         scoped = controller_delivery.reconcile(state, keys_pin=env["M17_KEYS_SHA256"], **pins)
         serving = env["DELIVERY_SERVING_GATE"]
         parent = controller_delivery.intake_delivery(state, pins, scoped, serving)
+        same(parent["reports"]["M19"], schema.hexadecimal(env["M19_GATE_SHA256"]))
         result = receipt(root, state, parent, env) if serving == "M11-M12" else parent
         print(canonical(result).decode())
         return
