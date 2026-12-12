@@ -150,6 +150,29 @@ class WorkflowTests(unittest.TestCase):
                         step,
                     )
 
+    def test_intake_archive_uses_original_pins_and_requires_both_cleanups(self):
+        capture = next(s for s in self.steps if "id: intake_primary\n" in s)
+        replay = next(s for s in self.steps if "scripts.m18_delivery_freeze replay-m21" in s)
+        self.assertIn("scripts.m18_delivery_freeze retain-m21", capture)
+        self.assertLess(
+            self.text.index("scripts.controller_intake check-substitution"),
+            self.text.index(capture),
+        )
+        self.assertLess(
+            self.text.index(capture), self.text.index("scripts.controller_serving_handoff")
+        )
+        for step in (capture, replay):
+            for variable, previous in (
+                ("M18_FREEZE", "m18_freeze.outputs.sha256"),
+                ("M21_START", "intake_start.outputs.start"),
+                ("M21_CAPTURE", "evaluated.outputs.capture"),
+                ("M21_GATE", "full_intake.outputs.gate"),
+            ):
+                self.assertIn(variable + "_SHA256: ${{ steps." + previous + " }}", step)
+        for name in ("intake_primary", "stop_sql", "stop_cluster"):
+            self.assertIn("steps." + name + ".outcome == 'success'", replay)
+            self.assertLess(self.text.index("id: " + name + "\n"), self.text.index(replay))
+
     def test_security_criteria_precede_measurements_and_retention_requires_verified_cleanup(self):
         plan = next(s for s in self.steps if "id: security_plan\n" in s)
         gate = next(s for s in self.steps if "id: m23_gate\n" in s)

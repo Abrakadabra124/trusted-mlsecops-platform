@@ -16,13 +16,34 @@ from scripts.intake_denial_native import CHECK_IDS
 
 def verify(state, *, start_pin, capture_pin, demo_pin, gate_pin, revision):
     """Offline read-only consumer. All four pins come from earlier producer steps."""
-    gate = intake.pinned(state / "evidence/M21.json", gate_pin)
-    primary = intake.pinned(
-        state / "evidence/intake-gate.json", gate["artifact_hashes"]["intake_gate"]
+    return verify_records(
+        lambda name, pin: intake.pinned(state / name, pin),
+        start_pin=start_pin,
+        capture_pin=capture_pin,
+        demo_pin=demo_pin,
+        gate_pin=gate_pin,
+        revision=revision,
+        run=os.environ["GITHUB_RUN_ID"],
+        attempt=os.environ["GITHUB_RUN_ATTEMPT"],
     )
-    capture = intake.pinned(state / intake.CAPTURE, capture_pin)
-    start = intake.pinned(state / intake.START, start_pin)
-    demo = intake.pinned(state / "storage-demo.json", demo_pin)
+
+
+def component_cases():
+    return {
+        "contracts": case_ids(),
+        "denials": CHECK_IDS,
+        "native": NATIVE_CASES,
+        "kubernetes": CASE_IDS | HOST_CASES,
+    }
+
+
+def verify_records(read, *, start_pin, capture_pin, demo_pin, gate_pin, revision, run, attempt):
+    """Reconcile the same controller observations from pinned files or private objects."""
+    gate = read("evidence/M21.json", gate_pin)
+    primary = read("evidence/intake-gate.json", gate["artifact_hashes"]["intake_gate"])
+    capture = read(intake.CAPTURE, capture_pin)
+    start = read(intake.START, start_pin)
+    demo = read("storage-demo.json", demo_pin)
     owner = start["owner"]
     subject = capture["subject"]
     reference, evaluation = demo["candidate"]["candidate_reference"], demo["evaluation_reference"]
@@ -45,8 +66,8 @@ def verify(state, *, start_pin, capture_pin, demo_pin, gate_pin, revision):
         or gate["profile"] != "local-cpu"
         or gate["source_dirty"] is not False
         or gate["policy_digest"] != metadata["policy_digest"]
-        or owner["run"] != os.environ["GITHUB_RUN_ID"]
-        or owner["attempt"] != os.environ["GITHUB_RUN_ATTEMPT"]
+        or owner["run"] != run
+        or owner["attempt"] != attempt
         or gate["source_revision"] != revision
         or owner["revision"] != revision
         or primary["source_revision"] != revision
@@ -72,23 +93,13 @@ def verify(state, *, start_pin, capture_pin, demo_pin, gate_pin, revision):
         or not re.fullmatch(r"[0-9a-f]{32}", primary["campaign_id"])
     ):
         raise Rejected("M21_delivery_subject")
-    blobs = {
-        k: intake.pinned(state / path, capture["artifacts"][k])
-        for k, path in intake.PACKETS.items()
-    }
+    blobs = {k: read(path, capture["artifacts"][k]) for k, path in intake.PACKETS.items()}
     matrix = blobs["matrix"]
     intake.check_readback(matrix, blobs["readback"], evaluation, demo["evaluation"])
-    campaign = state / "intake-gate" / primary["campaign_id"] / "evidence"
+    campaign = "intake-gate/" + primary["campaign_id"] + "/evidence/"
     cases = set()
-    for name, expected_cases in (
-        ("contracts", case_ids()),
-        ("denials", CHECK_IDS),
-        ("native", NATIVE_CASES),
-        ("kubernetes", CASE_IDS | HOST_CASES),
-    ):
-        report = intake.pinned(
-            campaign / ("M21-" + name + ".json"), primary["artifact_hashes"][name]
-        )
+    for name, expected_cases in component_cases().items():
+        report = read(campaign + "M21-" + name + ".json", primary["artifact_hashes"][name])
         if name == "kubernetes" and (
             report != matrix or primary["artifact_hashes"][name] != capture["artifacts"]["matrix"]
         ):

@@ -48,6 +48,21 @@ class ReplayCli(unittest.TestCase):
                 {**required, "promotion_pin": None},
             ),
             ("replay-m06", {"M06_REPORT_SHA256": repeat}, {"reproducibility_pin": repeat}),
+            *(
+                (
+                    command,
+                    {
+                        "M21_START_SHA256": "1" * 64,
+                        "M21_CAPTURE_SHA256": "2" * 64,
+                        "M21_GATE_SHA256": "3" * 64,
+                    },
+                    dict(
+                        intake_pins=dict(start="1" * 64, capture="2" * 64, report="3" * 64),
+                        retain_intake_files=command == "retain-m21",
+                    ),
+                )
+                for command in ("retain-m21", "replay-m21")
+            ),
             ("replay-m04", {"M04_REPORT_SHA256": digest(b"M04")}, {"access_pin": digest(b"M04")}),
             (
                 "replay-m05",
@@ -85,6 +100,12 @@ class ReplayCli(unittest.TestCase):
         for command, env, field in (
             ("replay", {**inputs, "M10_OUTCOME": "success"}, "M10_REPORT_SHA256"),
             ("replay-m06", {}, "M06_REPORT_SHA256"),
+            ("retain-m21", {}, "M21_START_SHA256"),
+            (
+                "replay-m21",
+                {"M21_START_SHA256": "1" * 64, "M21_CAPTURE_SHA256": "2" * 64},
+                "M21_GATE_SHA256",
+            ),
             ("replay-m04", {}, "M04_REPORT_SHA256"),
             ("replay-m05", {}, "M05_REPORT_SHA256"),
             ("retain-m05", {}, "M05_REPORT_SHA256"),

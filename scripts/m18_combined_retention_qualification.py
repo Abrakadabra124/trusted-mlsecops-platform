@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlsecops import final_evidence as final
-from mlsecops import signing
+from mlsecops import intake_gate, signing
 from mlsecops.contracts import (
     Rejected,
     atomic_write,
@@ -119,6 +119,10 @@ class CombinedTests(unittest.TestCase):
         for name in pair.method_maps(ROOT)[1]:
             if name != "data.lock":
                 shutil.copyfile(ROOT / name, cls.root / name)
+        for module in intake_gate.CONTRACT_FILES:
+            name = Path("scripts") / (module + ".py")
+            (cls.root / "scripts").mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / name, cls.root / name)
         # M11 measures all Python files. Prepare the complete fixture before sealing it.
         for gate in adversarial.NAMES:
             for name in adversarial.contract_manifest(ROOT, gate):

@@ -91,6 +91,8 @@ def replay(
     retain_training_files=False,
     adversarial_pins=None,
     retain_adversarial_files=False,
+    intake_pins=None,
+    retain_intake_files=False,
 ):
     receipt = decode(final_evidence.pinned(safe_child(state, RECEIPT), pin))
     revision, fingerprint = receipt["source_revision"], receipt["source_fingerprint"]
@@ -158,6 +160,22 @@ def replay(
             for gate, report_pin in adversarial_pins.items()
         }
         summary.setdefault("verified_source_reports", {}).update(adversarial_pins)
+    if intake_pins is not None:
+        from scripts import m18_intake_retention as intake
+
+        args = dict(
+            pins=intake_pins,
+            values=values,
+            freeze=receipt["freeze"],
+            run_owner=dict(
+                run_id=os.environ["GITHUB_RUN_ID"], run_attempt=os.environ["GITHUB_RUN_ATTEMPT"]
+            ),
+        )
+        if retain_intake_files:
+            intake.capture(root, state, **args)
+        else:
+            intake.replay(root, safe_child(state, intake.STORE), **args)
+        summary.setdefault("verified_source_reports", {})["M21"] = intake_pins["report"]
     return summary
 
 
@@ -384,6 +402,19 @@ def main():
         pin = capture(root, state, freeze, os.environ["GITHUB_SHA"])
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
             print("sha256=" + pin, file=out)
+    elif sys.argv[1:] in (["retain-m21"], ["replay-m21"]):
+        result = replay(
+            root,
+            state,
+            os.environ["M18_FREEZE_SHA256"],
+            intake_pins=dict(
+                start=os.environ["M21_START_SHA256"],
+                capture=os.environ["M21_CAPTURE_SHA256"],
+                report=os.environ["M21_GATE_SHA256"],
+            ),
+            retain_intake_files=sys.argv[1] == "retain-m21",
+        )
+        print(canonical(result).decode())
     elif sys.argv[1:] == ["replay-m04"]:
         result = replay(
             root, state, os.environ["M18_FREEZE_SHA256"], access_pin=os.environ["M04_REPORT_SHA256"]

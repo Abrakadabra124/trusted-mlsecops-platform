@@ -102,7 +102,7 @@ class OriginalPromotion(unittest.TestCase):
                 original.capture(self.src, "M10", self.publish(), *self.args)
             self.assertFalse((self.src / "m18-M10-originals").exists())
 
-    def test_fifteen_same_candidate_reports_with_signed_denial_and_disjoint_control(self):
+    def fifteen(self):
         args = self.fx._retained_pair()
         pins = fixtures.build(self.root, self.src, self.fx.frozen_values, self.proposal)
         isolation = self.fx.runtime / "isolation-proof"
@@ -130,6 +130,12 @@ class OriginalPromotion(unittest.TestCase):
             promotion_archive=store,
             promotion_pin=pin,
         )
+        return args
+
+    def test_fifteen_same_candidate_reports_with_signed_denial_and_disjoint_control(self):
+        args = self.fifteen()
+        pin, store = args["promotion_pin"], args["promotion_archive"]
+        isolation = args["isolation_archive"]
         shutil.rmtree(self.src / "evidence")
         result = self.fx.assemble(**args)
         draft = decode(final.blob(self.fx.output, result["index_sha256"]))

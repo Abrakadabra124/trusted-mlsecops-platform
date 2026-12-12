@@ -17,6 +17,7 @@ on:
       - 'mlsecops/final_evidence.py'
       - 'scripts/m18_delivery_freeze.py'
       - 'scripts/m18_adversarial_retention*.py'
+      - 'scripts/m18_intake_retention*.py'
       - 'scripts/m18_isolation_retention*.py'
       - 'scripts/m18_decision_retention*.py'
       - 'scripts/m18_security_*.py'
@@ -101,17 +102,18 @@ jobs:
           uv run --locked ruff check .
           uv run --locked ruff format --check .
           uv run --locked python scripts/check_docs.py
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention -m unittest scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.serving_workflow_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/isolation.coverage" -o "$RUNNER_TEMP/isolation-coverage.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "isolation-coverage.json").read_text())["files"]
-          for module in ("isolation", "combined", "decision"):
-              summary = files[f"scripts/m18_{module}_retention.py"]["summary"]
+          modules = [f"scripts/m18_{name}_retention.py" for name in ("isolation", "combined", "decision", "intake")]
+          for module in [*modules, "scripts/controller_intake.py"]:
+              summary = files[module]["summary"]
               for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
                   if summary[total] <= 0 or summary[covered] * 100 < 95 * summary[total]:
-                      raise SystemExit("M18 isolation coverage below policy")
+                      raise SystemExit(f"M18 coverage below policy in {module}")
           PY
           uv run --locked python -B -W error -m unittest scripts.m18_security_retention_qualification scripts.m18_security_driver_qualification scripts.m18_serving_retention_qualification
           uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/m18-adversarial.coverage" --source=scripts.m18_adversarial_retention -m unittest scripts.m18_adversarial_retention_qualification
@@ -362,6 +364,14 @@ jobs:
         run: |
           uv run --locked python -B -W error -m scripts.controller_intake verify
           uv run --locked python -B -W error -m scripts.controller_intake check-substitution
+      - name: Retain the original M21 controller evaluation and separate matrix readback
+        id: intake_primary
+        env:
+          M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}
+          M21_START_SHA256: ${{ steps.intake_start.outputs.start }}
+          M21_CAPTURE_SHA256: ${{ steps.evaluated.outputs.capture }}
+          M21_GATE_SHA256: ${{ steps.full_intake.outputs.gate }}
+        run: uv run --locked python -B -W error -m scripts.m18_delivery_freeze retain-m21
       - name: Replace fenced training cluster with a fresh private serving SQL
         env:
           M17_KEYS_SHA256: ${{ steps.source.outputs.keys }}
@@ -663,6 +673,14 @@ jobs:
           M10_OUTCOME: ${{ steps.promotion.outcome }}
           M10_REPORT_SHA256: ${{ steps.promotion.outputs.sha256 }}
         run: uv run --locked python -B -W error -m scripts.m18_delivery_freeze replay
+      - name: Verify the original M21 archive after both cleanups
+        if: always() && steps.intake_primary.outcome == 'success' && steps.stop_sql.outcome == 'success' && steps.stop_cluster.outcome == 'success'
+        env:
+          M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}
+          M21_START_SHA256: ${{ steps.intake_start.outputs.start }}
+          M21_CAPTURE_SHA256: ${{ steps.evaluated.outputs.capture }}
+          M21_GATE_SHA256: ${{ steps.full_intake.outputs.gate }}
+        run: uv run --locked python -B -W error -m scripts.m18_delivery_freeze replay-m21
       - name: Replay four archived isolation reports after verified teardown
         if: always() && steps.isolation_primary.outcome == 'success' && steps.stop_sql.outcome == 'success' && steps.stop_cluster.outcome == 'success'
         env:
