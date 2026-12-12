@@ -1,5 +1,7 @@
 # Реализация R1
 
+13 декабря 2026 года. [M19 и M23 после очистки стенда](evidence/t21-security-inventory-replay-2026-12-13.md). В `46f4d6f` проверка M19 на четырёх развёртываниях и пересчёт по оригиналам выдали одинаковый хеш. [Ранбук M19](operations/asset-graph-troubleshooting.md) описывает независимое чтение архива и действия при потере журнала. Полная кампания завершилась отказом перед M13. M18 и R1 остаются открытыми.
+
 T21 2026-11-20: добавлены [фиксированный lifecycle serving consumer](operations/ci-serving-recovery.md)
 и [durable private primary](operations/ci-serving-primary.md). Lifecycle использует
 неизменённые exact-ID/labels/volume проверки Recovery, сохраняет SQL между
