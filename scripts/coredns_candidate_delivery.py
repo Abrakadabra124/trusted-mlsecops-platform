@@ -8,9 +8,10 @@ from pathlib import Path
 from mlsecops.ci_transfer import REPOSITORY
 from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest
 from scripts import image_audit as audit
+from scripts.image_coredns_dependency import require_approved_elf
 
 RECIPE = "images/candidates/coredns/Dockerfile"
-REF = "refs/heads/qualify/r1-coredns-kind-candidate"
+REF = "refs/heads/qualify/r1-coredns-dec12"
 
 
 def prepare(work, env):
@@ -23,6 +24,7 @@ def prepare(work, env):
         and re.fullmatch(r"[0-9a-f]{40}", revision)
     ):
         raise Rejected("invalid_coredns_delivery_run")
+    require_approved_elf(env.get("QUALIFIED_ELF", ""))
     recipe = subprocess.check_output(["git", "cat-file", "blob", f"{revision}:{RECIPE}"])
     recipe_hash = digest(recipe)
     if (

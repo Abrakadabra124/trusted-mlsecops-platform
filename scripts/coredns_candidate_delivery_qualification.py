@@ -10,11 +10,14 @@ from unittest.mock import patch
 
 from mlsecops.contracts import Rejected, canonical, digest
 from scripts import coredns_candidate_delivery as delivery
+from scripts import image_coredns_dependency as dependency
 
 
 class CoreDNSDelivery(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.elf = "e" * 64
+        self.enterContext(patch.object(dependency, "APPROVED_ELF", self.elf))
         recipe = b"FROM scratch\n"
         self.enterContext(patch.object(delivery.subprocess, "check_output", return_value=recipe))
         (self.root / "context").mkdir()
@@ -49,6 +52,7 @@ class CoreDNSDelivery(unittest.TestCase):
             QUALIFIED_RECIPE_SHA256=digest(recipe),
             QUALIFIED_ARCHIVE_SHA256=digest(self.archive.read_bytes()),
             QUALIFIED_CONFIG=self.config,
+            QUALIFIED_ELF=self.elf,
             LIVE_CONFIG=self.config,
         )
         (self.root / "candidate.id").write_text(self.config)
@@ -92,6 +96,35 @@ class CoreDNSDelivery(unittest.TestCase):
         with self.archive.open("ab") as stream:
             stream.write(b"changed after qualification")
         self.refused()
+
+    def test_unapproved_or_mismatched_elf_cannot_create_receipt(self):
+        for pin in (None, "f" * 64):
+            with patch.object(dependency, "APPROVED_ELF", pin):
+                self.refused()
+        for invalid in ("", "malformed", dependency.SOURCE_ELF):
+            with (
+                patch.object(dependency, "APPROVED_ELF", invalid),
+                patch.dict(self.env, QUALIFIED_ELF=invalid),
+            ):
+                self.refused()
+
+    def test_previous_branch_cannot_create_receipt(self):
+        with patch.dict(self.env, GITHUB_REF="refs/heads/qualify/r1-coredns-kind-candidate"):
+            self.refused()
+
+    def test_producer_branch_and_recipe_are_bound(self):
+        branch = "qualify/r1-coredns-dec12"
+        self.assertEqual(delivery.REF, "refs/heads/" + branch)
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/coredns-dependency-candidate.yml").read_text()
+        self.assertIn(f"branches: [{branch}]", workflow)
+        self.assertIn(f"github.ref == '{delivery.REF}'", workflow)
+        self.assertIn(
+            "QUALIFIED_ELF: ${{ steps.paired.outputs.elf }}", workflow.split("id: delivery")[1]
+        )
+        self.assertIn(
+            "QUALIFIED_RECIPE_SHA256: " + digest((root / delivery.RECIPE).read_bytes()), workflow
+        )
 
     def test_each_image_identity_must_match(self):
         other = "sha256:" + "a" * 64

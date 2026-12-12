@@ -2,7 +2,7 @@ name: Qualify the CoreDNS rebuild in disposable kind
 on:
   workflow_dispatch:
   push:
-    branches: [qualify/r1-coredns-kind-candidate]
+    branches: [qualify/r1-coredns-dec12]
     paths:
       - .github/workflows/coredns-dependency-candidate.yml
       - images/candidates/coredns/Dockerfile
@@ -20,11 +20,11 @@ permissions: {}
 
 jobs:
   qualify:
-    if: github.repository == 'Abrakadabra124/trusted-mlsecops-platform' && github.ref == 'refs/heads/qualify/r1-coredns-kind-candidate' && github.event.repository.visibility == 'public'
+    if: github.repository == 'Abrakadabra124/trusted-mlsecops-platform' && github.ref == 'refs/heads/qualify/r1-coredns-dec12' && github.event.repository.visibility == 'public'
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      QUALIFIED_RECIPE_SHA256: 1d7bde1eaa8639468a9e6ed2d7a71033e6536e7f0b1ae2915b58770ddeb61b3a
+      QUALIFIED_RECIPE_SHA256: d9317d646d4c4816b16915c99a2945e4613b9e9e5e132a80378caabc2fe2db8b
     defaults:
       run:
         shell: bash
@@ -64,7 +64,7 @@ jobs:
           docker buildx build --platform linux/amd64 --progress plain \
             --load --tag local/coredns-dependency:qualification context
           docker image inspect -f '{{.Id}}' local/coredns-dependency:qualification > candidate.id
-      - name: Compare the original findings and inspect the archived executables
+      - name: Compare findings, inspect both archives and require the approved CoreDNS binary
         id: paired
         run: uv run --locked --no-dev python -m scripts.image_coredns_dependency
       - name: Query the candidate on UDP port 53 in its own network namespace
@@ -125,6 +125,7 @@ jobs:
         env:
           QUALIFIED_ARCHIVE_SHA256: ${{ steps.paired.outputs.archive_sha256 }}
           QUALIFIED_CONFIG: ${{ steps.paired.outputs.config }}
+          QUALIFIED_ELF: ${{ steps.paired.outputs.elf }}
           LIVE_CONFIG: ${{ steps.adoption.outputs.live_config }}
         run: .venv/bin/python -m scripts.coredns_candidate_delivery
       - name: Upload the scanned CoreDNS archive and its receipt

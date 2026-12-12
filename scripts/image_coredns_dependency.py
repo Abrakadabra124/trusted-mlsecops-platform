@@ -20,17 +20,19 @@ from scripts.image_coredns_pair import scan_image
 
 CAPABILITY = bytes.fromhex("0100000200040000000000000000000000000000")
 SOURCE_ELF = "190dccd1d78f0f9df015076457c88cf3e92600667523282de942caaba86d2f59"
+# Pin only after reviewing the hosted reproducibility and archive measurements.
+APPROVED_ELF: str | None = None
 UPDATES = {
     "github.com/coredns/coredns": ("v0.0.0-20261021021732-a6fde3fe339c", "v1.15.0+dirty"),
     "github.com/klauspost/compress": ("v1.19.1", "v1.20.2"),
-    "golang.org/x/crypto": ("v0.57.0", "v0.59.0"),
+    "golang.org/x/crypto": ("v0.57.0", "v0.60.0"),
     "golang.org/x/mod": ("v0.41.0", "v0.42.0"),
-    "golang.org/x/net": ("v0.60.0", "v0.62.0"),
+    "golang.org/x/net": ("v0.60.0", "v0.64.0"),
     "golang.org/x/sync": ("v0.23.0", "v0.25.0"),
     "golang.org/x/sys": ("v0.49.0", "v0.50.0"),
     "golang.org/x/term": ("v0.46.0", "v0.48.0"),
     "golang.org/x/text": ("v0.42.0", "v0.44.0"),
-    "stdlib": ("go1.27.3", "go1.27.4"),
+    "stdlib": ("go1.27.3", "go1.27.5"),
 }
 BASELINE = {
     ("GO-2026-6865", "github.com/klauspost/compress", "v1.19.1", "High"),
@@ -41,6 +43,11 @@ BASELINE = {
 
 def candidate_tag(config):
     return "localhost/coredns-candidate:" + config.removeprefix("sha256:")
+
+
+def require_approved_elf(elf):
+    if not re.fullmatch(r"[0-9a-f]{64}", elf) or elf == SOURCE_ELF or elf != APPROVED_ELF:
+        raise Rejected("coredns_elf_not_approved")
 
 
 def inventory_matches(observation, config):
@@ -192,15 +199,17 @@ def compare(run):
         scans[label] = {**report, "elf_sha256": elf}
     if scans["source"]["database"] != scans["candidate"]["database"]:
         raise Rejected("coredns_db_descriptor_mismatch")
-    passed = accepted(scans["source"]["findings"], scans["candidate"])
-    if passed and (output := os.environ.get("GITHUB_OUTPUT")):
-        candidate_scan = scans["candidate"]
+    candidate_scan = scans["candidate"]
+    if not accepted(scans["source"]["findings"], candidate_scan):
+        return False
+    require_approved_elf(candidate_scan["elf_sha256"])
+    if output := os.environ.get("GITHUB_OUTPUT"):
         with Path(output).open("a", encoding="ascii") as stream:
             print(
                 f"config={config}\nelf={candidate_scan['elf_sha256']}\narchive_sha256={candidate_scan['archive_sha256']}",
                 file=stream,
             )
-    return passed
+    return True
 
 
 if __name__ == "__main__":
