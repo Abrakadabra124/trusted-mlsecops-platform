@@ -14,7 +14,7 @@ python -B -m scripts.ci_probe_fixture create "<absolute-private-directory>"
 
 ## Запуск в защищённых средах
 
-1. Для новой версии использовать отдельную ветку `qualify/store-access-v2`. Её исходный коммит указан ниже. Сверить полный SHA, блокировку ветки, применение к администраторам, запреты force-push и удаления. Выполнить на этом SHA ручной `contracts` без доступа к средам. Проверить список workflow, запрашивающих среды, и полный diff относительно ранее проверенной версии.
+1. Использовать только ранее проверенную ревизию, на которую получен отдельный допуск. Сверить полный SHA, блокировку ветки, применение к администраторам, запреты force-push и удаления. Выполнить на этом SHA ручной `contracts` без доступа к средам. Проверить список workflow, запрашивающих среды, и полный diff относительно ранее проверенной версии. Текущие условия ревью v4 находятся в конце этой инструкции.
 2. Если владелец разрешил временный перевод сред, сверить отсутствие активных запусков и по одному обновить существующие правила `candidate-store-write` и `candidate-store-read`. В каждой среде должно остаться ровно одно правило типа `branch` с точным именем проверенной заблокированной ветки. Исходные ID правил и прежнее имя сохранить приватно. [API правил веток среды](https://docs.github.com/en/rest/deployments/branch-policies).
 3. Для `candidate-cross-job.yml` выбрать `workflow_dispatch`, закреплённую ветку, операцию `verify-store-permissions` и два публичных значения оператора. Каждый job получает только секрет своей среды на последнем шаге. Успешный запуск требует всех четырёх результатов.
 
@@ -170,3 +170,53 @@ python -B -W error -m unittest scripts.ci_access_probe_qualification scripts.ci_
 в имитатор и повторное чтение описи. Эти тесты не устанавливают причину
 ответа на `d8c8878`. Для новой проверки прав в GitHub нужен отдельный
 разрешённый запуск на зафиксированном коммите.
+
+## Версия v4 для ревью, 13 декабря 2026 года
+
+[Кандидат `0f27ceffc18b654af583e72830247342854b1964`](https://github.com/Abrakadabra124/trusted-mlsecops-platform/commit/0f27ceffc18b654af583e72830247342854b1964) доступен в отдельной ветке `qualify/store-access-v4`. Дерево Git `8a0e71d03b214c94b53ce34f2b2acf21207cf4b4`. При проверке после публикации GitHub показывал `protected=false` для v4 и `protected=true` для v3. Приватный запуск v4 не разрешён. Правила сред не менялись. Ветка служит для проверки отличий.
+
+[Сравнение с последней использованной версией](https://github.com/Abrakadabra124/trusted-mlsecops-platform/compare/d8c8878fec5b6124b178a45eb8afbb6be2a25b2c...0f27ceffc18b654af583e72830247342854b1964) охватывает три файла. В workflow заменено ровно четыре вхождения имени ветки. Остальные байты совпадают. В `ci_access_probe.py` добавлены три фиксированные метки отказа. Изменения в `ci_access_probe_qualification.py` проверяют, что поля ответа не попадают в вывод. В шести вариантах на прежнем коде ожидания новых меток не выполнялись. Критерии подтверждения прав остались прежними.
+
+### Автономное воспроизведение
+
+Для отдельной чистой копии версии v4 подготовьте Python 3.12.15 и uv. На Windows выполните из каталога, где ещё нет `review-store-v4`.
+
+```powershell
+git clone --branch qualify/store-access-v4 --single-branch --depth 2 https://github.com/Abrakadabra124/trusted-mlsecops-platform.git review-store-v4
+if ($LASTEXITCODE) { throw 'clone' }
+Set-Location -LiteralPath review-store-v4
+if ((git rev-parse HEAD) -ne '0f27ceffc18b654af583e72830247342854b1964' -or (git rev-parse 'HEAD^') -ne 'd8c8878fec5b6124b178a45eb8afbb6be2a25b2c' -or (git status --porcelain)) { throw 'revision' }
+git show -s --format='%H %T %P'
+git diff --stat 'HEAD^' HEAD
+uv sync --locked --no-build --python 3.12.15
+if ($LASTEXITCODE) { throw 'sync' }
+uv sync --locked --no-build --offline --check --python 3.12.15
+if ($LASTEXITCODE) { throw 'lock' }
+.\.venv\Scripts\python.exe -B -W error -m coverage run --branch --source=scripts.ci_access_probe,scripts.ci_asset_http,scripts.ci_private_assets,scripts.ci_store_access -m unittest scripts.ci_access_probe_qualification scripts.ci_asset_http_qualification scripts.ci_private_assets_qualification scripts.ci_store_access_qualification
+if ($LASTEXITCODE) { throw 'tests' }
+.\.venv\Scripts\python.exe -m coverage report -m
+if ($LASTEXITCODE -or (git status --porcelain)) { throw 'report or checkout' }
+```
+
+В проверенной чистой копии uv 0.11.9 установил 64 пакета без сборки из исходников, включая coverage.py 7.16.2. Повторная сверка без сети подтвердила состав. SHA-256 файла `uv.lock` равен `078685aef1f4c01459a594a10a7c1d6e6896c02481e9f874c88275deb9435f2c`. Результат на Windows составил 71 из 71 за 1,957 с, покрытие четырёх модулей составило 622 из 622 строк и 90 из 90 ветвей. Внешние ответы заданы тестами. Операторские инструменты подготовки релиза находятся в рабочей ветке проекта. В изолированную версию v4 они не добавлялись.
+
+### Расширенная проверка без инфраструктуры
+
+Из блока `contracts` на `0f27cef` взяты имена 12 модулей и 14 наборов тестов. На Windows с тем же новым окружением выполнены 293 из 293 тестов за 159,574 с. Ошибок, пропусков и досрочной остановки не было. Для этой группы измерены 1468 из 1468 строк и 212 из 212 ветвей. В 293 теста входит группа из 71 проверки выше. В локальном процессе дополнительно запрещались подключения к сети и запуск дочерних процессов через Python audit hook. При проверке рабочего каталога после завершения Git не показал изменений.
+
+Для повторения того же набора в отдельной копии v4 используйте команды ниже. Они запускают тесты с контролируемыми внешними сервисами. Дополнительный локальный запрет через audit hook в этих командах не устанавливается.
+
+```powershell
+.\.venv\Scripts\python.exe -B -W error -m coverage run --branch --source=scripts.ci_campaign_control,scripts.ci_campaign_handoff,scripts.ci_campaign_publish,scripts.ci_campaign_guard,scripts.ci_campaign_producer,scripts.ci_consumer_native,scripts.ci_serving_native,scripts.ci_private_assets,scripts.ci_asset_http,scripts.ci_shared_job,scripts.ci_store_access,scripts.ci_access_probe -m unittest scripts.ci_campaign_control_qualification scripts.ci_campaign_handoff_qualification scripts.ci_campaign_publish_qualification scripts.ci_campaign_guard_qualification scripts.ci_campaign_producer_qualification scripts.ci_consumer_native_qualification scripts.ci_serving_native_qualification scripts.ci_private_assets_qualification scripts.ci_asset_http_qualification scripts.ci_shared_job_qualification scripts.ci_store_access_qualification scripts.ci_access_probe_qualification scripts.ci_private_channel_qualification scripts.ci_transfer_qualification
+if ($LASTEXITCODE) { throw 'contracts' }
+.\.venv\Scripts\python.exe -m coverage report -m
+if ($LASTEXITCODE -or (git status --porcelain)) { throw 'report or checkout' }
+```
+
+Эти результаты ограничены локальным исполнением. Отдельная проверка в GitHub Actions на этой ревизии ещё не проводилась. При её выполнении нужно проверить каждую строку отчёта покрытия по порогу workflow для каждого модуля и убедиться, что ни один тест не пропущен.
+
+### Условия перехода к измерению
+
+До отдельного допуска оставить защищённые среды на прежней ветке. Сначала сверить SHA, завершить ревью, подтвердить блокировку ветки и провести `contracts` без секретов на GitHub. Если задание `contracts` пропущено или не прошло, остановиться. Задания с секретами в этом режиме должны быть пропущены. Только после этого владелец может разрешить одно измерение с обязательным возвратом обоих правил и проверкой очистки. Прежние разрешения были однократными и уже использованы.
+
+Даже успешное будущее измерение v4 не откроет основную кампанию автоматически. Проверяющий код на `8521d3b` принимает доказательства только для прежних версий. Для изменения списка нужен отдельный просмотр точного SHA и результата попытки. До этого сохраняются отказ и исходное объяснение неопределённости HTTP 403.
