@@ -160,6 +160,7 @@ class ProbeTests(unittest.TestCase):
                     r"^reader_check=(fixture|publisher_bytes|inventory_before|write_request|"
                     r"response_created|response_other|response_forbidden|denial_body|denial_json|"
                     r"denial_fields|denial_status|denial_message|denial_documentation|"
+                    r"denial_non_object|denial_extra_fields|denial_extra_with_permission_message|"
                     r"denial_empty|denial_generic|denial_rate_message|inventory_after|inventory_unchanged)$",
                 )
         else:
@@ -181,7 +182,20 @@ class ProbeTests(unittest.TestCase):
             (403, {"message": "Forbidden"}, "denial_generic"),
             (403, {"message": "API rate limit exceeded"}, "denial_rate_message"),
             (403, {"message": "Forbidden", "status": "403"}, "denial_message"),
-            (403, DENIAL | {"unexpected": "private-detail"}, "denial_fields"),
+            (403, None, "denial_non_object"),
+            (403, ["private-detail"], "denial_non_object"),
+            (403, {"private-detail\nreader_check=inventory_unchanged": 1}, "denial_extra_fields"),
+            (403, {"message": ["private-detail"], "errors": []}, "denial_extra_fields"),
+            (
+                403,
+                DENIAL | {"unexpected": "private-detail"},
+                "denial_extra_with_permission_message",
+            ),
+            (
+                403,
+                {"message": "Resource not accessible by integration", "errors": []},
+                "denial_extra_with_permission_message",
+            ),
             (403, DENIAL | {"status": "other"}, "denial_status"),
             (403, {"message": "private-detail"}, "denial_message"),
             (403, DENIAL | {"documentation_url": "private-rate-limit"}, "denial_documentation"),
