@@ -24,6 +24,12 @@ class RebuildTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 rebuild.verify_lock(bad)
 
+    def test_require_the_independent_build_before_scanning(self):
+        for k in rebuild.REBUILD:
+            with self.subTest(field=k), self.assertRaises(Rejected):
+                rebuild.pinned({**rebuild.REBUILD, k: "0" * 64})
+        rebuild.pinned(dict(rebuild.REBUILD))
+
     def test_target_identity(self):
         record = rebuild.lock()[0]
         v = {

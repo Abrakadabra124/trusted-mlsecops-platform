@@ -245,6 +245,70 @@ def build(work, report):
     return out, versions
 
 
+# Prior isolated hosted build 49010874298, not an acceptance decision.
+REBUILD = {
+    "binary_sha256": "2bf0a2490a27e72319d016699a148ec7f7e9cfc37505165cc2f7319fbfc146f3",
+    "buildinfo_sha256": "511d650ded86e48ce46e762e9640c2e909efb6348baff8c63b824746e244a185",
+    "patched_tree": "9338eaab34b9cd12e1b41917ecca5f2176d5a673",
+    "rows_sha256": "d8e2a234fc2ba27d9d65604c0d1ef2d34f48413a1698c62710a0721d91bcad8a",
+}
+
+
+def pinned(report):
+    need(all(report.get(k) == v for k, v in REBUILD.items()), "rebuild_mismatch")
+
+
+def qualify(work, report):
+    from scripts.kubectl_candidate_smoke import smoke
+
+    out, versions = build(work, report)
+    pinned(report)
+    pair.qualify(work, report)
+    report["upstream_smoke"] = report.pop("smoke")
+    report.update(stage="rebuilt-scan", status="inconclusive")
+    cache, db, snapshot = work / "cache", report["database"], report["database_files"]
+    match_binary(pair.audit.file_hash(out), REBUILD["binary_sha256"])
+    result = pair.measure(
+        work / "rebuilt", cache, db, snapshot, versions, report["rows_sha256"], pair.STAGED
+    )
+    report["rebuilt"] = result
+    # Go marks the reviewed dependency patch as +dirty. Scan the upstream root
+    # separately as well. Keep both sets of observations and fail on either.
+    extra = work / "root-scan"
+    receipts = pair.scans._scan_coordinates(
+        extra,
+        cache,
+        db,
+        snapshot,
+        (("k8s.io/kubernetes", pair.VERSION),),
+        ("pkg:golang/k8s.io/kubernetes@" + pair.VERSION,),
+    )
+    (root,) = pair.scans._read_receipts(extra, receipts, db)
+    report["upstream_root"] = root
+    need(
+        root["module"] == "k8s.io/kubernetes"
+        and root["version"] == pair.VERSION
+        and pair.audit.snapshot(cache) == snapshot,
+        "rebuilt_database",
+    )
+    report["stage"] = "rebuilt-api"
+    report["smoke"] = smoke(
+        Path(".runtime").resolve(),
+        out,
+        sha256=REBUILD["binary_sha256"],
+        version=VERSION,
+        revision=pair.REVISION,
+    )
+    match_binary(pair.audit.file_hash(out), REBUILD["binary_sha256"])
+    if root["status"] == "fail" or result["status"] == "fail":
+        status = "fail"
+    elif root["status"] == "pass" and result["status"] == "diagnostic-clear":
+        status = "diagnostic-clear"
+    else:
+        status = "inconclusive"
+    report.update(stage="complete", status=status)
+
+
 def main():
     if not (
         os.environ.get("GITHUB_ACTIONS") == "true"
@@ -262,15 +326,18 @@ def main():
         source_tree=TREE,
         go_sha256=ARCHIVE,
         lock_sha256=LOCK,
-        scope="kubectl-isolated-build-only",
+        scope="kubectl-rebuild-comparison",
+        source_revision=pair.command(["git", "rev-parse", "HEAD"]),
+        stock_sha256=pair.inv.ELF_SHA,
+        candidate_sha256=pair.ELF,
+        source_sha256=pair.SOURCE,
     )
     try:
         with tempfile.TemporaryDirectory(
             prefix="client-build-", dir=os.environ["RUNNER_TEMP"]
         ) as path:
             work = Path(path)
-            build(work, report)
-            report.update(stage="built", status="built")
+            qualify(work, report)
     except (
         OSError,
         ValueError,
@@ -286,7 +353,7 @@ def main():
             reason=str(error) if isinstance(error, Rejected) else type(error).__name__,
         )
     pair.inv.emit(report)
-    return int(report["status"] != "built")
+    return int(report["status"] != "diagnostic-clear")
 
 
 if __name__ == "__main__":
