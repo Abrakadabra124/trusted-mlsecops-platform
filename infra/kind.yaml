@@ -17,7 +17,7 @@ nodes:
             imageTag: "3.6.17-go1.26.12-xnet0.64.0-r1-0b36b28797852de1662e0a8d5847f7ad29c9f27d@sha256:9136ee21874b9bb7ca584406c9ab67bf12a9a059bb922964352f151471346a73"
         dns:
           imageRepository: "ghcr.io/abrakadabra124/trusted-mlsecops-platform"
-          imageTag: "1.15.0-deps-r1-75ed1469660bb69bf0fc2157b9b3e4ed38993910@sha256:907db90829056dc7adc96851cedd0ffef7d82c916d92a935aa140c58333a7424"
+          imageTag: "1.15.0-deps-r1-639c4c13d25a3292871ba4ab6c074ca5441addbd@sha256:774652080a3f3a6be5a6c63eaab572a2cde1290357942e66b360aa9a63cb166d"
       - |
         kind: KubeletConfiguration
         podPidsLimit: 64

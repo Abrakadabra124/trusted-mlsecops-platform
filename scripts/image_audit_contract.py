@@ -68,12 +68,12 @@ UPSTREAM_COREDNS = CoreDNSPin(
 )
 COREDNS_REFERENCE = UPSTREAM_COREDNS.reference
 COREDNS_SPEC_IMAGE = UPSTREAM_COREDNS.spec_image
-# Producer 45027909018, public linux/amd64 readback in publisher 45029534828.
+# Producer 49013755781, public linux/amd64 readback in publisher 49014920970.
 PUBLISHED_COREDNS = CoreDNSPin(
     PROJECT_COREDNS_PREFIX,
-    "1.15.0-deps-r1-75ed1469660bb69bf0fc2157b9b3e4ed38993910",
-    "sha256:907db90829056dc7adc96851cedd0ffef7d82c916d92a935aa140c58333a7424",
-    "sha256:d2c1556be74ac5be00316f062c317b9a964cc5da83d7d1141b2ce5b9083ca7f6",
+    "1.15.0-deps-r1-639c4c13d25a3292871ba4ab6c074ca5441addbd",
+    "sha256:774652080a3f3a6be5a6c63eaab572a2cde1290357942e66b360aa9a63cb166d",
+    "sha256:0607e7ba1023b70b28ad21dab008c8f796bde5e3310f4c8a49c1757b30aaa42c",
 )
 
 
@@ -81,9 +81,9 @@ def runtime_coredns():
     return PUBLISHED_COREDNS or UPSTREAM_COREDNS
 
 
-# Run 45024790177, 197 Go and 5 dpkg rows. Full canonical observation except
+# Run 49013755781, 197 Go and 5 dpkg rows. Full canonical observation except
 # image_id, which is checked separately against the published registry pin.
-_COREDNS_REBUILD_INVENTORY = "59f58183e23f2f9d0dd1bf820cd7546f8191c82912faa93e23200950882fb325"
+_COREDNS_REBUILD_INVENTORY = "0eae69d9f8308f0d383f751664aaa270a5b7602594d8e0d6c0dabddd287ab6d0"
 
 # config -> (platform reference, row count, SHA-256 of canonical full observation
 # with packages sorted by canonical JSON). v1.14.7 is from native run 44954907094.
