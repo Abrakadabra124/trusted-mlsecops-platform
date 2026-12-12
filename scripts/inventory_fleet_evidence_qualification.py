@@ -50,7 +50,7 @@ class FourDeployments(unittest.TestCase):
         cls.owner = dict(
             source=src,
             runner=dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1"),
-            methods="e" * 64,
+            methods=evidence.sha({"fixture": "e" * 64}),
             proposal_pin="a" * 64,
         )
         image = expected["image_id"]
@@ -290,12 +290,22 @@ class FourDeployments(unittest.TestCase):
         item = self.packet["sources"]["current"]
         current = self.packet["deployments"]["primary"]["loaded"]
         stamp = datetime.now(UTC).isoformat()
+        folder = state / "evidence" / ("canary-native-" + self.campaign)
+
+        def artifact(path, name):
+            write_json(path, {"fixture": name})
+            return digest(path.read_bytes())
+
+        rows = artifact(state / "evidence" / ("canary-" + self.campaign) / "traffic.json", "rows")
         traffic = dict(
             campaign=self.campaign,
+            traffic=dict(campaign=self.campaign, primary_sha256=rows),
             candidate=dict(
                 current | item["projection"]["bindings"],
                 proposal_reference=report["proposal_reference"],
-                source_evidence_sha256="c" * 64,
+                source_evidence_sha256=artifact(
+                    folder / "candidate-source.json", "candidate-source"
+                ),
             ),
             recovery=dict(start_ns=1000, candidate=[dict(end_ns=2000)]),
             goldens=dict(
@@ -305,7 +315,7 @@ class FourDeployments(unittest.TestCase):
             ),
             started_at=stamp,
             finished_at=stamp,
-            journals=dict(candidate="a" * 64, stable="b" * 64),
+            journals={r: artifact(folder / (r + ".jsonl"), r) for r in ("candidate", "stable")},
         )
         source = {k: item[k] for k in ("proposal", "projection")}
         path = state / "evidence" / ("canary-native-" + self.campaign) / "inventory-source.json"
@@ -369,7 +379,7 @@ class FourDeployments(unittest.TestCase):
                 "replay",
                 return_value=dict(
                     requests=800,
-                    primary_traffic_sha256="e" * 64,
+                    primary_traffic_sha256=rows,
                     candidate=traffic["candidate"]["candidate_reference"],
                     model=current["model_sha256"],
                     release_subject=current["subject_sha256"],
@@ -436,8 +446,85 @@ class FourDeployments(unittest.TestCase):
                         delivered["input_digests"]["qualified_candidate_model"],
                         current["model_sha256"],
                     )
+                    self.check_archived_delivery(
+                        delivered, marker, delivery_files["delivery"]["files"]
+                    )
             finally:
                 fleet_path.write_bytes(raw)
+
+    def check_archived_delivery(self, delivered, marker, freeze):
+        from mlsecops import inventory_gate as gate
+        from scripts import m18_inventory_retention as original
+
+        state, root = self.state, self.root
+        workspace = dict(
+            product="trusted-mlsecops", schema_version=1, workspace_id=marker["workspace_id"]
+        )
+        write_json(state / "workspace.json", workspace)
+        write_json(state / "storage.json", marker)
+        report_path = state / "evidence/M19.json"
+        write_json(report_path, delivered)
+        refs = delivered["artifact_hashes"]
+        pins = dict(
+            report=digest(report_path.read_bytes()),
+            primary=refs["primary"],
+            fleet_inputs=refs["fleet_inputs"],
+            workspace=digest((state / "workspace.json").read_bytes()),
+            sql=digest((state / "storage.json").read_bytes()),
+        )
+        values = dict(**delivered["input_digests"], policy=delivered["policy_digest"])
+        args = dict(
+            pins=pins, freeze=freeze, values=values, run_owner=dict(run_id=1, run_attempt=1)
+        )
+        archive = state / original.STORE
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(original, "materials", return_value={"fixture": "e" * 64}),
+            patch.object(gate.storage_bootstrap, "inspect", side_effect=AssertionError),
+            patch.object(gate.storage_bootstrap, "validate", side_effect=AssertionError),
+        ):
+            expected = {"M19": pins["report"]}
+            self.assertEqual(original.capture(root, state, **args), expected)
+            for name in (gate.PACKET, "evidence/M19.json", "storage.json", "workspace.json"):
+                (state / name).unlink()
+            self.assertEqual(original.replay(root, archive, **args), expected)
+            for changes in (
+                dict(run_owner=dict(run_id=1, run_attempt=2)),
+                dict(run_owner=dict(run_id=2, run_attempt=1)),
+                dict(values=dict(values, dataset="0" * 64)),
+                dict(pins=dict(pins, workspace=pins["sql"])),
+                dict(pins=dict(pins, fleet_inputs=pins["primary"])),
+                dict(pins=dict(pins, primary=pins["report"])),
+                dict(pins=dict(pins, sql=pins["workspace"])),
+            ):
+                with self.subTest(field=next(iter(changes))), self.assertRaises(Rejected):
+                    original.replay(root, archive, **(args | changes))
+            for field in (
+                "previous_fleet_journal",
+                "candidate_journal",
+                "delivery_source",
+                "graph",
+                "methods",
+            ):
+                path = archive / "evidence/M18-objects" / refs[field]
+                raw = path.read_bytes()
+                path.unlink()
+                with self.subTest(missing=field), self.assertRaises(Rejected):
+                    original.replay(root, archive, **args)
+                path.write_bytes(raw)
+            for field, change in (
+                ("metrics", dict(delivered["metrics"], dataset_denial_ns=0)),
+                ("artifact_hashes", dict(refs, graph=refs["snapshot"])),
+                ("cases", delivered["cases"][:-1]),
+                ("scope", "fixture"),
+            ):
+                raw = canonical(delivered | {field: change}) + b"\n"
+                (archive / "evidence/M18-objects" / digest(raw)).write_bytes(raw)
+                with self.subTest(resealed=field), self.assertRaises(Rejected):
+                    original.replay(
+                        root, archive, **(args | dict(pins=dict(pins, report=digest(raw))))
+                    )
+            self.assertEqual(original.replay(root, archive, **args), expected)
 
     def test_resealed_foreign_or_incomplete_observations_refused(self):
         for fault in (

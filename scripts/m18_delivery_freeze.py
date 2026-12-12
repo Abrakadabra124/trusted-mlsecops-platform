@@ -93,6 +93,8 @@ def replay(
     retain_adversarial_files=False,
     intake_pins=None,
     retain_intake_files=False,
+    inventory_pins=None,
+    retain_inventory_files=False,
 ):
     receipt = decode(final_evidence.pinned(safe_child(state, RECEIPT), pin))
     revision, fingerprint = receipt["source_revision"], receipt["source_fingerprint"]
@@ -160,22 +162,29 @@ def replay(
             for gate, report_pin in adversarial_pins.items()
         }
         summary.setdefault("verified_source_reports", {}).update(adversarial_pins)
-    if intake_pins is not None:
-        from scripts import m18_intake_retention as intake
+    from scripts import m18_intake_retention as intake
+    from scripts import m18_inventory_retention as inventory
+
+    for reader, pins, retain in (
+        (intake, intake_pins, retain_intake_files),
+        (inventory, inventory_pins, retain_inventory_files),
+    ):
+        if pins is None:
+            continue
 
         args = dict(
-            pins=intake_pins,
+            pins=pins,
             values=values,
             freeze=receipt["freeze"],
             run_owner=dict(
                 run_id=os.environ["GITHUB_RUN_ID"], run_attempt=os.environ["GITHUB_RUN_ATTEMPT"]
             ),
         )
-        if retain_intake_files:
-            intake.capture(root, state, **args)
+        if retain:
+            checked = reader.capture(root, state, **args)
         else:
-            intake.replay(root, safe_child(state, intake.STORE), **args)
-        summary.setdefault("verified_source_reports", {})["M21"] = intake_pins["report"]
+            checked = reader.replay(root, safe_child(state, reader.STORE), **args)
+        summary.setdefault("verified_source_reports", {}).update(checked)
     return summary
 
 
@@ -402,6 +411,21 @@ def main():
         pin = capture(root, state, freeze, os.environ["GITHUB_SHA"])
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
             print("sha256=" + pin, file=out)
+    elif sys.argv[1:] in (["retain-m19"], ["replay-m19"]):
+        result = replay(
+            root,
+            state,
+            os.environ["M18_FREEZE_SHA256"],
+            inventory_pins=dict(
+                report=os.environ["M19_GATE_SHA256"],
+                primary=os.environ["M19_PRIMARY_SHA256"],
+                fleet_inputs=os.environ["M19_FLEET_INPUTS_SHA256"],
+                workspace=os.environ["M19_WORKSPACE_SHA256"],
+                sql=os.environ["M19_SQL_SHA256"],
+            ),
+            retain_inventory_files=sys.argv[1] == "retain-m19",
+        )
+        print(canonical(result).decode())
     elif sys.argv[1:] in (["retain-m21"], ["replay-m21"]):
         result = replay(
             root,

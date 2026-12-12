@@ -22,7 +22,13 @@ def capture(root, state, *, full=True):
     graph, snapshot, ancestor = gate.materialize(root, state, record, before[2])
     if full:
         graph, snapshot, ancestor, _, _ = gate.full_graph(
-            root, state, record, before[0], before[2], ancestor
+            root,
+            state,
+            record,
+            before[0],
+            before[2],
+            ancestor,
+            fleet_inputs=inventory_fleet_native.pinned(state),
         )
     faults = gate.refusals(graph, snapshot, ancestor)
     proofs = {}

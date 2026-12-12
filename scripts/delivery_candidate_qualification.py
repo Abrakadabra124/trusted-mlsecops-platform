@@ -519,8 +519,22 @@ class Workflow(unittest.TestCase):
         stop, _ = step("-m scripts.m17_recovery_native stop")
         cluster, _ = step("kind delete cluster")
         replay, inventory_gate = step("--gate M19 --output")
+        retain, retain_step = step("-m scripts.m18_delivery_freeze retain-m19")
+        archived, archive_step = step("-m scripts.m18_delivery_freeze replay-m19")
         reconcile, public = step("-m scripts.m23_delivery receipt")
-        self.assertLess(replay, reconcile)
+        self.assertTrue(replay < retain < archived < reconcile)
+        for body, after in ((retain_step, "inventory_gate"), (archive_step, "inventory_primary")):
+            self.assertIn("!cancelled() && steps." + after + ".outcome == 'success'", body)
+            self.assertNotIn("continue-on-error", body)
+            for name, output in (
+                ("M18_FREEZE", "m18_freeze.outputs.sha256"),
+                ("M19_GATE", "inventory_gate.outputs.sha256"),
+                ("M19_PRIMARY", "inventory_capture.outputs.sha256"),
+                ("M19_FLEET_INPUTS", "inventory_inputs.outputs.sha256"),
+                ("M19_WORKSPACE", "sql.outputs.workspace_file"),
+                ("M19_SQL", "source.outputs.sql"),
+            ):
+                self.assertIn(name + "_SHA256: ${{ steps." + output + " }}", body)
         self.assertIn("id: inventory_gate", inventory_gate)
         self.assertIn(
             "if: !cancelled() && steps.inventory_capture.outcome == 'success'"

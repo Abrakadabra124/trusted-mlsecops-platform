@@ -12,6 +12,7 @@ from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_adversarial_retention as adversarial
 from scripts import m18_decision_retention as decisions
 from scripts import m18_intake_retention as intake
+from scripts import m18_inventory_retention as inventory
 from scripts import m18_isolation_retention as isolation
 from scripts import m18_security_retention as security
 from scripts import m18_serving_retention as primary
@@ -201,6 +202,8 @@ def assemble_draft(
     security_pins=None,
     intake_archive=None,
     intake_pins=None,
+    inventory_archive=None,
+    inventory_pins=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
     left, right = _owners(serving_owner, shared_owner)
@@ -218,6 +221,7 @@ def assemble_draft(
         ("repeat", repeat_archive, None if repeat_pin is None else {"M06": repeat_pin}, ("M06",)),
         ("security", security_archive, security_pins, ("index", *security.PIN_FIELDS)),
         ("intake", intake_archive, intake_pins, intake.FIELDS),
+        ("inventory", inventory_archive, inventory_pins, inventory.FIELDS),
         (
             "promotion",
             promotion_archive,
@@ -279,8 +283,9 @@ def assemble_draft(
                 values=values,
                 proposal=left["freeze"][transfer.delivery.PROPOSAL],
             )
-        elif name == "intake":
-            pins = intake.replay(
+        elif name in ("intake", "inventory"):
+            reader = {"intake": intake, "inventory": inventory}[name]
+            pins = reader.replay(
                 root,
                 archive,
                 pins=pins,

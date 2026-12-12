@@ -325,6 +325,35 @@ class CombinedTests(unittest.TestCase):
                 self.assemble(security_archive=archive, security_pins=pins)
         self.assertFalse(self.output.exists())
 
+    def test_inventory_join_needs_private_originals_and_the_same_run(self):
+        archive = self.runtime / "inventory-archive"
+        pins = dict.fromkeys(
+            ("report", "primary", "fleet_inputs", "workspace", "sql"), digest(b"foreign")
+        )
+        with self.replay_results() as (left, right):
+            for path, refs in (
+                (archive, None),
+                (None, pins),
+                (self.six, pins),
+                (archive, {k: v for k, v in pins.items() if k != "sql"}),
+            ):
+                with self.assertRaises(Rejected):
+                    self.assemble(inventory_archive=path, inventory_pins=refs)
+            left.assert_not_called()
+            right.assert_not_called()
+            with patch.object(
+                combined.inventory, "replay", side_effect=Rejected("wrong-owner")
+            ) as read:
+                with self.assertRaisesRegex(Rejected, "wrong-owner"):
+                    self.assemble(inventory_archive=archive, inventory_pins=pins)
+                self.assertEqual(
+                    read.call_args.kwargs["run_owner"], self.args["serving_owner"]["run_owner"]
+                )
+                self.assertEqual(
+                    read.call_args.kwargs["freeze"], self.args["serving_owner"]["freeze"]
+                )
+        self.assertFalse(self.output.exists())
+
     def test_no_inferred_owner_or_extra_gates(self):
         with self.replay_results() as (left, right):
             for role in ("serving_owner", "shared_owner"):

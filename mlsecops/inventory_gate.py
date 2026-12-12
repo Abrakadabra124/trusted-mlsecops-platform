@@ -258,15 +258,14 @@ def materialize(root, state, record, files):
     return graph, snapshot, ancestor
 
 
-def full_graph(root, state, record, owner, files, ancestor):
+def full_graph(root, state, record, owner, files, ancestor, *, fleet_inputs):
     from mlsecops import inventory_fleet
-    from scripts.inventory_fleet_native import pinned
 
     traffic = record["traffic"]
     result = inventory_fleet.replay(
         state,
         record["fleet"],
-        inputs=pinned(state),
+        inputs=fleet_inputs,
         files=files,
         owner=owner,
         campaign=traffic["campaign"],
@@ -284,7 +283,21 @@ def qualify(root, state):
     require(
         storage_bootstrap.inspect("container", marker["container_id"])["State"]["Running"] is False
     )
-    pin = hexadecimal(os.environ["M19_PRIMARY_SHA256"])
+    return replay_evidence(
+        root,
+        state,
+        owner,
+        marker,
+        files,
+        pin=hexadecimal(os.environ["M19_PRIMARY_SHA256"]),
+        demo_pin=hexadecimal(os.environ["M19_DEMO_SHA256"]),
+        keys_pin=hexadecimal(os.environ["M19_KEYS_SHA256"]),
+        fleet_pin=os.environ.get("M19_FLEET_INPUTS_SHA256"),
+    )
+
+
+def replay_evidence(root, state, owner, marker, files, *, pin, demo_pin, keys_pin, fleet_pin):
+    """Re-evaluate retained observations only. The live gate owns the shutdown check."""
     record = decode(canary_native_evidence.read_pinned(safe_child(state, PACKET), pin))
     require(isinstance(record, dict))
     full = record.get("schema_version") == 2
@@ -327,8 +340,15 @@ def qualify(root, state):
         and impact["blocked_deployments"] == [snapshot["deployments"][0]["asset_id"]]
     )
     if full:
+        from scripts.inventory_fleet_materials import FILE
+
+        if not fleet_pin:
+            raise FileNotFoundError("M19 fleet owner pin unavailable")
+        fleet_inputs = decode(
+            canary_native_evidence.read_pinned(safe_child(state, FILE), fleet_pin)
+        )
         graph, snapshot, ancestor, expected, denial_times = full_graph(
-            root, state, record, owner, files, ancestor
+            root, state, record, owner, files, ancestor, fleet_inputs=fleet_inputs
         )
         impact = impacts(graph, snapshot, ancestor)
     require(canonical((graph, snapshot)) == canonical((record["graph"], record["snapshot"])))
@@ -428,8 +448,8 @@ def qualify(root, state):
             candidate_source=traffic["candidate"]["source_evidence_sha256"],
             controlled_rollback=digest(canonical(durable)),
             promotion_denials=digest(canonical(record["denials"])),
-            demo=hexadecimal(os.environ["M19_DEMO_SHA256"]),
-            public_keys=hexadecimal(os.environ["M19_KEYS_SHA256"]),
+            demo=demo_pin,
+            public_keys=keys_pin,
             **(
                 dict(
                     proposal_packet=owner["proposal_pin"],
@@ -441,7 +461,7 @@ def qualify(root, state):
             ),
             **(
                 dict(
-                    fleet_inputs=hexadecimal(os.environ["M19_FLEET_INPUTS_SHA256"]),
+                    fleet_inputs=fleet_pin,
                     fleet=digest(canonical(fleet)),
                     **{r + "_fleet_journal": o["journal"] for r, o in fleet["deployments"].items()},
                 )
