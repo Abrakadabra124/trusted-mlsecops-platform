@@ -1,12 +1,31 @@
 """Four live deployment roles and their shared qualification trust authority."""
 
+import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from mlsecops.contracts import Rejected, canonical, digest
+from mlsecops.contracts import Rejected, canonical, digest, write_json
 from scripts import candidate_serving_reader_qualification as fixtures
+from scripts import inventory_fleet_native as native
 
 
 class SharedAuthority(unittest.TestCase):
+    def test_collector_requires_external_pin_even_if_fleet_inputs_are_present(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            state = Path(directory)
+            path = state / native.materials.FILE
+            packet = {"reports": {"current": "original"}}
+            write_json(path, packet)
+            with self.assertRaisesRegex(FileNotFoundError, "M19 fleet owner pin unavailable"):
+                native.pinned(state)
+            os.environ["M19_FLEET_INPUTS_SHA256"] = digest(path.read_bytes())
+            self.assertEqual(native.pinned(state), packet)
+            write_json(path, {"reports": {"current": "different"}})
+            with self.assertRaises(Rejected):
+                native.pinned(state)
+
     def test_signed_member_keeps_permit_identity_and_obeys_shared_dataset_revocation(self):
         from mlsecops import signing
         from mlsecops.candidate_serving_reader import fleet_policy
