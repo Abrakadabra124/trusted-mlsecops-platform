@@ -210,6 +210,7 @@ def main():
                 "policies/m18-foundation-intake.json",
                 "policies/m18-integrity.json",
                 "scripts/image_kubernetes_aliases_registry.json",
+                "scripts/kubectl_rebuild.lock.json",
                 "images/tracking/Dockerfile.dockerignore",
                 "images/tracking/requirements.in",
                 "infra/systemd/mlsecops-daily-backup.service",

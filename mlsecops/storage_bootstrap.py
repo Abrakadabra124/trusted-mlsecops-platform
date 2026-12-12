@@ -26,7 +26,7 @@ from mlsecops.storage_schema import DATABASE, SCHEMA_VERSION, migration_sql, rol
 
 IMAGE = (
     "ghcr.io/abrakadabra124/trusted-mlsecops-platform-postgres"
-    "@sha256:812316838ba6ffc54e65f5f764fc2c7946110267f02c9b8c1eeeceadf89ad094"
+    "@sha256:7cc41e7efc28459896e9c55bb4deef3e9277157c3020f4195b7d8de6ff399d1a"
 )
 SERVER_VERSION_CHECKSUMS = "180007:on"
 WORKSPACE_LABEL = "org.trusted-mlsecops.workspace"

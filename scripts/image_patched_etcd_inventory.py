@@ -1,6 +1,6 @@
-"""Source-derived scan coordinates for the patched linux/amd64 etcd candidate.
+"""Source-derived scan coordinates for the published linux/amd64 etcd image.
 
-Run 44960577583 printed identical complete go version -m transcripts and ELF
+Run 49012454824 printed identical complete go version -m transcripts and ELF
 hashes from two builds. Hash each transcript from /elf/<name>: through the last
 build line, including blank lines, original tabs, trailing whitespace and LF.
 Hash dep/=> graphs as in the workflow (awk fields 1..4, spaces, LF).
@@ -25,19 +25,20 @@ from typing import NamedTuple
 from mlsecops.contracts import Rejected, canonical, digest
 
 PROFILE = "etcd-patched-supplemental"
-# Publication run 44962900166 verified this single-platform manifest and config.
-_MANIFEST = "sha256:1d1803f6520e4a8f35a3ee71972cd3d38b205eeb041d9340f500877ce3a06ebe"
+# Publication run 49013665811 verified this single-platform manifest and config.
+_MANIFEST = "sha256:9136ee21874b9bb7ca584406c9ab67bf12a9a059bb922964352f151471346a73"
 REFERENCE = "ghcr.io/abrakadabra124/trusted-mlsecops-platform/etcd@" + _MANIFEST
-CONFIG = "sha256:b58a5d62eedb953d96c32200fcfafd40928b7514b40a32667c1f2fc4d8265976"
+CONFIG = "sha256:1eda83bcea4730d0c84aef42888bf0a962bf8bf8270797417c94cc84a18a18e1"
 
-_RECIPE_SHA256 = "2c2ef58b4f8eeb484d24c0bb1d55b91d9d26fd2e49a1185153bbe8511a2f5f2d"
+_RECIPE_SHA256 = "031b7a737b8437b56b68a5a0d986c2d9ea111e84fe899427eed3fed70dabb6b3"
 _REVISION = "0689586e360e2c6b46f95ad5634c25d5fa1683db"
 _VERSION = "v3.6.17"
 _DIRTY = _VERSION + "+dirty"
 _TYPES = {"deb": 6, "go-module": 148}
 _DISTRO = {"id": "debian", "versionID": "13.7"}
-_FULL_ROWS_SHA256 = "3009716cb46e683a5826568ade37aa6760ffe4ded64c7066b7d6a5e1154c1c62"
-_STATIC_PROOF_SHA256 = "5b34874ca8ce634eedf121f9b9ecd356292caad949d2d51e77916c2a94ea6248"
+_FULL_ROWS_SHA256 = "c861279a158ea8ad9c6ecb665326f06016313512ccac5ec349b57cbb12258dc3"
+_STATIC_PROOF_SHA256 = "e1c16675d599cdc8947a4db618d0e2187ad623ae90a4443469d414e12d066192"
+_PUBLICATION_PROOF_SHA256 = "383e71a36f8e828e494850f7d7dfd9257491a9bdef61c8cff50a8eec714f2223"
 _MISMATCH = "image_audit_patched_etcd_inventory_mismatch"
 
 
@@ -56,7 +57,7 @@ _SOURCES = {
         "api",
         "8d2a44f5425a7e09e134694e0f9183cf4996053503feae6c716b31892f1683d5",
         "36392a2a47fc435230dea94b98f8c28c6ac62ca58a11c2d26f79e9ed2b7aa7c5",
-        "b35df1e8bf6e190ce4a001aed416677eaa07b782f2765ea14d2ea68e83a0d932",
+        "1a90e01d8f455841745e674bcee0afa57fc239f59b3a8eeab577448e91043525",
         17,
         "70f4c0f7cfa9f841d8edd2812dee95863e8dd40a302041629d315e0136972c04",
     ),
@@ -72,7 +73,7 @@ _SOURCES = {
         "client/v3",
         "2e3a260a22aa9d0b2bd6c4964726e24a7d474cbb0a6cddad4f843e40453cad90",
         "db5a60b124778be37b6262c0a9530c7a788facdf920854e80512b5b623ca30fe",
-        "75f60d3f285be9569cf13078076f20be0d8e42d9dbe49ff2eb6b6febf1f80c0e",
+        "e03b7b067b869be17a80856325817dc81988f53543fb87f784e51cfaf3ea26a5",
         82,
         "f8b5029061764e73fb610c6cd4f2c22b005ce5cfc568109b79486831c89ec80d",
     ),
@@ -80,7 +81,7 @@ _SOURCES = {
         "etcdctl",
         "72f9c6c8ce5355b2f267b64ccdc4b6769d88f654899f8cbdfbb85e24cc55ba02",
         "e6feeb32590000b828cd210a6d9babd974c050b7508e25f7d3a1fd56a2122692",
-        "d9c2c137121db6ab826bb6ac01b4512cf45922809f84c3f33100e2da0ba079d8",
+        "cdd9726fe93362bfba47c6bf4002143f9a66756f5db79c32c0447e4dd8604557",
         38,
         "8622dfdd210674b2deb3d0aac56e71e22b0fb4a0d4bc66d207b2f1c8ace4aef9",
     ),
@@ -88,7 +89,7 @@ _SOURCES = {
         "etcdutl",
         "c40f162413ca1be8d4db9bcd2f8c4d9ab25f93c861d4e11e7cb5a5a0b984575d",
         "3cc3833032d3e30f71f88178c5a23e904194735d967a8907deb6a6b857af6919",
-        "6c77ba6144d9931abe2e876570fca45946e1c88aebe3ebb838a1b913a495f045",
+        "138a4d19b7b0b0af362e9cd0be6c639454edacfa457c20d35c7d9390cea5cd61",
         19,
         "5f56a9e25ce6ddf649b7b1afbbb9e94f607e4f0f925b5df94db395b2950f48e5",
     ),
@@ -96,7 +97,7 @@ _SOURCES = {
         "pkg",
         "cceb97869a0c0e6ca331562204ad708b843d22b1d00d7a8502c033efdf4ee7a6",
         "8a6f6031b25c065f47812d9e7f1eaca970025005b45e2c2176a0214589bf650d",
-        "4f3ae9ac7431eff982f0fd9d7136c8d29fba0d9ffbbafec32f079a2798bede36",
+        "b942d0a745364f1a7dfa81451382e95baa1ec5b94d57672431418d83b5c97d42",
         84,
         "f0496c12dde956cb5bd08a153bbbbee8756591322939837a3347f950ca5e23a5",
     ),
@@ -104,7 +105,7 @@ _SOURCES = {
         "server",
         "19805fbbd5aaae68d5f8ccd885ad39c8302238249f149448f5f314ee54e93b4d",
         "9bb520ead1a25e0eaff722173bac6b171b2de4abc345a1f6053ac63c264af1bb",
-        "5a244f2e291abffee05f653760ef4aea7602f5c3aa4267ac3599c979a74cede6",
+        "7f49ff6349b9008c9da7dd220eaa50d6cb1ea145320f1c2e5c6f55a167e87a3e",
         394,
         "4771ecc19a5709f6ea6cb09d610c31aa1900b566a0985071cbd8a494d391ccff",
     ),
@@ -128,25 +129,25 @@ _COMMON = (
 )
 _BINARIES = {
     "/usr/local/bin/etcd": _Binary(
-        "2dce8a9457a6a88711b6382fca5cfebe79868c2d502aba40f20c1d0b1e62aad1",
-        "d371b7b5731e630aa85e9b6f698f5643d804c40e27e7fb13f45a0c63fc3f7396",
-        "bc8b2f9d68efa35a9c5c48cb46e1f454988f2b94cf85fe5ec96ea9a7abb59327",
+        "af11d4536508636625e96b55b21bac91c8c2980fc4c44ea3c2c22082ebb27cc7",
+        "885e0f255828418751e2b783f58be9ea516e2e5f59f23758e2216dde271a6ac5",
+        "c5c8a8a199bd7e85f82b152b9865644499242b4b5bffbf04a57c1ee5252f9eae",
         64,
         "go.etcd.io/etcd/server/v3",
         _COMMON,
     ),
     "/usr/local/bin/etcdctl": _Binary(
-        "65a9ffbe081ea59a88d61e8daa4e1bc6a9e00b1e2da8efa8d628dc40fa5cf20c",
-        "fbaff6b13fe7758c48f8f80435e221dd7c1a432e7ca6963d21d2ce8bdbdb192c",
-        "21ba09501b771b6843f65c8a146b7a74f919318e482584a48a30e84f0c4aff91",
+        "79b4e81be5adffa66654c2ad9cfba8cae52c0f0fad1d9aa11ce278fad9e59609",
+        "8df4ad34b2968430b01dc49f5162daf406a77750ec46f3108f4fa9437c7edae4",
+        "abc53facbf99bc1949fc5589d7d9eb2c1fc1353bda726e486be0addb0c1c1d7e",
         33,
         "go.etcd.io/etcd/etcdctl/v3",
         _COMMON,
     ),
     "/usr/local/bin/etcdutl": _Binary(
-        "769a514b3e305dfacd1c0781d74fb41d065ab307cf60467a8c8232e2bb5d8fc4",
-        "d46e8a0f591c0a60165a4159116b41c492bbcfaf5a025c678cebe5c8557d9bf8",
-        "50541f960943d7f5f00c9a5f2fb69b28920eeae9a5ac9608b9aface9775494f7",
+        "fc6cc57d1df1e1b37d010c357e537d02bbfe5c58f5d6c44bb0afbe5d786db87d",
+        "6cbd64758828cf92946615911ec50055bf2d0d0698c0175765e61ef781b08411",
+        "f9befc06e4e8afb6138efffdc4fb1ea4d62bf7d699ec77c60f3cb08f234bef81",
         51,
         "go.etcd.io/etcd/etcdutl/v3",
         (*_COMMON, "go.etcd.io/etcd/server/v3"),
@@ -162,13 +163,13 @@ def _static_materials():
         "upstream_revision": _REVISION,
         "upstream_archive_sha256": "a06073d4041092c4892bcf56a810d69d59a29232d1050dfb3fe97ad69bc3bb71",
         # SHA256(canonical(sorted([path, pristine_sha256, patched_sha256] for all 16 files))).
-        "module_manifest_changes_sha256": "58ac78645314cbae9f9d2de8126fb988210f052fdc28b684e15e32173a0df3f7",
+        "module_manifest_changes_sha256": "ff0207c594d5c7db37557e1e352dfa0fb4b2846d37d9d54338a45608583945f1",
         "source_modules": {name: src._asdict() for name, src in _SOURCES.items()},
         "scan_version": _VERSION,
         "observed_main_version": _DIRTY,
-        "go_version": "go1.26.11",
-        "binary_receipt_run": "44960577583",
-        "binary_receipt_commit": "b89194081bd66fae003e8ff4dc892696b1876285",
+        "go_version": "go1.26.12",
+        "binary_receipt_run": "49012454824",
+        "binary_receipt_commit": "0b36b28797852de1662e0a8d5847f7ad29c9f27d",
         "binaries": {path: binary._asdict() for path, binary in _BINARIES.items()},
         "base_manifest": "gcr.io/distroless/static-debian13@sha256:d03c145fad326bff275ec4106475ed8310426caf709decd9f8cbc494af59bc18",
         "base_config": "sha256:df4fa55a70978584dff116efa35fdc03d13ba60770b4fc60b4a0982e814f898d",
@@ -194,7 +195,7 @@ def proof_digest() -> str:
         raise Rejected("image_audit_patched_etcd_publication_unbound")
     if digest(canonical(_static_materials())) != _STATIC_PROOF_SHA256:
         raise Rejected("image_audit_patched_etcd_proof_mismatch")
-    return digest(
+    proof = digest(
         canonical(
             {
                 "static_proof": _STATIC_PROOF_SHA256,
@@ -204,6 +205,9 @@ def proof_digest() -> str:
             }
         )
     )
+    if proof != _PUBLICATION_PROOF_SHA256:
+        raise Rejected("image_audit_patched_etcd_publication_mismatch")
+    return proof
 
 
 def coordinates() -> tuple[tuple[str, str], ...]:

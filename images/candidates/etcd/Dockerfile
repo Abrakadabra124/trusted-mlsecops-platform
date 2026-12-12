@@ -1,14 +1,15 @@
-FROM docker.io/library/golang:1.26.11-bookworm@sha256:79ecd0a7157c7a4cf3b281ced8465350591bf54fedab540e75374a003e1fde7e AS build
+FROM docker.io/library/golang:1.26.12-bookworm@sha256:e3f6547f673c938b5f12db74f18a76c619f4c424cdd2939a56fd8b49d18e169c AS build
 ENV GOENV=off GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly \
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 \
     GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org LC_ALL=C
 WORKDIR /src
 RUN <<'SH'
 set -eu
-test "$(go env GOVERSION)" = go1.26.11
+test "$(go env GOVERSION)" = go1.26.12
 curl -fsSL --retry 3 https://codeload.github.com/etcd-io/etcd/tar.gz/0689586e360e2c6b46f95ad5634c25d5fa1683db -o /tmp/etcd.tar.gz
 echo 'a06073d4041092c4892bcf56a810d69d59a29232d1050dfb3fe97ad69bc3bb71  /tmp/etcd.tar.gz' | sha256sum -c -
 tar -xzf /tmp/etcd.tar.gz --strip-components=1
+# The pinned upstream archive still declares its original toolchain.
 test "$(cat .go-version)" = 1.26.11
 # Import upstream metadata for Go's native main-module and VCS stamps.
 # The build inputs remain the files extracted from the verified archive.
@@ -31,8 +32,10 @@ SH
 RUN <<'SH'
 set -eu
 cat >/tmp/patch.sum <<'SUM'
-golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
-golang.org/x/crypto v0.59.0/go.mod h1:veDyUwATGs3c+vN3VfTbzViMGXeTBk3WyhBOkn+F/4U=
+golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=
+golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=
+golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=
+golang.org/x/net v0.64.0/go.mod h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
 golang.org/x/term v0.48.0 h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=
@@ -47,18 +50,19 @@ golang.org/x/mod v0.42.0 h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=
 golang.org/x/mod v0.42.0/go.mod h1:u5fzIrRInkL8MaO1cbRkUHT64v303YIT5KEqpNr7jRs=
 SUM
 for dir in . api client/pkg client/v3 pkg server etcdctl etcdutl; do
-    sed -i -e 's|golang.org/x/crypto v0\.58\.0\b|golang.org/x/crypto v0.59.0|' \
+    sed -i -e 's|golang.org/x/crypto v0\.58\.0\b|golang.org/x/crypto v0.60.0|' \
+           -e 's|golang.org/x/net v0\.62\.0\b|golang.org/x/net v0.64.0|' \
            -e 's|golang.org/x/sys v0\.49\.0\b|golang.org/x/sys v0.50.0|' \
            -e 's|golang.org/x/text v0\.43\.0\b|golang.org/x/text v0.44.0|' "$dir/go.mod"
     cat /tmp/patch.sum >> "$dir/go.sum"
 done
 # etcdctl's original executable has no linked x/crypto package. Freeze its
 # graph selection as well, without adding any import to the command.
-sed -i '/golang.org\/x\/net v0\.62\.0/i\	golang.org/x/crypto v0.59.0 // indirect' etcdctl/go.mod
+sed -i '/golang.org\/x\/net v0\.64\.0/i\	golang.org/x/crypto v0.60.0 // indirect' etcdctl/go.mod
 find . \( -name go.mod -o -name go.sum \) -type f -print0 | sort -z | xargs -0 sha256sum >/tmp/manifests.sha256
 cat >/tmp/expected-versions <<'VERSIONS'
-golang.org/x/crypto v0.59.0
-golang.org/x/net v0.62.0
+golang.org/x/crypto v0.60.0
+golang.org/x/net v0.64.0
 golang.org/x/sys v0.50.0
 golang.org/x/term v0.48.0
 golang.org/x/text v0.44.0
@@ -111,7 +115,8 @@ while IFS="$(printf '\t')" read -r dir relative; do
         fi
     done
 done </tmp/unique-notice-dirs
-test -s /notices/modules/golang.org/x/crypto@v0.59.0/LICENSE
+test -s /notices/modules/golang.org/x/crypto@v0.60.0/LICENSE
+test -s /notices/modules/golang.org/x/net@v0.64.0/LICENSE
 SH
 
 FROM gcr.io/distroless/static-debian13@sha256:d03c145fad326bff275ec4106475ed8310426caf709decd9f8cbc494af59bc18
@@ -119,7 +124,7 @@ LABEL org.opencontainers.image.version="3.6.17" \
       org.trusted-mlsecops-platform.etcd.upstream-revision="0689586e360e2c6b46f95ad5634c25d5fa1683db" \
       org.opencontainers.image.source="https://github.com/Abrakadabra124/trusted-mlsecops-platform" \
       org.opencontainers.image.url="https://github.com/etcd-io/etcd/releases/tag/v3.6.17" \
-      org.trusted-mlsecops-platform.etcd.patch="x-crypto-v0.59.0-r1"
+      org.trusted-mlsecops-platform.etcd.patch="go1.26.12-x-net-v0.64.0-r1"
 COPY --from=build /out/ /usr/local/bin/
 COPY --from=build /notices/ /usr/share/licenses/
 COPY --from=build /src/LICENSE /usr/share/licenses/etcd/LICENSE
