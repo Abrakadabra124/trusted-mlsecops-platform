@@ -2,7 +2,7 @@ name: Build and audit the local-path provisioner candidate
 on:
   workflow_dispatch:
   push:
-    branches: [qualify/r1-localpath-pvc]
+    branches: [qualify/r1-localpath-dec12]
 permissions:
   contents: read
 concurrency:
@@ -39,7 +39,7 @@ jobs:
           test "$(docker image inspect --format '{{.Id}}' "local-path-r1:$GITHUB_SHA")" = "$image_id"
           [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
           options=()
-          if [[ "$GITHUB_REF" == refs/heads/qualify/r1-localpath-pvc && "$GITHUB_EVENT_NAME" == push && "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/qualify/r1-localpath-dec12 && "$GITHUB_EVENT_NAME" == push && "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
             options+=(--retain-archive)
           fi
           uv run --locked python -m scripts.image_local_path_rebuild --image-id "$image_id" "${options[@]}"

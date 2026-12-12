@@ -14,6 +14,14 @@ from scripts import local_path_candidate_delivery as delivery
 
 
 class RecipeTests(unittest.TestCase):
+    def test_only_december_branch_can_trigger_and_retain(self):
+        branch = "qualify/r1-localpath-dec12"
+        workflow = Path(delivery.WORKFLOW).read_text(encoding="utf-8")
+        self.assertEqual(delivery.REF, "refs/heads/" + branch)
+        self.assertIn(f"branches: [{branch}]", workflow)
+        self.assertIn(f'"$GITHUB_REF" == {delivery.REF} && "$GITHUB_EVENT_NAME" == push', workflow)
+        self.assertNotIn("qualify/r1-localpath-pvc", workflow)
+
     def test_clean_checkout_revision_and_committed_recipe_bytes(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         recipe = root / delivery.RECIPE
@@ -72,6 +80,7 @@ class DeliveryTests(unittest.TestCase):
             "GITHUB_REPOSITORY": delivery.REPOSITORY,
             "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_NAME": "push",
             "GITHUB_SHA": "a" * 40,
             "GITHUB_REF": delivery.REF,
             "GITHUB_REPOSITORY_ID": str(delivery.REPO_ID),
@@ -106,11 +115,14 @@ class DeliveryTests(unittest.TestCase):
                 },
             )
         )
+        self.pin = (52_000_123, digest(b"controlled binary"))
+        self.enterContext(patch.object(delivery, "BINARY_PIN", self.pin))
         self.report = {
             "status": "diagnostic-clear",
             "stock": {"config": delivery.STOCK[1]},
             "proposal": {"config": self.config},
-            "binary_sha256": delivery.BINARY_SHA256,
+            "binary_size": self.pin[0],
+            "binary_sha256": self.pin[1],
             "stock_binary_sha256": delivery.STOCK_BINARY_SHA256,
         }
         self.live = {
@@ -149,6 +161,22 @@ class DeliveryTests(unittest.TestCase):
         (self.root / "local-path-pvc.json").write_bytes(raw)
         os.environ["LIVE_REPORT_SHA256"] = digest(raw)
 
+    def test_discovery_cannot_stage_or_seal_even_with_successful_reports(self):
+        with (
+            patch.object(delivery, "BINARY_PIN", None),
+            self.assertRaisesRegex(Rejected, "binary_unreviewed"),
+        ):
+            self.retain()
+        self.assertFalse((self.root / "local-path-measured").exists())
+        self.assertFalse((self.root / "output").exists())
+        self.stage()
+        with (
+            patch.object(delivery, "BINARY_PIN", None),
+            self.assertRaisesRegex(Rejected, "binary_unreviewed"),
+        ):
+            delivery.prepare()
+        self.assertFalse((self.root / "local-path-qualified").exists())
+
     def test_refuses_to_stage_without_clear_same_archive_and_hosted_run(self):
         for status in ("fail", "inconclusive"):
             with (
@@ -159,6 +187,8 @@ class DeliveryTests(unittest.TestCase):
                 self.retain()
         for key, value in (
             ("GITHUB_RUN_ATTEMPT", "2"),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_REF", "refs/heads/qualify/r1-localpath-pvc"),
             ("GITHUB_REPOSITORY", "other/repo"),
             ("GITHUB_REF", "refs/heads/main"),
             ("RUNNER_ENVIRONMENT", "self-hosted"),
@@ -171,6 +201,10 @@ class DeliveryTests(unittest.TestCase):
                 self.retain()
         with self.assertRaises(Rejected):
             delivery.retain(self.run, self.report, "0" * 64)
+        with patch.dict(self.report, binary_size=self.pin[0] - 1), self.assertRaises(Rejected):
+            self.retain()
+        with patch.dict(self.report, binary_sha256="1" * 64), self.assertRaises(Rejected):
+            self.retain()
         with patch.dict(self.report, stock_binary_sha256="1" * 64), self.assertRaises(Rejected):
             self.retain()
         self.assertFalse((self.root / "local-path-measured").exists())

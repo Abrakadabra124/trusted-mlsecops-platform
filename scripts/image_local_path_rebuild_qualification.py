@@ -19,20 +19,43 @@ REV = "49b2be8e26d6d34c9afaa21fa33108d2e82f8955"
 PATH = "/usr/local/bin/local-path-provisioner"
 
 
+class RecipePins(unittest.TestCase):
+    def test_build_and_readback_agree_on_dependencies_and_notice_lock(self):
+        recipe = Path(rebuild.delivery.RECIPE)
+        dockerfile = recipe.read_text(encoding="utf-8")
+        self.assertIn(
+            "FROM docker.io/library/golang@sha256:"
+            "98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4 AS build",
+            dockerfile,
+        )
+        self.assertEqual(dockerfile.count(rebuild.COMPILER), 2)
+        for module, version in rebuild.PATCHED_MODULES.items():
+            self.assertIn(f"-require={module}@{version}", dockerfile)
+            for suffix in ("", "/go.mod"):
+                self.assertIn(f"\n{module} {version}{suffix} h1:", dockerfile)
+        # Go 1.27.5 adds internal/mediatype to the previous 764 imports.
+        imports = "754e416dfb4c9af49ac5f5544bd58f429b5a0e35dc986c6e186c6856d8648f34"
+        self.assertIn(f"'{imports}  /evidence/imports' | sha256sum -c -", dockerfile)
+        self.assertIn(
+            f"'{rebuild.DEPENDENCIES_SHA256}  /evidence/modules' | sha256sum -c -", dockerfile
+        )
+        notices = recipe.with_name("licenses.lock").read_bytes()
+        self.assertIn(f'"{digest(notices)}  $expected" | sha256sum -c -', dockerfile)
+
+
 class RebuildTests(unittest.TestCase):
     def setUp(self):
         self.stock = observation()
         self.new = copy.deepcopy(observation(True))
         self.mods = {p["name"]: p["version"] for p in self.new["packages"]}
         self.mods.update(rebuild.PATCHED_MODULES)
-        self.mods.update({"golang.org/x/sys": "v0.49.0", "golang.org/x/term": "v0.47.0"})
-        self.mods.update({pair.APP: "v0.0.37+dirty", "stdlib": "go1.27.4"})
+        self.mods.update({pair.APP: "v0.0.37+dirty", "stdlib": "go1.27.5"})
         self.new.update(image_id=IID, distro=self.stock["distro"])
         for p in self.new["packages"]:
             p.update(paths=[PATH], version=self.mods[p["name"]])
         self.new["packages"].extend(p for p in self.stock["packages"] if p["type"] == "deb")
         self.info = [
-            "binary: go1.27.4",
+            "binary: go1.27.5",
             "path\t" + pair.APP,
             "mod\t" + pair.APP + "\tv0.0.37+dirty",
             "build\tvcs=git",
@@ -59,18 +82,41 @@ class RebuildTests(unittest.TestCase):
         control = finding(pair.ADVISORY, pair.APP, "High", "v0.0.34")
         self.source = result([control], pair.STOCK[1])
         self.candidate = result([], IID)
-        self.binary = (
-            52_174_972,
-            "e424baa965649565de70a5e4549fa88a1fa4242c39dfda32aaadd557c2e41612",
-        )
+        self.binary = (52_000_123, digest(b"controlled binary"))
+        self.enterContext(patch.object(rebuild.delivery, "BINARY_PIN", self.binary))
 
     def metadata(self):
         return rebuild.check_inventory(self.stock, self.new, "\n".join(self.info))
 
+    def test_previous_compiler_and_dependency_versions_are_rejected(self):
+        for name, old in (
+            ("stdlib", "go1.27.4"),
+            ("golang.org/x/net", "v0.62.0"),
+            ("golang.org/x/sys", "v0.49.0"),
+            ("golang.org/x/term", "v0.47.0"),
+            ("golang.org/x/text", "v0.43.0"),
+        ):
+            obs = copy.deepcopy(self.new)
+            row = next(p for p in obs["packages"] if p["name"] == name)
+            row["version"] = old
+            info = "\n".join(self.info).replace(self.mods[name], old)
+            with self.subTest(name=name), self.assertRaises(Rejected):
+                rebuild.check_inventory(self.stock, obs, info)
+
+    def test_unreviewed_binary_only_measures_and_cannot_retain(self):
+        with patch.object(rebuild.delivery, "BINARY_PIN", None):
+            report = self.run_fake(retain=True)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(report["reason"], "local_path_binary_unreviewed")
+        self.assertFalse(report["release_ready"])
+        self.assertEqual((report["binary_size"], report["binary_sha256"]), self.binary)
+        self.assertEqual(report["build_info"]["modules"], self.mods)
+        self.assertNotIn("stock_binary_sha256", report)
+
     def test_binary_and_sbom_bind_all_named_modules_and_truthful_dirty_state(self):
         self.assertEqual(self.metadata()["modules"], self.mods)
         for old, new in (
-            ("go1.27.4", "go1.26.11"),
+            ("go1.27.5", "go1.26.11"),
             (REV, "0" * 40),
             ("modified=true", "modified=false"),
             ("v0.0.37+dirty", "(devel)"),
@@ -163,8 +209,8 @@ class RebuildTests(unittest.TestCase):
 
     def test_branch_specific_thresholds_cannot_use_an_older_branch_or_an_unknown_fix(self):
         for versions, state, classification in (
-            (["1.26.11", "1.27.4"], "fixed", "threshold_met"),
-            (["1.26.10", "1.27.5"], "fixed", "below_threshold"),
+            (["1.26.11", "1.27.5"], "fixed", "threshold_met"),
+            (["1.26.10", "1.27.6"], "fixed", "below_threshold"),
             (["1.26.9"], "fixed", "no_comparable_threshold"),
             (["1.27.3", "unparseable"], "fixed", "unverified_fix"),
             ([], "unknown", "unverified_fix"),
@@ -211,7 +257,7 @@ class RebuildTests(unittest.TestCase):
             for name, versions, state in (
                 ("stdlib", ["1.26.9"], "fixed"),
                 ("stdlib", ["1.26.8"], "fixed"),
-                ("stdlib", ["1.26.9", "1.27.5"], "fixed"),
+                ("stdlib", ["1.26.9", "1.27.6"], "fixed"),
                 ("stdlib", ["1.26.9"], "unknown"),
                 ("golang.org/x/net", ["1.26.9"], "fixed"),
             ):
@@ -281,7 +327,7 @@ class RebuildTests(unittest.TestCase):
             self.assertNotEqual(self.run_fake(retain=True)["status"], "diagnostic-clear")
 
     def test_readback_mismatch_reports_measured_size_and_hash_and_keeps_findings(self):
-        for size, sha in ((52_174_971, self.binary[1]), (52_174_972, "f" * 64)):
+        for size, sha in ((self.binary[0] - 1, self.binary[1]), (self.binary[0], "f" * 64)):
             with self.subTest(size=size), patch.object(self, "binary", (size, sha)):
                 report = self.run_fake()
                 self.assertEqual(report["reason"], "local_path_binary_mismatch")

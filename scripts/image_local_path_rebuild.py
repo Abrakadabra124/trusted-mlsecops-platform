@@ -20,17 +20,17 @@ from scripts.image_node_openssl import measure
 SCOPE = "local-path-provisioner-rebuild"
 BINARY = "/usr/local/bin/local-path-provisioner"
 REVISION = "49b2be8e26d6d34c9afaa21fa33108d2e82f8955"
-COMPILER = "go1.27.4"
-BINARY_SIZE = 52_174_972
-BINARY_SHA256 = delivery.BINARY_SHA256
-TRIPLES_SHA256 = "bfe00eb88bef4c5fdefc3527b4620060a78d1ea81b9b0ca52e90d4e7d8a09bec"
+COMPILER = "go1.27.5"
+TRIPLES_SHA256 = "d792d50ce3c19fd3f700dfd37bc4f84dea15f4401656ad792eebe9f4cc4e0405"
 PATCHED_MODULES = {
     "github.com/klauspost/compress": "v1.20.2",
-    "golang.org/x/net": "v0.62.0",
-    "golang.org/x/text": "v0.43.0",
+    "golang.org/x/net": "v0.64.0",
+    "golang.org/x/sys": "v0.50.0",
+    "golang.org/x/term": "v0.48.0",
+    "golang.org/x/text": "v0.44.0",
 }
 # Same sorted "name version sum\n" dep projection as the build's offline ELF check.
-DEPENDENCIES_SHA256 = "0c46948e3d47ceda67b8df46140e6b088e00e55eb6e06f38fa1e4bbd51d9624b"
+DEPENDENCIES_SHA256 = "591cd5bd6c353a69d25e6f343fd84990c8a70f8d52de4c3363d07292222d620f"
 BLOCKING = {"Critical", "High", "Unknown"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 # Reviewed Go OSV documents have separate stdlib ranges [0,1.26.9) and [1.27.0-0,1.27.2).
@@ -254,13 +254,14 @@ def qualify(run, image_id, *, retain_archive=False):
             raise Rejected("local_path_runtime_config_or_layers_changed")
         evidence["base_diff_ids"], evidence["candidate_diff_ids"] = base_layers, layers
         size, checksum = binary_readback(run, image_id)
+        pin = delivery.BINARY_PIN
         evidence.update(
             binary_size=size,
             binary_sha256=checksum,
-            expected_binary_size=BINARY_SIZE,
-            expected_binary_sha256=BINARY_SHA256,
+            expected_binary_size=pin[0] if pin is not None else None,
+            expected_binary_sha256=pin[1] if pin is not None else None,
         )
-        if (size, checksum) != (BINARY_SIZE, BINARY_SHA256):
+        if pin is not None and (size, checksum) != pin:
             raise Rejected("local_path_binary_mismatch")
         info = command(["go", "version", "-m", str(run / "binary")])
         evidence["build_info"] = check_inventory(before, after, info)
@@ -268,6 +269,8 @@ def qualify(run, image_id, *, retain_archive=False):
         evidence["fixed_thresholds"] = checks
         if not all(c["verified"] for c in checks):
             raise Rejected("local_path_fixed_threshold_unverified")
+        # Discovery may collect inventory and findings, but cannot qualify the bytes.
+        delivery.reviewed_binary()
     except Rejected as error:
         evidence["reason"] = str(error)
     report = pair.compare_measured(

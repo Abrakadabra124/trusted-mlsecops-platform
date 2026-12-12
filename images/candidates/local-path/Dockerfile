@@ -1,6 +1,7 @@
 ARG SOURCE_DATE_EPOCH=1785898268
 FROM docker.io/kindest/local-path-provisioner@sha256:77ab4466418c90f8a651cdec58ef864977eeb755c3ec83791c1d4b0d9259c938 AS stock
-FROM docker.io/library/golang@sha256:fb7cceb528b47141eccd9b60bf3cbd27d5ef5f8cf5b7d338bec866da495b50dc AS build
+# golang:1.27.5-bookworm, linux/amd64 manifest
+FROM docker.io/library/golang@sha256:98a349c745bacbe5a9d82c4bdf1547eae9ce476a7e40a950b9b3fde86dc958f4 AS build
 ARG SOURCE_DATE_EPOCH
 ENV GOENV=off GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly \
     GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
@@ -8,7 +9,7 @@ ENV GOENV=off GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly \
 WORKDIR /src
 RUN <<'SOURCE'
 set -eu
-test "$(go env GOVERSION)" = go1.27.4
+test "$(go env GOVERSION)" = go1.27.5
 rev=49b2be8e26d6d34c9afaa21fa33108d2e82f8955
 curl -fsSL --retry 3 "https://codeload.github.com/rancher/local-path-provisioner/tar.gz/$rev" -o /tmp/upstream.tgz
 echo '2b95efae90cd01de97dd9809739d24b0ad2ccaded6e86e308f71733b690b3de8  /tmp/upstream.tgz' | sha256sum -c -
@@ -26,31 +27,31 @@ SOURCE
 RUN <<'ACQUIRE'
 set -eu
 go mod edit -require=github.com/klauspost/compress@v1.20.2 \
-    -require=golang.org/x/net@v0.62.0 -require=golang.org/x/text@v0.43.0 \
-    -require=golang.org/x/mod@v0.41.0 -require=golang.org/x/sync@v0.24.0 \
-    -require=golang.org/x/sys@v0.49.0 -require=golang.org/x/term@v0.47.0 \
-    -require=golang.org/x/tools@v0.51.0
+    -require=golang.org/x/net@v0.64.0 -require=golang.org/x/text@v0.44.0 \
+    -require=golang.org/x/mod@v0.42.0 -require=golang.org/x/sync@v0.25.0 \
+    -require=golang.org/x/sys@v0.50.0 -require=golang.org/x/term@v0.48.0 \
+    -require=golang.org/x/tools@v0.52.0
 cat >>go.sum <<'SUM'
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-golang.org/x/mod v0.41.0 h1:qJmnOUb4YB+FsEuM3HcWucdZASCPGhsX6uljO6pog0c=
-golang.org/x/mod v0.41.0/go.mod h1:Ek9pY8RKWXwsWvd3rQiHYtMqkjSUV+s1Rj7j4H5Ur6o=
-golang.org/x/net v0.62.0 h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=
-golang.org/x/net v0.62.0/go.mod h1:WgDCOTH8iwtB66T4/GfI94AHo/hhdb7Hah9NDseQfiI=
-golang.org/x/sync v0.24.0 h1:iqiDrGoDgyuvAKrhLQthUEzU/R378N78gXbBjxed7oA=
-golang.org/x/sync v0.24.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
-golang.org/x/sys v0.49.0 h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=
-golang.org/x/sys v0.49.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
-golang.org/x/term v0.47.0 h1:cpyOwQkr2Nzxe2p6KnrTG7Ei2wtzjsuSjhpXXepZ/BM=
-golang.org/x/term v0.47.0/go.mod h1:efAfAuG6RKABvg1ArGebRkvX6LXul14SM67o2e4mUCY=
-golang.org/x/text v0.43.0 h1:1QivrlhwAsnMOcqgOdl9my7s9OyZl8O5/UGUTJVXoWc=
-golang.org/x/text v0.43.0/go.mod h1:hbSIYA/amXcRXTFSZqh8tWHEoqRvvbKPJ2uz/KU+a+s=
-golang.org/x/tools v0.51.0 h1:k4Xc/1Om9jwkBJBo4NVLMSARBoWtK10mx+W5BnXCeAI=
-golang.org/x/tools v0.51.0/go.mod h1:9eEncMayCV6zRMGhR5eZEC2iBx98qWcF1HZ9Z7wJOoA=
+golang.org/x/mod v0.42.0 h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=
+golang.org/x/mod v0.42.0/go.mod h1:u5fzIrRInkL8MaO1cbRkUHT64v303YIT5KEqpNr7jRs=
+golang.org/x/net v0.64.0 h1:53ifrhEzp+ONK30skBCpjs0ucZyn/eIpWUhqQQjrFNM=
+golang.org/x/net v0.64.0/go.mod h1:gOcQcV4PHo2QhD63hJ2d6hB5KrznRWNqYXmFsfIVSWc=
+golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
+golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
+golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
+golang.org/x/term v0.48.0 h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=
+golang.org/x/term v0.48.0/go.mod h1:BRDLHCZr2SUjIeBHHpRyQeC9xzSAVbzY2rvKgafnHf4=
+golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
+golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=
+golang.org/x/tools v0.52.0 h1:ryxg4U63oaUYk7uOLTF37n43f4qgtGvqV4Ioit1BaEs=
+golang.org/x/tools v0.52.0/go.mod h1:ItcP5UNaVGG+Yc4eIYmaFLNJ4soEopkx5Y2d4lcEurs=
 SUM
 cat >/tmp/manifests.sha256 <<'PINS'
-48fb11764cdc0254b9da0431cc7986b58ac9394b0f4c703c293566b0bb080ae8  go.mod
-4ab8f4d4cc50083be729230da4ea0ccb64db55f46fabf2b02bc5d747d6138189  go.sum
+837b5d9be6d3df2c692c769062418cee427db201bf5f88c46843a9a69e229be2  go.mod
+c83a6557ea03dd37dacf16fde8200aa805f4ee9fd21e620197ba3adbc90dbc75  go.sum
 PINS
 sha256sum -c /tmp/manifests.sha256
 go list -mod=readonly -deps . >/tmp/packages
@@ -65,7 +66,8 @@ export GOPROXY=off
 mkdir /out /evidence
 go mod verify
 go list -mod=readonly -deps . | sort >/evidence/imports
-echo '8905aad3703d96eb5fa727cd06fdb9d69510ff6ef4e9be44a83052ddfdd32719  /evidence/imports' | sha256sum -c -
+sha256sum /evidence/imports
+echo '754e416dfb4c9af49ac5f5544bd58f429b5a0e35dc986c6e186c6856d8648f34  /evidence/imports' | sha256sum -c -
 for attempt in first second; do
     GOCACHE="/tmp/cache-$attempt" go build -mod=readonly -trimpath -buildvcs=true \
         -ldflags='-s -w -buildid= -X main.VERSION=v0.0.37+deps.r1' -o "/tmp/$attempt" .
@@ -74,10 +76,11 @@ done
 cmp /tmp/first /tmp/second
 install -m0755 /tmp/first /out/local-path-provisioner
 cd /out
+stat -c 'binary_size=%s' local-path-provisioner
 sha256sum local-path-provisioner | tee /evidence/binary.sha256
 go version -m local-path-provisioner >/evidence/buildinfo
 info=/evidence/buildinfo
-test "$(head -n1 "$info")" = 'local-path-provisioner: go1.27.4'
+test "$(head -n1 "$info")" = 'local-path-provisioner: go1.27.5'
 awk -F '\t' '$2=="mod" { n++; if ($3!="github.com/rancher/local-path-provisioner" || $4!="v0.0.37+dirty") bad=1 }
              END { exit (n!=1 || bad) }' "$info"
 grep -Fxq $'\tpath\tgithub.com/rancher/local-path-provisioner' "$info"
@@ -86,7 +89,8 @@ grep -Fxq $'\tbuild\tvcs.modified=true' "$info"
 grep -Fxq $'\tbuild\tCGO_ENABLED=0' "$info"
 if grep -q '^[[:space:]]*=>' "$info"; then exit 1; fi
 awk '$1=="dep" { print $2, $3, $4 }' "$info" | sort >/evidence/modules
-echo '0c46948e3d47ceda67b8df46140e6b088e00e55eb6e06f38fa1e4bbd51d9624b  /evidence/modules' | sha256sum -c -
+sha256sum /evidence/modules
+echo '591cd5bd6c353a69d25e6f343fd84990c8a70f8d52de4c3363d07292222d620f  /evidence/modules' | sha256sum -c -
 readelf -lW local-path-provisioner >/tmp/segments
 if grep -Eq '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]' /tmp/segments; then exit 1; fi
 grep -aFq 'v0.0.37+deps.r1' local-path-provisioner
@@ -102,7 +106,7 @@ RUN --network=none <<'LICENSES'
 #!/bin/bash
 set -euo pipefail
 expected=/tmp/expected-licenses.sha256
-echo "87aef4cec3568c3bbb8cd3a84ce7a00d8a3c68beec887625e5e0ea90512f5abe  $expected" | sha256sum -c -
+echo "45627815ef1517c4c07fa4a2cda82c7a1699c7cba07321e27f83b921a27822ba  $expected" | sha256sum -c -
 export GOPROXY=off
 goroot="$(go env GOROOT)"
 go list -deps -f '{{.Dir}}|{{with .Module}}{{.Dir}}{{end}}' . >/tmp/package-dirs

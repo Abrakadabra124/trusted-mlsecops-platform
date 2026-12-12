@@ -14,9 +14,11 @@ from scripts.image_local_path_pair import STOCK
 from scripts.qualified_publication import LIMIT, REPO_ID, REPOSITORY, is_digest
 
 WORKFLOW = ".github/workflows/local-path-rebuild.yml"
-REF = "refs/heads/qualify/r1-localpath-pvc"
+REF = "refs/heads/qualify/r1-localpath-dec12"
 RECIPE = "images/candidates/local-path/Dockerfile"
-BINARY_SHA256 = "e424baa965649565de70a5e4549fa88a1fa4242c39dfda32aaadd557c2e41612"
+# Pin (byte count, SHA-256) only after reviewing the hosted build and image readback.
+# A discovery run cannot supply its own approval.
+BINARY_PIN: tuple[int, str] | None = None
 STOCK_BINARY_SHA256 = "2390c3c8cc37ac3cf05bce7148c54fd51d9618001511684c0eb923ddc80b4fa7"
 LIVE_CHECKS = (
     "pvc_bound",
@@ -31,6 +33,12 @@ LIVE_CHECKS = (
 def require(condition, reason):
     if not condition:
         raise Rejected("local_path_delivery_" + reason)
+
+
+def reviewed_binary():
+    if BINARY_PIN is None:
+        raise Rejected("local_path_binary_unreviewed")
+    return BINARY_PIN
 
 
 def runner_temp():
@@ -76,6 +84,7 @@ def producer():
     require(
         env.get("GITHUB_REPOSITORY") == REPOSITORY
         and env.get("GITHUB_REPOSITORY_ID") == str(REPO_ID)
+        and env.get("GITHUB_EVENT_NAME") == "push"
         and env.get("GITHUB_REF") == REF
         and env.get("GITHUB_JOB") == "qualify"
         and env.get("GITHUB_WORKFLOW_REF") == f"{REPOSITORY}/{WORKFLOW}@{REF}"
@@ -124,10 +133,12 @@ def retain(run, report, measured_sha):
     require(run.parent == root and run.resolve(strict=True) == run, "measurement_path")
     authority = producer()
     config = report["proposal"]["config"]
+    size, binary_sha = reviewed_binary()
     require(
         report["status"] == "diagnostic-clear"
         and report["stock"]["config"] == STOCK[1]
-        and report["binary_sha256"] == BINARY_SHA256
+        and report["binary_size"] == size
+        and report["binary_sha256"] == binary_sha
         and report["stock_binary_sha256"] == STOCK_BINARY_SHA256,
         "static",
     )
@@ -138,7 +149,7 @@ def retain(run, report, measured_sha):
         stock_config_id=STOCK[1],
         stock_binary_sha256=STOCK_BINARY_SHA256,
         config_id=config,
-        binary_sha256=BINARY_SHA256,
+        binary_sha256=binary_sha,
         archive_sha256=measured_sha,
         archive_size=archive.stat().st_size,
         static_report_sha256=digest(canonical(report)),
@@ -186,6 +197,7 @@ def live_approval(root, config):
 def prepare():
     root = runner_temp()
     authority = producer()
+    _, binary_sha = reviewed_binary()
     stage = root / "local-path-measured"
     require(
         stage.resolve(strict=True) == stage
@@ -200,7 +212,7 @@ def prepare():
         **authority,
         "stock_config_id": STOCK[1],
         "stock_binary_sha256": STOCK_BINARY_SHA256,
-        "binary_sha256": BINARY_SHA256,
+        "binary_sha256": binary_sha,
     }
     require(
         type(record) is dict
