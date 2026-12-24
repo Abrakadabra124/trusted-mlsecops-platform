@@ -88,6 +88,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('phase == "M15" and not retention', action)
         self.assertEqual(action.count("preflight(root, state, retention"), 2)
 
+    def test_recovery_preserves_cleanup_gate_and_independent_owner_pins(self):
+        canary = (ROOT / ".github/workflows/canary-traffic.yml").read_text(encoding="utf-8")
+        for text, producer in ((canary, "accepted"), (self.text, "delivery")):
+            command = "-m scripts.m18_recovery_retention"
+            order = [
+                "id: m18_freeze",
+                "id: recovery",
+                "-m scripts.m17_recovery_native stop",
+                "--gate M17 --output .runtime/evidence/M17.json",
+                command,
+            ]
+            positions = [text.index(s) for s in order]
+            self.assertEqual(positions, sorted(positions))
+            self.assertEqual(text.count(command), 1)
+            step = next(s for s in re.split(r"^      - ", text, flags=re.M) if command in s)
+            for key, value in (
+                ("M17_REPORT_SHA256", producer + ".outputs.recovery_report"),
+                ("M17_PRIMARY_SHA256", "recovery.outputs.sha256"),
+                ("M18_FREEZE_SHA256", "m18_freeze.outputs.sha256"),
+            ):
+                self.assertIn(key + ": ${{ steps." + value + " }}", step)
+            for forbidden in ("secrets.", "if:", "continue-on-error", "upload-artifact"):
+                self.assertNotIn(forbidden, step)
+
     def test_canary_archive_receives_only_producer_pins_after_cleanup_and_live_gate(self):
         canary = (ROOT / ".github/workflows/canary-traffic.yml").read_text(encoding="utf-8")
         for text, report, source, proposal, traffic, stopped in (

@@ -24,6 +24,7 @@ on:
       - 'scripts/m18_security_*.py'
       - 'scripts/m18_combined_retention*.py'
       - 'scripts/m18_canary_retention*.py'
+      - 'scripts/m18_recovery_retention*.py'
       - 'scripts/m18_promotion_replay.py'
       - 'scripts/promotion_gate_qualification.py'
       - 'policies/m18-foundation-intake.json'
@@ -149,8 +150,8 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.final_evidence_qualification.FinalEvidenceContracts.test_live_freeze_and_offline_replay_share_original_signed_bytes scripts.final_evidence_qualification.FinalEvidenceContracts.test_foundation_and_intake_replay_uses_pre_run_outcomes_and_pinned_primaries scripts.final_evidence_qualification.FinalEvidenceContracts.test_inventory_delivery_requires_canonical_keys_and_the_original_file_registry
           uv run --locked python -B -W error -m unittest scripts.final_evidence_qualification.FinalEvidenceContracts.test_full_gate_rejects_summary_only_m06
           export COVERAGE_FILE="$RUNNER_TEMP/m17.coverage"
-          modules=mlsecops.daily_backup,mlsecops.recovery_observation,mlsecops.recovery_gate,scripts.daily_backup_systemd_native,scripts.m17_recovery_native,scripts.m17_restore_native,scripts.m17_restored_proposal,scripts.restore_negative_native,scripts.delivery_candidate,mlsecops.evaluation_gate,mlsecops.reproducibility_candidate,mlsecops.reproducibility_offline,mlsecops.inventory_fleet,mlsecops.inventory_gate,scripts.inventory_fleet_native,scripts.inventory_fleet_materials,scripts.inventory_deployment_native,scripts.m18_inventory_retention
-          uv run --locked python -B -W error -m coverage run --branch --source="$modules" -m unittest scripts.daily_backup_qualification scripts.daily_backup_systemd_native_qualification scripts.m17_restore_qualification scripts.m17_restored_proposal_qualification scripts.recovery_observation_qualification scripts.restore_negative_qualification scripts.m17_recovery_native_qualification scripts.recovery_gate_qualification scripts.delivery_candidate_qualification scripts.evaluation_gate_qualification scripts.reproducibility_candidate_qualification scripts.reproducibility_offline_qualification scripts.inventory_delivery_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_materials_qualification scripts.inventory_gate_qualification scripts.asset_graph_qualification scripts.candidate_serving_reader_qualification scripts.canary_candidate_native_qualification scripts.canary_native_evidence_qualification scripts.canary_rollback_native_qualification scripts.canary_rollout_native_qualification scripts.release_native_qualification
+          modules=mlsecops.daily_backup,mlsecops.recovery_observation,mlsecops.recovery_gate,scripts.daily_backup_systemd_native,scripts.m17_recovery_native,scripts.m17_restore_native,scripts.m17_restored_proposal,scripts.restore_negative_native,scripts.delivery_candidate,mlsecops.evaluation_gate,mlsecops.reproducibility_candidate,mlsecops.reproducibility_offline,mlsecops.inventory_fleet,mlsecops.inventory_gate,scripts.inventory_fleet_native,scripts.inventory_fleet_materials,scripts.inventory_deployment_native,scripts.m18_inventory_retention,scripts.m18_recovery_retention
+          uv run --locked python -B -W error -m coverage run --branch --source="$modules" -m unittest scripts.daily_backup_qualification scripts.daily_backup_systemd_native_qualification scripts.m17_restore_qualification scripts.m17_restored_proposal_qualification scripts.recovery_observation_qualification scripts.restore_negative_qualification scripts.m17_recovery_native_qualification scripts.recovery_gate_qualification scripts.delivery_candidate_qualification scripts.evaluation_gate_qualification scripts.reproducibility_candidate_qualification scripts.reproducibility_offline_qualification scripts.inventory_delivery_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_materials_qualification scripts.inventory_gate_qualification scripts.asset_graph_qualification scripts.candidate_serving_reader_qualification scripts.canary_candidate_native_qualification scripts.canary_native_evidence_qualification scripts.canary_rollback_native_qualification scripts.canary_rollout_native_qualification scripts.release_native_qualification scripts.m18_recovery_retention_qualification
           uv run --locked python -m coverage json -o "$RUNNER_TEMP/m17-coverage.json"
           uv run --locked python - "$modules" <<'PY'
           import json, os, sys
@@ -876,6 +877,9 @@ jobs:
               if gate == "M16":
                   with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
                       print("canary_report=" + digest(raw), file=out)
+              if gate == "M17":
+                  with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+                      print("recovery_report=" + digest(raw), file=out)
               print(canonical(result | {"report_sha256": digest(raw)}).decode())
           PY
       - name: Retain and replay original M16 after verified cleanup
@@ -886,6 +890,12 @@ jobs:
           T19_PRIMARY_SHA256: ${{ steps.canary.outputs.sha256 }}
           T19_ROLLBACK_SHA256: ${{ steps.rollback.outputs.sha256 }}
         run: uv run --locked python -B -W error -m scripts.m18_canary_retention
+      - name: Retain and independently replay the original M17 recovery after cleanup
+        env:
+          M17_REPORT_SHA256: ${{ steps.delivery.outputs.recovery_report }}
+          M17_PRIMARY_SHA256: ${{ steps.recovery.outputs.sha256 }}
+          M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}
+        run: uv run --locked python -B -W error -m scripts.m18_recovery_retention
       - name: Join retained serving trio after both native cleanups and parent replay
         if: env.DELIVERY_SERVING_TRIO == 'true'
         id: trio_delivery

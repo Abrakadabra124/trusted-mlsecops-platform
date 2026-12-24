@@ -325,6 +325,31 @@ class CombinedTests(unittest.TestCase):
                 self.assemble(security_archive=archive, security_pins=pins)
         self.assertFalse(self.output.exists())
 
+    def test_recovery_requires_an_independent_archive_and_the_frozen_attempt(self):
+        archive = self.runtime / "recovery-archive"
+        pins = dict.fromkeys(("report", "recovery_packet"), digest(b"recovery"))
+        with self.replay_results() as (left, right):
+            for location, expected in (
+                (archive, None),
+                (None, pins),
+                (self.six, pins),
+                (self.pair, pins),
+                (archive, {"report": pins["report"]}),
+            ):
+                with self.assertRaises(Rejected):
+                    self.assemble(recovery_archive=location, recovery_pins=expected)
+            left.assert_not_called()
+            right.assert_not_called()
+            with patch.object(
+                combined.recovery, "replay", side_effect=Rejected("foreign-backup")
+            ) as read:
+                with self.assertRaisesRegex(Rejected, "foreign-backup"):
+                    self.assemble(recovery_archive=archive, recovery_pins=pins)
+                for key in ("run_owner", "freeze"):
+                    self.assertEqual(read.call_args.kwargs[key], self.args["serving_owner"][key])
+                self.assertEqual(read.call_args.kwargs["pins"], pins)
+        self.assertFalse(self.output.exists())
+
     def test_canary_requires_external_pins_and_the_original_owner_before_join(self):
         archive = self.runtime / "canary-archive"
         pins = dict.fromkeys(("report", "traffic_packet", "rollback_packet"), digest(b"x"))

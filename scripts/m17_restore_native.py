@@ -37,7 +37,7 @@ def require(condition, reason):
         raise Rejected("m17_restore_" + reason)
 
 
-def evaluated_materials(state, port, demo, policy, trust, image):
+def evaluated_materials(state, port, demo, policy, trust, image, *, retain_validation=False):
     """Read the evaluated ONNX, signed evaluation and validation reference from this SQL."""
     publisher = safe_child(state, "storage-clients/publisher")
     promoter = safe_child(state, "storage-clients/promoter")
@@ -89,6 +89,11 @@ def evaluated_materials(state, port, demo, policy, trust, image):
         "evaluated_scores",
     )
     validate_scores(saved, len(splits["validation"]))
+    if retain_validation:
+        # The release capsule pins this split through its manifest, not its row bytes.
+        from scripts.m18_serving_retention import put
+
+        put(state, canonical(splits["validation"]))
     return model, features, saved
 
 

@@ -341,6 +341,9 @@ CP3/T16 2026-11-06: [ordinary CLI privacy](evidence/kubernetes-cli-privacy-2026-
 
 Для воспроизведения всего M17 и разбора отказа используйте [операторский плейбук восстановления из ежедневной копии](operations/storage-recovery-acceptance.md). Устройство SQL-адаптера и сверка 1 000 предсказаний описаны в [ранбуке восстановления кандидата](operations/m17-restore-companion.md).
 
+После остановки стенда используйте [повторную проверку M16](operations/m18-canary-primary.md)
+и [плейбук сохранения и проверки M17](operations/m18-recovery-primary.md).
+
 **Проверка:** M17. Успешное чтение backup archive без usable verified inference недостаточно.
 
 ## 7. Retention и вывод модели из эксплуатации

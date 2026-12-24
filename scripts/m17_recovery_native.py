@@ -50,6 +50,16 @@ def inputs(root, state):
     read_pinned(safe_child(state, "evidence/release-native.json"), pins["proposal"])
     public = storage_backup.trusted_keys(read_json(safe_child(state, "trusted-keys.json")))
     require(digest(canonical(public)) == pins["keys"])
+    return dict(
+        source_revision=command(["git", "-C", str(root), "rev-parse", "HEAD"]),
+        source_fingerprint=source_fingerprint(root),
+        methods=digest(canonical(methods(root))),
+        pins=pins,
+        runner={k: os.environ[k] for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")},
+    )
+
+
+def methods(root):
     installed = materials(root)
     for rel in (
         "infra/systemd/mlsecops-daily-backup.service",
@@ -57,13 +67,7 @@ def inputs(root, state):
         ".github/workflows/storage-recovery.yml",
     ):
         installed[rel] = digest(bounded_read(root / rel))
-    return dict(
-        source_revision=command(["git", "-C", str(root), "rev-parse", "HEAD"]),
-        source_fingerprint=source_fingerprint(root),
-        methods=digest(canonical(installed)),
-        pins=pins,
-        runner={k: os.environ[k] for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")},
-    )
+    return installed
 
 
 def capture(root, state):
@@ -142,6 +146,7 @@ def bind_evaluated_model(root, state, port, demo_pin, fixture, image):
         read_json(root / "policies/local-cpu.json"),
         read_json(safe_child(state, "storage-trust.json")),
         image,
+        retain_validation=True,
     )
     bind_model(fixture, image, model, demo["evaluation"]["report"])
     return features[:1], scores[:1]
@@ -169,12 +174,25 @@ def stop(state):
 
 
 def replay(root, state):
-    from scripts import restore_negative_native
-
     hosted()
     owner = inputs(root, state)
     path = safe_child(state, PACKET)
     packet = decode(read_pinned(path, os.environ["M17_PRIMARY_SHA256"]))
+    verify_packet(packet, owner)
+    rec = packet["recovery"]
+    for directory, identity in ((state, rec["source"]), (safe_child(state, TARGET), rec["target"])):
+        marker = storage_bootstrap.validate(directory)
+        require(
+            {k: marker[k] for k in m17_restore_native.IDENTITY} == identity
+            and storage_bootstrap.inspect("container", marker["container_id"])["State"]["Running"]
+            is False
+        )
+    vault = Path(os.environ["RUNNER_TEMP"]) / ("m17-owner-" + hexadecimal(packet["campaign"], 32))
+    pin = hexadecimal(packet["inventory"]["backup_id"])
+    return replay_files(root, state, packet, owner, vault, safe_child(state, "backups/" + pin))
+
+
+def verify_packet(packet, owner):
     require_fields(
         packet,
         (
@@ -194,17 +212,15 @@ def replay(root, state):
         and packet["schema_version"] == 1
         and packet["owner"] == owner
     )
+
+
+def replay_files(root, state, packet, owner, vault, archive):
+    """Check the already owner-bound observations, including the actual signed dump bytes."""
+    from scripts import restore_negative_native
+
     rec = packet["recovery"]
-    for directory, identity in ((state, rec["source"]), (safe_child(state, TARGET), rec["target"])):
-        marker = storage_bootstrap.validate(directory)
-        require(
-            {k: marker[k] for k in m17_restore_native.IDENTITY} == identity
-            and storage_bootstrap.inspect("container", marker["container_id"])["State"]["Running"]
-            is False
-        )
     inventory, schedule = packet["inventory"], packet["schedule"]
     pin = hexadecimal(inventory["backup_id"])
-    vault = Path(os.environ["RUNNER_TEMP"]) / ("m17-owner-" + hexadecimal(packet["campaign"], 32))
     require(decode(read_pinned(vault / "backup.json", schedule["inventory_sha256"])) == inventory)
     require(
         inventory["source_revision"] == owner["source_revision"]
@@ -224,7 +240,6 @@ def replay(root, state):
     sql = m17_restore_native.replay(
         rec, backup_pin=pin, demo_pin=owner["pins"]["demo"], public=public, policy=policy
     )
-    archive = safe_child(state, "backups/" + pin)
     statement, archive_bytes = storage_backup.read_backup(archive, public, policy)
     require(
         read_json(archive / "manifest.json") == rec["manifest"]

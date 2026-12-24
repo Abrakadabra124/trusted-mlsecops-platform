@@ -91,6 +91,11 @@ def qualify(root, state):
     runner = {k: os.environ[k] for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
     require(all(re.fullmatch(r"[1-9][0-9]*", v) for v in runner.values()))
     evidence = native.replay(root, state)
+    return checked(root, evidence, runner, primary, proposal_pin, keys_pin, demo_pin)
+
+
+def checked(root, evidence, runner, primary, proposal_pin, keys_pin, demo_pin):
+    """Apply the original thresholds to a complete replay, without issuing another report."""
     owner, sql, proposal, control, timing, schedule = (
         evidence[k] for k in ("owner", "sql", "proposal", "control", "timing", "schedule")
     )

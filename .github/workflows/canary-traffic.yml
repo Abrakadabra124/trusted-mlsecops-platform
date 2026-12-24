@@ -1,4 +1,4 @@
-name: T19 canary traffic and whole-bundle recovery
+name: T19 T20 canary traffic, whole-bundle rollback and snapshot recovery
 on:
   push:
     branches: [codex/cp4-m23-security-events-20261107, qualify/r1-m16-originals]
@@ -9,6 +9,9 @@ on:
       - 'scripts/canary_*_qualification.py'
       - 'scripts/canary_*_native.py'
       - 'scripts/m18_canary_retention*.py'
+      - 'scripts/m18_recovery_retention*.py'
+      - 'scripts/m17_*.py'
+      - 'mlsecops/recovery_gate.py'
       - 'scripts/m18_combined_retention*.py'
       - 'scripts/manual_review_qualification.py'
       - '.github/workflows/canary-traffic.yml'
@@ -35,8 +38,8 @@ jobs:
           uv run --locked ruff format --check .
           uv run --locked python scripts/check_docs.py
           export COVERAGE_FILE="$RUNNER_TEMP/t19.coverage"
-          export MODULES=mlsecops.canary_probe,mlsecops.canary_evaluation,mlsecops.canary_campaign,mlsecops.manual_review,mlsecops.canary_journal,mlsecops.canary_gate,mlsecops.canary_native_evidence,scripts.canary_candidate_native,scripts.canary_stable_native,scripts.canary_rollback_native,scripts.canary_rollout_native,scripts.m18_canary_retention
-          uv run --locked python -B -W error -m coverage run --branch --source="$MODULES" -m unittest scripts.canary_probe_qualification scripts.canary_evaluation_qualification scripts.canary_campaign_qualification scripts.manual_review_qualification scripts.canary_candidate_native_qualification scripts.canary_stable_native_qualification scripts.canary_rollback_native_qualification scripts.canary_native_evidence_qualification scripts.canary_rollout_native_qualification scripts.canary_gate_qualification scripts.inventory_gate_qualification.DatasetRollback scripts.m18_canary_retention_qualification
+          export MODULES=mlsecops.canary_probe,mlsecops.canary_evaluation,mlsecops.canary_campaign,mlsecops.manual_review,mlsecops.canary_journal,mlsecops.canary_gate,mlsecops.canary_native_evidence,scripts.canary_candidate_native,scripts.canary_stable_native,scripts.canary_rollback_native,scripts.canary_rollout_native,scripts.m18_canary_retention,scripts.m18_recovery_retention,mlsecops.recovery_gate,scripts.m17_recovery_native,scripts.m17_restore_native
+          uv run --locked python -B -W error -m coverage run --branch --source="$MODULES" -m unittest scripts.canary_probe_qualification scripts.canary_evaluation_qualification scripts.canary_campaign_qualification scripts.manual_review_qualification scripts.canary_candidate_native_qualification scripts.canary_stable_native_qualification scripts.canary_rollback_native_qualification scripts.canary_native_evidence_qualification scripts.canary_rollout_native_qualification scripts.canary_gate_qualification scripts.inventory_gate_qualification.DatasetRollback scripts.m18_canary_retention_qualification scripts.m18_recovery_retention_qualification scripts.m17_recovery_native_qualification scripts.recovery_gate_qualification scripts.m17_restore_qualification
           uv run --locked python -B -W error -m unittest scripts.m18_combined_retention_qualification scripts.serving_workflow_qualification
           uv run --locked python -m coverage json -o "$RUNNER_TEMP/t19-coverage.json"
           uv run --locked python - <<'PY'
@@ -82,11 +85,22 @@ jobs:
           uv run --locked python - <<'PY'
           import os
           from pathlib import Path
-          from mlsecops.contracts import bounded_read, digest
+          from mlsecops.contracts import bounded_read, canonical, digest, read_json
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
               print("sha256=" + digest(bounded_read(Path(".runtime/evidence/release-native.json"))), file=out)
               print("demo=" + digest(bounded_read(Path(".runtime/storage-demo.json"))), file=out)
+              print("keys=" + digest(canonical(read_json(Path(".runtime/trusted-keys.json")))), file=out)
+              print("keys_file=" + digest(bounded_read(Path(".runtime/trusted-keys.json"))), file=out)
+              print("trust=" + digest(bounded_read(Path(".runtime/storage-trust.json"))), file=out)
           PY
+      - name: Retain signed proposal and evaluation for offline M18 verification
+        id: m18_freeze
+        env:
+          M18_DEMO_SHA256: ${{ steps.proposal.outputs.demo }}
+          M18_TRUST_SHA256: ${{ steps.proposal.outputs.trust }}
+          M18_KEYS_FILE_SHA256: ${{ steps.proposal.outputs.keys_file }}
+          M18_PROPOSAL_SHA256: ${{ steps.proposal.outputs.sha256 }}
+        run: uv run --locked python -B -W error -m scripts.m18_delivery_freeze capture
       - name: Run HTTP traffic on authorized stable and qualification candidate
         id: traffic
         env:
@@ -98,20 +112,26 @@ jobs:
           T19_PROPOSAL_SHA256: ${{ steps.proposal.outputs.sha256 }}
           T19_PRIMARY_SHA256: ${{ steps.traffic.outputs.sha256 }}
         run: uv run --locked python -B -W error -m scripts.canary_rollout_native rollback
-      - name: Stop owned source storage and verify the container state
+      - name: Trigger the timer and restore its exact snapshot into fresh storage
+        id: recovery
+        env:
+          M17_PROPOSAL_SHA256: ${{ steps.proposal.outputs.sha256 }}
+          M17_KEYS_SHA256: ${{ steps.proposal.outputs.keys }}
+          M17_DEMO_SHA256: ${{ steps.proposal.outputs.demo }}
+        run: uv run --locked python -B -W error -m scripts.m17_recovery_native capture
+      - name: Stop owned source and restore storage and verify both container states
         if: always()
         env:
           BOOTSTRAP: ${{ steps.sql.outcome }}
         run: |
           if test "$BOOTSTRAP" = success; then test -f .runtime/storage.json; fi
+          uv run --locked python -B -m scripts.m17_recovery_native stop
           if test -f .runtime/storage.json; then
             uv run --locked python - <<'PY'
           from pathlib import Path
           from mlsecops.contracts import Rejected
-          from mlsecops.storage_bootstrap import docker, inspect, validate
+          from mlsecops.storage_bootstrap import inspect, validate
           state = Path(".runtime")
-          marker = validate(state)
-          docker(["stop", "--time", "20", marker["container_id"]])
           if inspect("container", validate(state)["container_id"])["State"]["Running"] is not False:
               raise Rejected("canary_cleanup_failed")
           PY
@@ -119,20 +139,35 @@ jobs:
       - name: Replay pinned observations after cleanup
         id: accepted
         env:
+          M17_PROPOSAL_SHA256: ${{ steps.proposal.outputs.sha256 }}
+          M17_KEYS_SHA256: ${{ steps.proposal.outputs.keys }}
+          M17_DEMO_SHA256: ${{ steps.proposal.outputs.demo }}
+          M17_PRIMARY_SHA256: ${{ steps.recovery.outputs.sha256 }}
           T19_PROPOSAL_SHA256: ${{ steps.proposal.outputs.sha256 }}
           T19_PRIMARY_SHA256: ${{ steps.traffic.outputs.sha256 }}
           T19_ROLLBACK_SHA256: ${{ steps.rollback.outputs.sha256 }}
         run: |
           uv run --locked python -B -W error -m scripts.canary_rollout_native replay
           uv run --locked python -B -W error -m mlsecops.acceptance --gate M16 --output .runtime/evidence/M16.json
+          uv run --locked python -B -W error -m mlsecops.acceptance --gate M17 --output .runtime/evidence/M17.json
           uv run --locked python - <<'PY'
           import os
           from pathlib import Path
           from mlsecops.contracts import bounded_read, canonical, decode, digest
           raw = bounded_read(Path(".runtime/evidence/M16.json"))
           report = decode(raw)
+          recovery = bounded_read(Path(".runtime/evidence/M17.json"))
+          restored = decode(recovery)
+          for key in ("candidate_reference", "evaluation_reference", "qualified_candidate_model",
+                      "qualified_candidate_subject", "proposal_reference", "source_revision", "source_fingerprint", "image_id"):
+              if restored["input_digests"][key] != report["input_digests"][key]:
+                  raise SystemExit("M16 and M17 subject mismatch")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
               print("report=" + digest(raw), file=out)
+              print("recovery_report=" + digest(recovery), file=out)
+          print(canonical({key: restored[key] for key in (
+              "gate", "status", "source_revision", "release_ready", "metrics"
+          )} | {"report_sha256": digest(recovery), "same_candidate": True}).decode())
           print(canonical({key: report[key] for key in (
               "gate", "scope", "release_ready", "status", "source_revision", "input_digests",
               "artifact_hashes", "cases", "metrics", "started_at", "finished_at", "residual_risks"
@@ -146,3 +181,9 @@ jobs:
           T19_PRIMARY_SHA256: ${{ steps.traffic.outputs.sha256 }}
           T19_ROLLBACK_SHA256: ${{ steps.rollback.outputs.sha256 }}
         run: uv run --locked python -B -W error -m scripts.m18_canary_retention
+      - name: Retain and independently replay the original M17 recovery after cleanup
+        env:
+          M17_REPORT_SHA256: ${{ steps.accepted.outputs.recovery_report }}
+          M17_PRIMARY_SHA256: ${{ steps.recovery.outputs.sha256 }}
+          M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}
+        run: uv run --locked python -B -W error -m scripts.m18_recovery_retention
