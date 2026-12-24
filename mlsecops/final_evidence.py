@@ -1353,6 +1353,90 @@ def clean(root, revision, fingerprint):
     )
 
 
+def _verify_materials(root, state, result, index, index_ref, plan, plan_ref):
+    """Validate original evidence for both preparation and owner-pinned acceptance."""
+    revision = result["source_revision"]
+    fingerprint = result["input_digests"]["source_fingerprint"]
+    header = dict(schema_version=1, source_revision=revision, source_fingerprint=fingerprint)
+    subset(index, {**header, "plan": plan_ref}, "index-source")
+    subset(plan, header, "plan-source")
+    same(sorted(plan["cases"]), sorted(CHILDREN), "plan-gates")
+    need(
+        isinstance(index["reports"], dict) and index["reports"].keys() <= set(CHILDREN),
+        "index-gates",
+    )
+    result["artifact_hashes"].update(owner_index=index_ref, frozen_plan=plan_ref)
+    checked_at("source", clean, root, revision, fingerprint)
+    values, keys, policy = checked_at("freeze", frozen, root, state, index, revision, fingerprint)
+    same(values["policy"], result["policy_digest"], "candidate-policy")
+    result["input_digests"].update(
+        {
+            k: values[k]
+            for k in (
+                "candidate_reference",
+                "evaluation_reference",
+                "dataset_reference",
+                "data_lock",
+                "model",
+                "release_subject",
+                "proposal_reference",
+                "image_id",
+            )
+        }
+    )
+    latest = timestamp(result["started_at"])
+    reports, verified = {}, set()
+
+    def obj(ref):
+        return blob(state, ref, 64 * LIMIT)
+
+    def child(g):
+        if g not in index["reports"]:
+            raise Missing("report-pin-missing")
+        r = published_report(state, g, index["reports"][g])
+        refs = check_gate(g, r, values, latest, plan["cases"][g])
+        same(
+            digest(canonical(sorted(refs))),
+            object_id(plan["artifacts"][g]),
+            "artifact-inventory",
+        )
+        if g in {"M02", "M03"}:
+            same(
+                {c["id"]: c["actual"] for c in r["cases"] if c["expected"] == "reject"},
+                plan["rejections"][g],
+                "negative-observations",
+            )
+        for ref in refs.values():
+            if ref not in verified:
+                obj(ref)
+                verified.add(ref)
+        if g == "M10":
+            from scripts.m18_promotion_replay import verify_primary
+
+            verify_primary(r, obj, values, index["freeze"], keys, latest)
+        else:
+            primary(g, r, obj, values)
+        return r
+
+    failed = False
+    for gate in CHILDREN:
+        try:
+            reports[gate] = checked_at(gate, child, gate)
+            result["artifact_hashes"][gate] = index["reports"][gate]
+        except (Missing, Invalid) as e:
+            result["residual_risks"].append(str(e))
+            failed |= isinstance(e, Invalid)
+    result["metrics"]["verified_gates"] = len(reports)
+    if len(reports) != len(CHILDREN):
+        raise (Invalid if failed else Missing)("incomplete-child-evidence")
+    checked_at("links", links, reports, index["freeze"], obj, keys)
+    checked_at("retained", retained, index, reports, obj, values)
+    checked_at(
+        "governance", governance, root, index, plan, reports, obj, values, keys, policy, latest
+    )
+    checked_at("source", clean, root, revision, fingerprint)
+
+
 def qualify(root, state, result):
     result.update(
         scope="frozen-candidate-synthetic-lab",
@@ -1369,88 +1453,7 @@ def qualify(root, state, result):
         plan, plan_ref = checked_at(
             "plan", external, state, "evidence/M18-plan.json", "M18_PLAN_SHA256"
         )
-        revision = result["source_revision"]
-        fingerprint = result["input_digests"]["source_fingerprint"]
-        header = dict(schema_version=1, source_revision=revision, source_fingerprint=fingerprint)
-        subset(index, {**header, "plan": plan_ref}, "index-source")
-        subset(plan, header, "plan-source")
-        same(sorted(plan["cases"]), sorted(CHILDREN), "plan-gates")
-        need(
-            isinstance(index["reports"], dict) and index["reports"].keys() <= set(CHILDREN),
-            "index-gates",
-        )
-        result["artifact_hashes"].update(owner_index=index_ref, frozen_plan=plan_ref)
-        checked_at("source", clean, root, revision, fingerprint)
-        values, keys, policy = checked_at(
-            "freeze", frozen, root, state, index, revision, fingerprint
-        )
-        same(values["policy"], result["policy_digest"], "candidate-policy")
-        result["input_digests"].update(
-            {
-                k: values[k]
-                for k in (
-                    "candidate_reference",
-                    "evaluation_reference",
-                    "dataset_reference",
-                    "data_lock",
-                    "model",
-                    "release_subject",
-                    "proposal_reference",
-                    "image_id",
-                )
-            }
-        )
-        latest = timestamp(result["started_at"])
-        reports, verified = {}, set()
-
-        def obj(ref):
-            return blob(state, ref, 64 * LIMIT)
-
-        def child(g):
-            if g not in index["reports"]:
-                raise Missing("report-pin-missing")
-            r = published_report(state, g, index["reports"][g])
-            refs = check_gate(g, r, values, latest, plan["cases"][g])
-            same(
-                digest(canonical(sorted(refs))),
-                object_id(plan["artifacts"][g]),
-                "artifact-inventory",
-            )
-            if g in {"M02", "M03"}:
-                same(
-                    {c["id"]: c["actual"] for c in r["cases"] if c["expected"] == "reject"},
-                    plan["rejections"][g],
-                    "negative-observations",
-                )
-            for ref in refs.values():
-                if ref not in verified:
-                    obj(ref)
-                    verified.add(ref)
-            if g == "M10":
-                from scripts.m18_promotion_replay import verify_primary
-
-                verify_primary(r, obj, values, index["freeze"], keys, latest)
-            else:
-                primary(g, r, obj, values)
-            return r
-
-        failed = False
-        for gate in CHILDREN:
-            try:
-                reports[gate] = checked_at(gate, child, gate)
-                result["artifact_hashes"][gate] = index["reports"][gate]
-            except (Missing, Invalid) as e:
-                result["residual_risks"].append(str(e))
-                failed |= isinstance(e, Invalid)
-        result["metrics"]["verified_gates"] = len(reports)
-        if len(reports) != len(CHILDREN):
-            raise (Invalid if failed else Missing)("incomplete-child-evidence")
-        checked_at("links", links, reports, index["freeze"], obj, keys)
-        checked_at("retained", retained, index, reports, obj, values)
-        checked_at(
-            "governance", governance, root, index, plan, reports, obj, values, keys, policy, latest
-        )
-        checked_at("source", clean, root, revision, fingerprint)
+        _verify_materials(root, state, result, index, index_ref, plan, plan_ref)
         result.update(
             status="pass",
             exit_code=0,

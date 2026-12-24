@@ -72,7 +72,15 @@ def capture(root, state, freeze, revision):
     path = safe_child(state, RECEIPT)
     write_json(path, receipt)
     pin = digest(canonical(receipt) + b"\n")
-    final_evidence.pinned(path, pin)
+    # Keep the actual receipt in the producer CAS for the post-cleanup index.
+    # The transfer still uses its explicit, unchanged list of signed inputs.
+    from scripts.m18_serving_retention import put
+
+    original = final_evidence.pinned(path, pin)
+    final_evidence.same(put(state, original), pin, "freeze-receipt")
+    final_evidence.need(
+        final_evidence.blob(state, pin, final_evidence.LIMIT) == original, "freeze-retention"
+    )
     return pin
 
 

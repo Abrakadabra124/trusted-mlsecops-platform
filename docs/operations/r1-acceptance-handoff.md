@@ -122,7 +122,8 @@ python -B -W error -m scripts.m18_criteria inventory
 [итоговое заключение](final-evidence.md#governance).
 
 Оператор собирает в `.runtime/evidence/` объекты `M18-objects/<sha256>`
-и `M18-index.json` без самой M18. Владелец передаёт [внешние хеши](final-evidence.md#доверие-к-pins)
+и [готовит `M18-index.json`](m18-owner-index.md) без самой M18.
+Владелец передаёт [внешние хеши](final-evidence.md#доверие-к-pins)
 `M18_INDEX_SHA256` и `M18_PLAN_SHA256`. Черновик и диагностика по
 `M18_DELIVERY_SHA256` недостаточны. В чистой копии выполните офлайн
 

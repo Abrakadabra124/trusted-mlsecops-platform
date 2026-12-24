@@ -871,6 +871,10 @@ class FinalEvidenceContracts(unittest.TestCase):
                 driver.capture(self.root, self.state, self.freeze, "wrong-revision")
             load.assert_not_called()
             pin = driver.capture(self.root, self.state, self.freeze, revision)
+            # The main object store must already contain the unmodified freeze line.
+            receipt = bounded_read(self.state / driver.RECEIPT)
+            self.assertEqual(digest(receipt), pin)
+            self.assertEqual(final.blob(self.state, pin, final.LIMIT), receipt)
             load.assert_called_once_with(
                 self.state.resolve() / "storage-clients/serving",
                 self.proposal["proposal_reference"],

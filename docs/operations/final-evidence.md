@@ -305,6 +305,10 @@ if ($LASTEXITCODE) { throw 'M18 plan verification failed' }
 | reviewer_key | Внешне аутентифицированный base64 Ed25519 public key |
 | image_packages | Mapping distro/coverage_profile к заранее проверенному непустому списку package names |
 
+После сборки всех оригиналов выполните [подготовку индекса владельцем](m18-owner-index.md).
+Она связывает утверждённый план, проверенный черновик с 22 отчётами
+и заключение независимого рецензента. Предпросмотр не выдаёт разрешений.
+
 `evidence/M18-index.json` содержит следующие поля.
 
 | Поле | Содержание |
