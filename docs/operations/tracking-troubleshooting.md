@@ -14,6 +14,38 @@ Controlled RED воспроизвёл две ошибки: helper подгото
 
 ## CP2: dependency audit остановил сборку
 
+24 декабря 2026 года [проверка на f87ceb6](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/51653527430/job/159665161260)
+остановилась до сборки сервиса. В зафиксированном наборе MLflow 3.18.0
+команда `pip-audit` вернула две находки, для `sqlparse 0.6.0` и `Pillow 13.0.0`.
+В описи `sqlparse` нужен пакету `mlflow-skinny`, а Pillow нужен Matplotlib.
+Проверяйте именно `images/tracking/requirements.lock`. Успех аудита окружения
+разработчика не распространяется на этот файл.
+
+В отдельной копии на Python 3.12.15 с uv 0.12.23 выполнена точечная замена.
+Оператор сначала проверяет, что каталог чистый, а интерпретатор принадлежит
+текущей системе. Не используйте скопированное виртуальное окружение, если
+его `pyvenv.cfg` ссылается на отсутствующий интерпретатор.
+
+```console
+git status --porcelain
+uv pip compile images/tracking/requirements.in --python-version 3.12 --python-platform x86_64-manylinux_2_28 --no-python-downloads --no-build --generate-hashes --output-file images/tracking/requirements.lock --upgrade-package sqlparse==0.6.1
+git diff -- images/tracking/requirements.lock
+python -B -W error -m unittest scripts.tracking_version_qualification scripts.data_source_lock_qualification
+python -B -m pip_audit -r images/tracking/requirements.lock --disable-pip --require-hashes --strict --progress-spinner off
+```
+
+Из 92 версий изменилась только `sqlparse`, обновлены оба SHA-256. Прошли
+шесть тестов. После обновления локальная проверка вернула код 1 и единственную
+находку в Pillow. Для неё в отчёте нет версии исправления. Оставьте допуск
+закрытым. Не исключайте пакет из проверки и не удаляйте его из описи вручную.
+
+Когда появится совместимая исправленная версия, повторите точечное обновление
+для Pillow, проверьте хеши и весь набор в режиме strict. При успешной проверке
+подтвердите в одноразовом окружении запуск MLflow, проверку ролей, защищённое
+соединение с PostgreSQL, повторное чтение результатов и M06. Если обновление
+не прошло проверку, сохраните действующий digest и верните рецепт и опись
+одной проверенной ревизии. Прежние находки по-прежнему блокируют выпуск.
+
 Актуальный повтор 2026-10-28: filelock 4.0.12 остановил Developer/Storage, MLflow 3.17.0 остановил Tracking до build. [Runs, исправленные версии и source-lock evidence](../evidence/cp2-runtime-adoption-2026-10-28.md). Для этого исправления использовать `uv lock --upgrade-package filelock==4.2.1`; после pin `mlflow[auth]==3.17.2` выполнить compile с прежними параметрами header и точечными `--upgrade-package mlflow==3.17.2 --upgrade-package mlflow-skinny==3.17.2 --upgrade-package mlflow-tracing==3.17.2`. Сверить diff до sync. Все остальные шаги проверки/восстановления ниже сохраняются.
 
 Если новый Wolfi tracking image не собирается или не проходит TLS/auth/publication, сохранить recipe hash и failing step. Сначала сверить `uv`/Python path внутри builder и runtime, hashes wheels и APK inventory, затем controlled contracts и отдельный fresh hosted tracking workflow. Не копировать Debian venv в Wolfi runtime, не добавлять root USER или plaintext TLS fallback. Startup старого state с новым materials digest должен отказать; существующую БД не удалять и configuration marker не переписывать. До native pass это кандидат на adoption, не подтверждённая миграция.
