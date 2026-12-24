@@ -2,14 +2,207 @@ import copy
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from mlsecops import acceptance, isolation_gates, kube_qualification, kube_worker
+from mlsecops import (
+    acceptance,
+    authority_qualification,
+    boundary_probe,
+    boundary_probe_qualification,
+    boundary_qualification,
+    isolation_gates,
+    kube_qualification,
+    kube_worker,
+)
 from mlsecops.contracts import Rejected, canonical, digest, read_json, write_json
 from scripts import isolation_native
+
+
+class BoundaryEvidenceContracts(unittest.TestCase):
+    def setUp(self):
+        self.binding = dict.fromkeys(
+            (
+                "source_fingerprint",
+                "image_id",
+                "dataset_reference",
+                "candidate_reference",
+                "model_digest",
+                "policy_digest",
+            ),
+            "fixture",
+        )
+        self.parts = {
+            name: dict(
+                **self.binding,
+                status="pass",
+                cases=[dict(id=key, status="pass") for key in sorted(keys)],
+            )
+            for name, keys in isolation_gates.required_access_cases().items()
+        }
+        self.parts["storage"].update(
+            worker_image="fixture", count=len(self.parts["storage"]["cases"])
+        )
+        self.access = self.parts["access"]
+        self.access.update(boundary_probe_qualification.access_fixture())
+
+    def aggregate(self, gate):
+        if gate == "M04":
+            return isolation_gates.reconcile_access(self.parts, self.binding)
+        parts = {k: v for k, v in self.parts.items() if k != "storage"}
+        for name in ("outputs", "protocol"):
+            parts[name] = dict(**self.binding, status="pass", cases=[dict(id=name, status="pass")])
+        return authority_qualification.combine(parts, self.binding)[0]
+
+    def test_missing_inspected_pid_stops_before_namespace_lookup(self):
+        container = dict(
+            state={"running": {"startedAt": "now"}}, containerID="containerd://" + "a" * 64
+        )
+        pod = dict(metadata={"uid": "owned"}, status={"containerStatuses": [container]})
+        labels = {"io.kubernetes.pod.uid": "owned", "io.kubernetes.pod.namespace": "ml-scorer"}
+        status = dict(state="CONTAINER_RUNNING", metadata={"name": "worker"}, labels=labels)
+        inspected = canonical({"status": status, "info": {}})
+        with patch.object(boundary_qualification, "command", return_value=inspected) as command:
+            with self.assertRaisesRegex(Rejected, "boundary_invalid_node_pid"):
+                boundary_qualification.node_process(pod)
+            self.assertEqual(command.call_count, 1)
+
+    def assert_refused(self, **changes):
+        with patch.dict(self.access, changes):
+            for gate in ("M04", "M20"):
+                with self.subTest(gate=gate), self.assertRaises(Rejected):
+                    self.aggregate(gate)
+
+    def test_wrong_raw_evidence_cannot_be_replaced_by_pass_ids(self):
+        for witness in (None, {}, {"node_pid": True}, {"node_pid": 54322}):
+            with self.subTest(witness=witness):
+                self.assert_refused(witness=witness)
+        self.assert_refused(checks=0)
+        workers = self.access["workers"]
+        path = "/proc/54321/root/signer/key.pem"
+        for worker in workers:
+            with self.subTest(identity=worker["identity"]):
+                self.assert_refused(workers=[worker])
+                self.assert_refused(workers=[worker, worker])
+                with patch.dict(worker, report=None):
+                    self.assert_refused()
+                reads = worker["report"]["reads"]
+                missing = reads.copy()
+                missing.pop(path)
+                for fault, invalid in (
+                    ("no-reads", None),
+                    ("missing", missing),
+                    ("foreign", missing | {"/proc/54322/root/signer/key.pem": "ENOENT"}),
+                    ("logical", missing | {"/proc/witness/root/signer/key.pem": "ENOENT"}),
+                    ("extra", reads | {"/proc/54322/mem": "ENOENT"}),
+                    ("direct", {k: v for k, v in reads.items() if k != "/signer/key.pem"}),
+                    ("readable", reads | {path: "readable"}),
+                    ("unexpected", reads | {path: "unexpected-error"}),
+                ):
+                    with self.subTest(fault=fault), patch.dict(worker["report"], reads=invalid):
+                        self.assert_refused()
+
+    def test_current_boundary_ids_are_required_in_both_aggregates(self):
+        cases = self.access["cases"]
+        self.assertEqual(len(cases), 137)
+        for index, case in enumerate(cases):
+            with self.subTest(omitted=case["id"]):
+                self.assert_refused(cases=cases[:index] + cases[index + 1 :], checks=len(cases) - 1)
+        for extra in (cases[0], dict(id="trainer:denied:/proc/54321/mem", status="pass")):
+            self.assert_refused(cases=[*cases, extra], checks=len(cases) + 1)
+
+    def test_colliding_logical_paths_are_rejected(self):
+        paths = ["/proc/54321/mem", "/proc/witness/mem"]
+        with patch.object(boundary_probe, "paths", return_value=paths):
+            with self.assertRaisesRegex(Rejected, "boundary_duplicate_denial"):
+                boundary_qualification.read_case_ids(
+                    "trainer", 54321, dict.fromkeys(paths, "ENOENT")
+                )
+
+    def simulated_component(self, pid, *, reverse=False, change_pid=False):
+        # Exercise the producer's case construction with no external calls or gate dispatch.
+        unit = boundary_probe_qualification.qualify()
+        ready = dict(
+            pid_namespace="pid:[1]", pid=1, status="pass", holdout_rows=1, checks=list(range(6))
+        )
+        process = dict(node_pid=pid, pid_namespace=ready["pid_namespace"], container_id="test")
+        after = dict(process, node_pid=pid + 1) if change_pid else process
+        profile = dict(source_fingerprint="fixture", image="test", image_id="fixture")
+        pod = dict(metadata=dict(uid="pod", name="test"), spec={})
+        response = SimpleNamespace(
+            stdout=canonical(dict(metadata=pod["metadata"], items=[], spec={"clusterIP": "stub"})),
+            returncode=1,
+            stderr=b"Conflict",
+        )
+        workers = []
+        for _ in range(2):
+            reads = dict.fromkeys(boundary_probe.paths(pid), "ENOENT")
+            reads[f"/proc/{pid}/mem"] = "EPERM"
+            reads["/api/token"] = "EACCES"
+            workers.append(
+                dict(
+                    schema_version=1,
+                    uid=65532,
+                    pid_namespace="pid:[2]",
+                    sql="timeout",
+                    api="timeout",
+                    reads=dict(reversed(reads.items())) if reverse else reads,
+                )
+            )
+        before = copy.deepcopy(workers)
+        with patch.multiple(
+            boundary_qualification,
+            unit_checks=Mock(return_value=unit),
+            kube_storage=Mock(),
+            controller_runtime=Mock(),
+            kubectl=Mock(return_value=response),
+            command=Mock(side_effect=AssertionError("unexpected external command")),
+            read_json=Mock(return_value=dict(dataset_reference="fixture", trust={})),
+            verify_saved=Mock(return_value=dict(ready=True, profile=profile)),
+            source_fingerprint=Mock(return_value="fixture"),
+            ledger=Mock(return_value={}),
+            temporary_resource=Mock(side_effect=lambda *_: nullcontext((pod, "stub"))),
+            wait_witness=Mock(return_value=(pod, ready)),
+            verify_running_image=Mock(),
+            isolated_spec=Mock(return_value=True),
+            node_process=Mock(side_effect=[process, process, after]),
+            wait_job=Mock(return_value=({"type": "Complete"}, pod, 1)),
+            pod_for_job=Mock(return_value=pod),
+            logs=Mock(side_effect=[*workers, dict(before=ready, after=ready)]),
+            now=Mock(return_value="fixture"),
+        ):
+            result = boundary_qualification.qualify(Path("."), Path("."))
+        self.assertEqual(result["witness"]["node_pid"], pid)
+        self.assertEqual([w["report"] for w in result["workers"]], before)
+        return result
+
+    def test_witness_change_after_second_worker_invalidates_all_reads(self):
+        with self.assertRaisesRegex(Rejected, "evaluator:witness-still-running"):
+            self.simulated_component(54321, change_pid=True)
+
+    def test_logical_ids_preserve_every_denial_and_are_invariant_to_pid_and_order(self):
+        expected = isolation_gates.required_access_cases()["access"]
+        first = self.simulated_component(54321)
+        other = self.simulated_component(987654, reverse=True)
+        self.assertEqual(first["cases"], other["cases"])
+        self.assertNotEqual(digest(canonical(first)), digest(canonical(other)))
+        self.assertEqual(len(first["cases"]), 137)
+        self.assertEqual({row["id"] for row in first["cases"]}, expected)
+        for identity in ("trainer", "evaluator"):
+            self.assertEqual(sum(k.startswith(f"{identity}:denied:") for k in expected), 29)
+            self.assertIn(f"{identity}:denied:/proc/witness/mem", expected)
+            self.assertIn(f"{identity}:denied:/proc/witness/root/signer/key.pem", expected)
+            self.assertIn(f"{identity}:denied:/signer/key.pem", expected)
+        for report in (first, other):
+            self.parts["access"] = report
+            for gate in ("M04", "M20"):
+                rows = self.aggregate(gate)
+                self.assertEqual(
+                    {c["id"] for c in rows if c["id"].startswith("access:")},
+                    {"access:" + key for key in expected},
+                )
 
 
 class AccessGateContracts(unittest.TestCase):
@@ -23,6 +216,7 @@ class AccessGateContracts(unittest.TestCase):
             }
             for name, required in isolation_gates.required_access_cases().items()
         }
+        self.components["access"].update(boundary_probe_qualification.access_fixture())
         self.components["storage"]["worker_image"] = self.binding["image_id"]
         self.components["storage"]["count"] = len(self.components["storage"]["cases"])
 

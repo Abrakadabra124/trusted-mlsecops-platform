@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from mlsecops import acceptance, data_source, isolation_gates
 from mlsecops import final_evidence as final
+from mlsecops.boundary_probe_qualification import access_fixture
 from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest, now, write_json
 from mlsecops.signing import create_key, sign
 from scripts import promotion_gate_qualification as promotion
@@ -375,7 +376,9 @@ class FinalEvidenceContracts(unittest.TestCase):
             for name, ids in isolation_gates.required_access_cases().items()
         }
         components["controller"].update(candidate)
-        components["access"]["dataset_reference"] = candidate["dataset_reference"]
+        components["access"].update(
+            access_fixture(), dataset_reference=candidate["dataset_reference"]
+        )
         components["isolation"]["cluster"] = {"namespace_uid": "cluster"}
         storage = components["storage"]
         storage.update(

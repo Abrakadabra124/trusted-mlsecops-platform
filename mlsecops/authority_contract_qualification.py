@@ -9,6 +9,7 @@ from unittest.mock import patch
 from mlsecops import acceptance
 from mlsecops.authority_probe import MUTATIONS, corrupt
 from mlsecops.authority_qualification import combine
+from mlsecops.boundary_probe_qualification import access_fixture
 from mlsecops.contracts import Rejected, canonical, read_json, write_json
 from mlsecops.prediction_protocol import PredictionBatch, response
 
@@ -60,8 +61,12 @@ def qualify():
         name: {"status": "pass", "cases": [{"id": "fixture", "status": "pass"}], **binding}
         for name in ("isolation", "protocol", "controller", "outputs", "access")
     }
+    components["access"].update(access_fixture())
     merged, artifacts = combine(components, binding)
-    confirmed("combine-positive", len(merged) == len(artifacts) == 5)
+    confirmed(
+        "combine-positive",
+        len(merged) == 4 + components["access"]["checks"] and len(artifacts) == 5,
+    )
     confirmed(
         "aggregate-case-observations",
         all(case.get("expected") == case.get("actual") == "pass" for case in merged),

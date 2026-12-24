@@ -8,6 +8,25 @@ from mlsecops import boundary_probe
 from mlsecops.contracts import Rejected, canonical
 
 
+def access_fixture(node_pid=54321):
+    """Synthetic raw observations for the access aggregation contracts only."""
+    from mlsecops.boundary_qualification import required_cases
+
+    cases = [{"id": key, "status": "pass"} for key in sorted(required_cases())]
+    return {
+        "cases": cases,
+        "checks": len(cases),
+        "witness": {"node_pid": node_pid},
+        "workers": [
+            {
+                "identity": f"system:serviceaccount:{namespace}:{identity}",
+                "report": {"reads": dict.fromkeys(boundary_probe.paths(node_pid), "ENOENT")},
+            }
+            for namespace, identity in (("ml-train", "trainer"), ("ml-eval", "evaluator"))
+        ],
+    }
+
+
 def qualify():
     cases = []
 

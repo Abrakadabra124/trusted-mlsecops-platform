@@ -13,6 +13,7 @@ from unittest.mock import patch
 from mlsecops import authority_qualification, isolation_gates
 from mlsecops import final_evidence as final
 from mlsecops.authority_probe import MUTATIONS
+from mlsecops.boundary_probe_qualification import access_fixture
 from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest, now, write_json
 from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_combined_retention_qualification as joint
@@ -88,7 +89,7 @@ def build(root, state, values, proposal):
         worker_image=src["image_id"], volume_uid="v", count=len(components["storage"]["cases"])
     )
     components["isolation"]["cluster"] = {"namespace_uid": "n"}
-    components["access"].update(select("dataset_reference"))
+    components["access"].update(select("dataset_reference"), **access_fixture())
     components["controller"].update(**subject, policy_digest=values["policy_digest"])
     outputs = dict(
         status="pass",

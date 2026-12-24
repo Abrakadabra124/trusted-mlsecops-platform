@@ -1,7 +1,7 @@
 import uuid
 from pathlib import Path
 
-from mlsecops import boundary_probe, kube_storage
+from mlsecops import boundary_qualification, kube_storage
 from mlsecops.cluster import NAMESPACES, validate_cluster
 from mlsecops.contracts import (
     Rejected,
@@ -19,6 +19,7 @@ from mlsecops.storage_schema import TABLES
 
 
 def required_access_cases():
+    """Minimums for the M04 components, exact only for the worker access component."""
     for role, readable, writable in (
         (
             "publisher",
@@ -51,27 +52,7 @@ def required_access_cases():
                 )
             ),
         },
-        "access": {
-            *(
-                f"{identity}:{name}"
-                for identity in ("trainer", "evaluator")
-                for name in (
-                    "completed",
-                    "pod-owner",
-                    "worker-spec",
-                    "separate-pid-namespace",
-                    "complete-path-matrix",
-                    "sql-network-denied",
-                    "api-network-denied",
-                    "witness-still-running",
-                )
-            ),
-            *(
-                f"{identity}:denied:{path}"
-                for identity in ("trainer", "evaluator")
-                for path in boundary_probe.PROTECTED
-            ),
-        },
+        "access": boundary_qualification.required_cases(),
         "controller": {
             "scoped-training-worker",
             "scoped-prediction-worker",
@@ -165,8 +146,11 @@ def reconcile_access(components, binding):
                     "status": "pass",
                 }
             )
-        if len(set(identifiers)) != len(identifiers) or not expected.issubset(identifiers):
+        unique = set(identifiers)
+        if len(unique) != len(identifiers) or not expected.issubset(unique):
             raise Rejected(f"isolation_access_matrix_incomplete:{name}")
+        if name == "access":
+            boundary_qualification.verify_evidence(report, unique)
         if name == "storage" and report.get("count") != len(identifiers):
             raise Rejected("isolation_access_storage_count_mismatch")
     return cases

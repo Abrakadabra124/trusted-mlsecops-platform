@@ -1,7 +1,7 @@
 name: Original candidate M13 through M17 with verified recovery
 on:
   push:
-    branches: [qualify/original-serving-consumer-native, qualify/r1-m16-originals]
+    branches: [qualify/original-serving-consumer-native, qualify/r1-m16-originals, qualify/r1-m18-criteria]
   workflow_dispatch:
 permissions:
   contents: read
@@ -51,6 +51,12 @@ jobs:
                   if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
                       raise SystemExit('Serving consumer module coverage below 95%: ' + name)
           PY
+      - name: Pin M18 criteria before all native measurements
+        id: criteria
+        run: |
+          uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
+          uv run --locked python -B -W error -m unittest scripts.isolation_gates_qualification scripts.m18_isolation_retention_qualification scripts.final_evidence_qualification
+          uv run --locked python -B -W error -m scripts.m18_criteria inventory
       - name: Prepare pinned CPU runtime
         run: |
           uv run --locked python -B -m mlsecops bootstrap
@@ -160,3 +166,8 @@ jobs:
         id: consumer_cleanup
         if: always() && steps.consumer_native.outcome != 'skipped'
         run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/consumer-outputs.private" uv run --locked python -B -W error -m scripts.ci_serving_native cleanup
+      - name: Compare original reports with the pre-measurement criteria after cleanup
+        if: ${{ success() && steps.consumer_native.outcome == 'success' && steps.stop_sql.outcome == 'success' && steps.consumer_cleanup.outcome == 'success' }}
+        env:
+          M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}
+        run: uv run --locked python -B -W error -m scripts.m18_criteria verify

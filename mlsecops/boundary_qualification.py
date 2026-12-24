@@ -1,4 +1,5 @@
 import argparse
+import errno
 import re
 import subprocess
 import time
@@ -14,6 +15,139 @@ from mlsecops.controller_bootstrap import verify_saved
 from mlsecops.inventory import command, source_fingerprint
 from mlsecops.kube_storage_migration import ledger
 from mlsecops.kube_worker import job_document, pod_spec, verify_running_image, wait_job
+
+WORKERS = (("ml-train", "trainer"), ("ml-eval", "evaluator"))
+
+
+def read_case_ids(identity, node_pid, reads):
+    """Check concrete paths first. Only the case ID uses a logical process name."""
+    paths = boundary_probe.paths(node_pid)
+    matrix = f"{identity}:complete-path-matrix"
+    if not isinstance(reads, dict) or set(reads) != set(paths):
+        raise Rejected(f"boundary_qualification_failed:{matrix}")
+    prefix = f"/proc/{node_pid}/"
+    identifiers = [matrix]
+    for path in sorted(paths):
+        logical = "/proc/witness/" + path.removeprefix(prefix) if path.startswith(prefix) else path
+        identifier = f"{identity}:denied:{logical}"
+        if reads[path] not in ("ENOENT", "EACCES", "EPERM"):
+            raise Rejected(f"boundary_qualification_failed:{identifier}")
+        identifiers.append(identifier)
+    if len(identifiers) != len(set(identifiers)):
+        raise Rejected("boundary_duplicate_denial")
+    return identifiers
+
+
+def required_cases():
+    """Exact access component only, independent of the observed PID and report."""
+    paths = (
+        *boundary_probe.PROTECTED,
+        "/proc/witness/mem",
+        "/proc/witness/environ",
+        "/proc/witness/cmdline",
+        *(f"/proc/witness/root{path}" for path in boundary_probe.PROTECTED),
+    )
+    return {
+        *(f"read-errno:{n}" for n in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.EIO)),
+        "readable-is-not-denied",
+        "empty-readable-is-not-denied",
+        *(f"invalid-node-pid:{v!r}" for v in (True, 0, 1, -1, "123", 2**31)),
+        "unique-paths",
+        "modern-credentials-and-proc",
+        *(
+            f"{name}:{target}"
+            for name in ("invalid-target", "no-connect")
+            for target in (
+                "example.com:443",
+                "127.0.0.1:443",
+                "10.78.0.2:443",
+                "10.79.0.2:22",
+                "10.79.0.2:True",
+                "::1:5432",
+            )
+        ),
+        "connected-is-not-denied",
+        "bounded-connect",
+        "timeout",
+        "refused-is-not-denied",
+        "observed-isolation-positive",
+        *(
+            f"observed-isolation-denied:{field}"
+            for field in ("hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace")
+        ),
+        "observed-extra-container-denied:initContainers",
+        "observed-extra-container-denied:ephemeralContainers",
+        "observed-node-pid-positive",
+        *(
+            f"observed-node-pid-denied:{name}"
+            for name in (
+                "wrong-pod",
+                "wrong-namespace",
+                "not-running",
+                "wrong-container",
+                "invalid-pid",
+            )
+        ),
+        "delete-wrong-uid-rejected",
+        "delete-wrong-uid-preserves-resource",
+        "witness-production-spec",
+        "witness-node-pid-binding",
+        "witness-positive-controls-before",
+        *(
+            f"{identity}:{name}"
+            for _, identity in WORKERS
+            for name in (
+                "completed",
+                "pod-owner",
+                "worker-spec",
+                "unprivileged",
+                "separate-pid-namespace",
+                "complete-path-matrix",
+                *(f"denied:{path}" for path in paths),
+                "sql-network-denied",
+                "api-network-denied",
+                "witness-still-running",
+            )
+        ),
+        "witness-completed",
+        "witness-positive-controls-after",
+        "private-ledger-unchanged",
+        "owned-controller-specs-unchanged",
+        *(
+            f"cleanup:{namespace}:{resource}"
+            for namespace in ("ml-scorer", "ml-train", "ml-eval")
+            for resource in ("jobs", "pods", "configmaps")
+        ),
+    }
+
+
+def verify_evidence(report, identifiers):
+    """Reconcile both raw worker matrices with the same retained scorer process."""
+    witness, workers = report.get("witness"), report.get("workers")
+    if (
+        not isinstance(witness, dict)
+        or not isinstance(workers, list)
+        or len(workers) != len(WORKERS)
+    ):
+        raise Rejected("boundary_observations_incomplete")
+    expected = {f"system:serviceaccount:{ns}:{role}": role for ns, role in WORKERS}
+    for worker in workers:
+        if not isinstance(worker, dict) or not isinstance(worker.get("report"), dict):
+            raise Rejected("boundary_observations_incomplete")
+        account = worker.get("identity")
+        if not isinstance(account, str) or account not in expected:
+            raise Rejected("boundary_worker_identity_mismatch")
+        checked = read_case_ids(
+            expected.pop(account), witness.get("node_pid"), worker["report"].get("reads")
+        )
+        if not identifiers.issuperset(checked):
+            raise Rejected("boundary_denials_incomplete")
+    if (
+        type(report.get("checks")) is not int
+        or report["checks"] != len(identifiers)
+        or identifiers != required_cases()
+    ):
+        raise Rejected("boundary_case_inventory_mismatch")
 
 
 def delete_options(uid):
@@ -125,7 +259,8 @@ def node_process(pod):
         or labels.get("io.kubernetes.pod.namespace") != "ml-scorer"
     ):
         raise Rejected("boundary_cri_identity_mismatch")
-    node_pid = inspected["info"]["pid"]
+    info = inspected.get("info")
+    node_pid = info.get("pid") if isinstance(info, dict) else None
     boundary_probe.paths(node_pid)
     namespace = command(["docker", "exec", NODE, "readlink", f"/proc/{node_pid}/ns/pid"])
     if not re.fullmatch(r"pid:\[[0-9]+\]", namespace):
@@ -271,7 +406,7 @@ def qualify(root, state):
                 and ready["holdout_rows"] > 0
                 and len(ready["checks"]) == 6,
             )
-            for namespace, identity in (("ml-train", "trainer"), ("ml-eval", "evaluator")):
+            for namespace, identity in WORKERS:
                 worker_name = f"boundary-{uuid.uuid4().hex}"
                 spec = pod_spec(
                     profile["image"],
@@ -311,14 +446,8 @@ def qualify(root, state):
                         re.fullmatch(r"pid:\[[0-9]+\]", report["pid_namespace"])
                         and report["pid_namespace"] != process["pid_namespace"],
                     )
-                    confirmed(
-                        f"{identity}:complete-path-matrix",
-                        set(report["reads"]) == set(boundary_probe.paths(process["node_pid"])),
-                    )
-                    for path, result in report["reads"].items():
-                        confirmed(
-                            f"{identity}:denied:{path}", result in {"ENOENT", "EACCES", "EPERM"}
-                        )
+                    checked = read_case_ids(identity, process["node_pid"], report.get("reads"))
+                    cases.extend({"id": identifier, "status": "pass"} for identifier in checked)
                     for service in ("sql", "api"):
                         confirmed(
                             f"{identity}:{service}-network-denied", report[service] == "timeout"
@@ -389,10 +518,10 @@ def qualify(root, state):
         "dataset_reference": inputs["dataset_reference"],
         "controller_profile_digest": digest(canonical(profile)),
         "witness": {
+            **final,
             "pod_uid": witness_pod["metadata"]["uid"],
             "job_uid": job_uid,
             **process,
-            **final,
         },
         "workers": observations,
         "services": services,

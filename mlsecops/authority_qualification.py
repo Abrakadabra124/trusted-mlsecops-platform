@@ -68,6 +68,8 @@ def combine(components, binding):
                     "id": f"{name}:{identifier}",
                 }
             )
+        if name == "access":
+            boundary_qualification.verify_evidence(report, identifiers)
         hashes[name] = digest(canonical(report) + b"\n")
     return cases, hashes
 

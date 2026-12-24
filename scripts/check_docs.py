@@ -209,6 +209,7 @@ def main():
                 "policies/local-cpu.json",
                 "policies/m18-foundation-intake.json",
                 "policies/m18-integrity.json",
+                "policies/m18-integrity-outcomes.json",
                 "scripts/image_kubernetes_aliases_registry.json",
                 "scripts/kubectl_rebuild.lock.json",
                 "images/tracking/Dockerfile.dockerignore",
