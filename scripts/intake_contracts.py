@@ -1,8 +1,9 @@
+import ast
 import unittest
+from pathlib import Path
 
-from mlsecops.contracts import canonical
+from mlsecops.contracts import bounded_read, canonical
 from scripts.evaluation_contracts import Result
-from scripts.evaluation_contracts import case_ids as suite_ids
 
 MODULES = (
     "scripts.artifact_intake_qualification",
@@ -14,7 +15,21 @@ SCOPE = "controlled-intake-contracts-real-parser-and-paths-not-native-isolation"
 
 
 def case_ids():
-    return suite_ids(unittest.defaultTestLoader.loadTestsFromNames(MODULES))
+    """Read test names without importing the model parser into the gate controller.
+
+    The dedicated contracts process below still loads and runs the real suite.
+    Its exact set of successful tests must agree with this source inventory.
+    """
+    root = Path(__file__).resolve().parents[1]
+    return {
+        f"{module}.{cls.name}.{method.name}"
+        for module in MODULES
+        for cls in ast.parse(bounded_read(root / (module.replace(".", "/") + ".py"))).body
+        if isinstance(cls, ast.ClassDef)
+        for method in cls.body
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and method.name.startswith("test_")
+    }
 
 
 def qualify():

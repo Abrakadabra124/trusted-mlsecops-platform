@@ -1,4 +1,4 @@
-"""Offline producer checks with a synthetic M21 record and two stubbed reports."""
+"""Offline producer checks with synthetic M21 records and statistical inputs."""
 
 import os
 import unittest
@@ -14,6 +14,8 @@ from scripts import m18_intake_retention_qualification as fixtures
 
 
 class StatisticalMeasure(unittest.TestCase):
+    POLICY = {"environment": "local-cpu"}
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.state = self.root / ".runtime"
@@ -33,8 +35,10 @@ class StatisticalMeasure(unittest.TestCase):
         self.enterContext(patch.object(job.producer, "hosted"))
         issue = self.enterContext(patch.object(job.producer, "freeze_original"))
         self.addCleanup(issue.assert_not_called)
+        self.acceptance_report = job.acceptance.report
+        self.m09_qualify = None
         self.live = self.enterContext(
-            patch.object(job.acceptance, "report", side_effect=self.report)
+            patch.object(job.acceptance, "report", autospec=True, side_effect=self.report)
         )
         self.enterContext(
             patch.object(
@@ -62,7 +66,7 @@ class StatisticalMeasure(unittest.TestCase):
             dataset_reference=digest(b"dataset"),
             evaluation_reference=digest(b"evaluation"),
             worker_image="sha256:" + digest(b"image"),
-            policy=digest(b"policy"),
+            policy=digest(canonical(self.POLICY)),
             trust=digest(canonical(trust)),
             data_lock=digest(b"fixture-lock"),
         )
@@ -110,9 +114,28 @@ class StatisticalMeasure(unittest.TestCase):
         )
         self.pin = put(self.state, job.intake.RECEIPT, self.receipt)
 
-    def report(self, gate, profile, root, *, state):
+    def report(self, gate, profile, root, *, state, raise_statistical_rejection=False):
         self.assertEqual((profile, root, state), ("local-cpu", self.root, self.state))
         v = self.values
+        if gate == "M09" and self.m09_qualify is not None:
+            # Exercise the real status mapping and exception boundary without a live gate.
+            write_json(root / "policies/local-cpu.json", self.POLICY)
+            with (
+                patch.object(job.acceptance, "command", return_value=v["source_revision"]),
+                patch.object(
+                    job.acceptance, "source_fingerprint", return_value=v["source_fingerprint"]
+                ),
+                patch("mlsecops.robustness_gate.qualify", side_effect=self.m09_qualify),
+            ):
+                result = self.acceptance_report(
+                    gate,
+                    profile,
+                    root,
+                    state=state,
+                    raise_statistical_rejection=raise_statistical_rejection,
+                )
+            self.reports[gate] = result
+            return result
         name = {"M08": "poisoning", "M09": "robustness"}[gate]
         inputs = dict(
             data_lock=v["data_lock"],
@@ -287,6 +310,53 @@ class StatisticalMeasure(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, job.final.Missing)
         self.save.assert_not_called()
 
+    def assert_pair_calls(self):
+        self.assertEqual(
+            self.live.call_args_list,
+            [
+                call(
+                    gate, "local-cpu", self.root, state=self.state, raise_statistical_rejection=True
+                )
+                for gate in ("M08", "M09")
+            ],
+        )
+
+    def reject_m09(self, qualify):
+        self.m09_qualify = qualify
+        with self.assertRaisesRegex(job.GateRejected, "^M09$") as caught:
+            self.measure()
+        self.assert_pair_calls()
+        self.save.assert_not_called()
+        for gate in ("M08", "M09"):
+            self.assertFalse((self.state / f"evidence/{gate}.json").exists())
+        return caught.exception.__cause__
+
+    def test_m09_measured_failure_keeps_status_and_blocks_both_reports(self):
+        def failed(root, state):
+            evidence = dict(
+                status="fail",
+                source_dirty=False,
+                cases=[dict(id="M09-fixture", status="fail")],
+                checks=1,
+                metrics={},
+                limitations=["Fixture only"],
+                artifact_hashes={},
+                input_digests={},
+            )
+            write_json(state / "evidence/robustness-gate.json", evidence)
+            return evidence
+
+        cause = self.reject_m09(failed)
+        self.assertIsInstance(cause, job.final.Invalid)
+        self.assertEqual(str(cause), "gate-not-pass")
+        report = self.reports["M09"]
+        self.assertEqual((report["status"], report["exit_code"]), ("fail", 1))
+
+    def test_m09_rejection_preserves_original_cause_without_a_result(self):
+        original = Rejected("M09_fixture_rejected")
+        self.assertIs(self.reject_m09(original), original)
+        self.assertEqual(list(self.reports), ["M08"])
+
     def test_duplicate_cases_cannot_pass(self):
         self.change("M08", lambda r: r["cases"].extend(r["cases"]))
         self.reject(1)
@@ -344,10 +414,7 @@ class StatisticalMeasure(unittest.TestCase):
     def test_success_returns_only_the_two_pins_of_the_saved_bytes(self):
         pins = self.measure()
         self.assertEqual(list(pins), ["M08", "M09"])
-        self.assertEqual(
-            self.live.call_args_list,
-            [call(gate, "local-cpu", self.root, state=self.state) for gate in pins],
-        )
+        self.assert_pair_calls()
         self.assertEqual(self.save.call_count, 2)
         for gate, pin in pins.items():
             path = self.state / f"evidence/{gate}.json"

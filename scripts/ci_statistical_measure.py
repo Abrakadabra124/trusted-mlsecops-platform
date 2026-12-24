@@ -152,7 +152,9 @@ def measure(root, *, intake_pin):
     reports = {}
     for gate in GATES:
         try:
-            result = acceptance.report(gate, "local-cpu", root, state=state)
+            result = acceptance.report(
+                gate, "local-cpu", root, state=state, raise_statistical_rejection=True
+            )
             files[primary[gate]] = _check(
                 state, gate, result, values, expected[gate], primary[gate]
             )

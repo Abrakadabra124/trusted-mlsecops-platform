@@ -4,6 +4,7 @@ import io
 import json
 import os
 import runpy
+import subprocess
 import sys
 import unittest
 from contextlib import nullcontext, redirect_stdout
@@ -14,6 +15,38 @@ from unittest.mock import patch
 from mlsecops import final_evidence as final
 from mlsecops.contracts import Rejected
 from scripts import ci_decision_steps as steps
+
+
+class InventoryBoundary(unittest.TestCase):
+    def test_m21_inventory_does_not_load_model_parsers_before_measurement(self):
+        # A fresh process starts at the same import boundary as the hosted step.
+        check = """
+import sys
+import unittest
+from pathlib import Path
+from scripts import ci_decision_steps, intake_contracts
+from scripts.evaluation_contracts import case_ids
+
+job = ci_decision_steps.statistical.measurement
+contracts = job.controller_intake.component_cases()["contracts"]
+for gate in job.GATES:
+    job.adversarial.case_inventory(Path.cwd(), gate)
+from mlsecops import poisoning_gate, robustness_gate
+if {"onnx", "onnxruntime"}.intersection(sys.modules):
+    raise SystemExit(2)
+# Only the test harness may import the parser fixtures after the boundary check.
+suite = unittest.defaultTestLoader.loadTestsFromNames(intake_contracts.MODULES)
+if len(contracts) < 66 or suite.countTestCases() != len(contracts) or case_ids(suite) != contracts:
+    raise SystemExit(3)
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-W", "error", "-c", check],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            timeout=90,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0)
 
 
 class Invocation(unittest.TestCase):
@@ -134,6 +167,47 @@ class Invocation(unittest.TestCase):
             self.assertEqual(site["source_file"], "scripts/ci_decision_steps_qualification.py")
             self.assertIs(type(site["source_line"]), int)
         self.assertFalse(self.output.exists())
+
+    def test_rejected_measurement_keeps_its_location_without_logging_the_private_cause(self):
+        acceptance = steps.statistical.measurement.acceptance
+        state = self.root / ".runtime"
+        state.mkdir()
+        for name in ("workspace", "storage", "storage-demo", "storage-trust", "trusted-keys"):
+            (state / (name + ".json")).write_bytes(b"{}")
+        policy = self.root / "policies"
+        policy.mkdir()
+        (policy / "local-cpu.json").write_bytes(b'{"environment":"local-cpu"}')
+        self.stub(acceptance, "command").return_value = "a" * 40
+        self.stub(acceptance, "source_fingerprint").return_value = "b" * 64
+        failure = Rejected("PRIVATE\\n::error::hidden")
+
+        def refuse(*_):
+            raise failure
+
+        self.enterContext(patch("mlsecops.robustness_gate.qualify", new=refuse))
+        original = acceptance.report("M09", "local-cpu", self.root)
+        self.assertEqual((original["status"], original["exit_code"]), ("fail", 1))
+
+        def invoke(root, **_):
+            try:
+                acceptance.report("M09", "local-cpu", root, raise_statistical_rejection=True)
+            except Rejected as error:
+                raise steps.statistical.measurement.GateRejected("M09") from error
+            self.fail("original rejection lost")
+
+        self.stub(steps.statistical, "start").side_effect = invoke
+        result = json.loads(self.call("statistical", 1).splitlines()[-1])
+        self.assertEqual((result["stage"], result["cause"]), ("M09", "rejected"))
+        self.assertIn("mlsecops/acceptance.py", [s["source_file"] for s in result["failure_sites"]])
+        self.assertNotIn("hidden", json.dumps(result))
+        self.assertFalse(self.output.exists())
+
+        for unavailable in (Rejected("required_tool_PRIVATE"), OSError("PRIVATE")):
+            with patch("mlsecops.robustness_gate.qualify", side_effect=unavailable):
+                item = acceptance.report(
+                    "M09", "local-cpu", self.root, raise_statistical_rejection=True
+                )
+                self.assertEqual((item["status"], item["exit_code"]), ("inconclusive", 2))
 
     def test_pair_preflight_never_derives_stage_from_exception_message(self):
         rejected = steps.statistical.measurement.GateRejected

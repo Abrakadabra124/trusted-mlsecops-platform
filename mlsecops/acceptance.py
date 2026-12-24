@@ -18,7 +18,7 @@ from mlsecops.inventory import command, source_fingerprint
 GATES = tuple(f"M{number:02}" for number in range(1, 24))
 
 
-def report(gate, profile, root, state=None):
+def report(gate, profile, root, state=None, *, raise_statistical_rejection=False):
     started = now()
     policy_path = root / "policies/local-cpu.json"
     policy = read_json(policy_path)
@@ -367,6 +367,15 @@ def report(gate, profile, root, state=None):
                     )
                 )
             )
+            # Preserve the original traceback only inside the private paired measurement.
+            # A missing dependency and a returned metric verdict still follow normal reporting.
+            if (
+                raise_statistical_rejection
+                and gate in {"M08", "M09"}
+                and not unavailable
+                and type(error) is Rejected
+            ):
+                raise
             result.update(
                 status="inconclusive" if unavailable else "fail",
                 exit_code=2 if unavailable else 1,
