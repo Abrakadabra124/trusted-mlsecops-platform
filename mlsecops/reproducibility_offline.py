@@ -103,8 +103,13 @@ def verify(report, packet, obj, values):
             "repeat-run",
         )
         need(0 < len(model) <= current_policy["model_limit_bytes"], "repeat-model-size")
-        if index != 4:
-            same(manifest["objects"], values["split_materials"], "repeat-signed-splits")
+        signed = values["split_materials"]
+        if name == "data":
+            # reconcile_materials checks the exact edit in train.json. Other bytes stay frozen.
+            for key in ("validation.json", "holdout.json"):
+                same(manifest["objects"][key], signed[key], "repeat-signed-splits")
+        else:
+            same(manifest["objects"], signed, "repeat-signed-splits")
         if dataset not in splits_by_id:
             splits = {}
             for file, item in manifest["objects"].items():

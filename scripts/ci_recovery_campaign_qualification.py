@@ -54,6 +54,7 @@ class Campaign(unittest.TestCase):
         self.enterContext(
             patch.object(joint.restore, "capture", side_effect=lambda *a: self.step("restore"))
         )
+        self.native_stop = joint.restore.stop
         self.enterContext(
             patch.object(joint.restore, "stop", side_effect=lambda state: self.step("stop"))
         )
@@ -205,6 +206,69 @@ class Campaign(unittest.TestCase):
             self.assertEqual(self.events[-1], "stop")
             self.assertNotIn("M16", self.events)
             self.assertEqual(self.progress["stage"], "restore_cleanup" if step == "stop" else step)
+
+    def test_primary_error_and_stage_survive_simultaneous_cleanup_failure(self):
+        for stage, module, operation, primary in (
+            ("traffic", joint.rollout, "traffic", Rejected("PRIVATE-traffic")),
+            ("rollback", joint.rollout, "controlled_rollback", KeyboardInterrupt("PRIVATE")),
+            ("restore", joint.restore, "capture", Rejected("PRIVATE-restore")),
+        ):
+            with self.subTest(stage=stage):
+                with (
+                    patch.object(module, operation, side_effect=primary),
+                    patch.object(joint.restore, "stop", side_effect=OSError("PRIVATE")) as stop,
+                    self.assertRaises(type(primary)) as caught,
+                ):
+                    self.capture()
+                self.assertIs(caught.exception, primary)
+                self.assertEqual(primary.__notes__, ["restore_cleanup_unverified"])
+                self.assertEqual(self.progress["stage"], stage)
+                stop.assert_called_once_with(self.state)
+                joint.acceptance.report.assert_not_called()
+
+    def test_both_stores_must_confirm_stop_before_handoff_on_port_15440(self):
+        target = self.state / joint.restore.TARGET
+        markers = {
+            target: dict(container_id="a" * 64, port=15440),
+            self.state: dict(container_id="b" * 64, port=15439),
+        }
+        for directory, marker in markers.items():
+            joint.producer.put(directory, "storage.json", marker)
+
+        def stop(state):
+            self.native_stop(state)
+            self.step("stop")
+
+        def inspect(kind, handle):
+            self.assertEqual(kind, "container")
+            return {"State": {"Running": handle not in requested or handle == stuck}}
+
+        def docker(args):
+            self.assertEqual(args[:-1], ["stop", "--time", "20"])
+            requested.append(args[-1])
+
+        storage = joint.restore.storage_bootstrap
+        handles = [marker["container_id"] for marker in markers.values()]
+        for stuck in (*handles, None):
+            requested = []
+            self.events.clear()
+            joint.acceptance.report.reset_mock()
+            with (
+                self.subTest(stuck=stuck),
+                patch.object(joint.restore, "stop", side_effect=stop),
+                patch.object(storage, "validate", side_effect=markers.__getitem__),
+                patch.object(storage, "inspect", side_effect=inspect),
+                patch.object(storage, "docker", side_effect=docker),
+            ):
+                if stuck is None:
+                    self.capture()
+                    self.assertEqual(self.events[-3:], ["stop", "M16", "M17"])
+                else:
+                    with self.assertRaisesRegex(Rejected, "m17_recovery_binding"):
+                        self.capture()
+                    self.assertEqual(self.progress["stage"], "restore_cleanup")
+                    joint.acceptance.report.assert_not_called()
+                self.assertEqual(requested, handles)
 
     def test_foreign_attempt_and_inconclusive_gate_never_yield_a_receipt(self):
         self.run_owner.return_value = OWNER | {"run_attempt": 3}

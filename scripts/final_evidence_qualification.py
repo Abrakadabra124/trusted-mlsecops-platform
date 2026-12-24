@@ -1,12 +1,12 @@
 """Offline M18 tests. Fixtures attest only their own simulated observations."""
 
 import copy
-import os
 import shutil
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mlsecops import acceptance, data_source, isolation_gates
@@ -33,10 +33,9 @@ class FinalEvidenceContracts(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.state = self.root / ".runtime"
-        self.enterContext(patch.dict(os.environ))
-        os.environ.pop("M18_INDEX_SHA256", None)
-        os.environ.pop("M18_PLAN_SHA256", None)
-        os.environ.pop("M18_DELIVERY_SHA256", None)
+        # Restoring the entire process environment can drop empty Git values on Windows.
+        self.pins = {}
+        self.enterContext(patch.object(final, "os", SimpleNamespace(environ=self.pins)))
 
     def put(self, document):
         return final.retain(self.state, canonical(document))
@@ -637,7 +636,7 @@ class FinalEvidenceContracts(unittest.TestCase):
             self.plan["cases"][gate] = digest(canonical(sorted(c["id"] for c in report["cases"])))
             self.plan["artifacts"][gate] = digest(canonical(sorted(report["artifact_hashes"])))
         self.index["plan"] = self.pinfile("evidence/M18-plan.json", self.plan)
-        os.environ["M18_PLAN_SHA256"] = self.index["plan"]
+        self.pins["M18_PLAN_SHA256"] = self.index["plan"]
         refs = self.index["governance"]
         self.review = dict(
             scope="local-cpu",
@@ -655,7 +654,7 @@ class FinalEvidenceContracts(unittest.TestCase):
         self.repin_index()
 
     def repin_index(self):
-        os.environ["M18_INDEX_SHA256"] = self.pinfile(final.INDEX, self.index)
+        self.pins["M18_INDEX_SHA256"] = self.pinfile(final.INDEX, self.index)
 
     def make_evaluation(self):
         from mlsecops import evaluation_gate, holdout_budget
@@ -914,7 +913,7 @@ class FinalEvidenceContracts(unittest.TestCase):
 
     def test_substituted_owner_index_fails_without_echoing_contents(self):
         self.pinfile(final.INDEX, {"private": "do-not-echo"})
-        os.environ["M18_INDEX_SHA256"] = digest(b"original")
+        self.pins["M18_INDEX_SHA256"] = digest(b"original")
         report = acceptance.report("M18", "local-cpu", ROOT, self.state)
         self.assertEqual(report["status"], "fail")
         self.assertNotIn("do-not-echo", str(report))
@@ -993,16 +992,16 @@ class FinalEvidenceContracts(unittest.TestCase):
 
     def test_plan_cannot_come_from_index_and_cannot_skip_gates(self):
         self.build()
-        pin = os.environ.pop("M18_PLAN_SHA256")
+        pin = self.pins.pop("M18_PLAN_SHA256")
         self.assertIn("M18_PLAN_SHA256", " ".join(self.run_report()["residual_risks"]))
-        os.environ["M18_PLAN_SHA256"] = pin
+        self.pins["M18_PLAN_SHA256"] = pin
         self.index["reports"]["M18"] = self.placeholder
         self.repin_index()
         self.assertIn("index-gates", " ".join(self.run_report()["residual_risks"]))
         del self.index["reports"]["M18"]
         self.plan["cases"].pop("M01")
         self.index["plan"] = self.pinfile("evidence/M18-plan.json", self.plan)
-        os.environ["M18_PLAN_SHA256"] = self.index["plan"]
+        self.pins["M18_PLAN_SHA256"] = self.index["plan"]
         self.repin_index()
         self.assertIn("plan-gates", " ".join(self.run_report()["residual_risks"]))
 
@@ -1510,8 +1509,8 @@ class FinalEvidenceContracts(unittest.TestCase):
 
     def test_existing_delivery_summary_matches_published_reports_without_authorizing(self):
         self.build()
-        os.environ.pop("M18_INDEX_SHA256")
-        os.environ.pop("M18_PLAN_SHA256")
+        self.pins.pop("M18_INDEX_SHA256")
+        self.pins.pop("M18_PLAN_SHA256")
         gates = ("M02", "M03", "M06", "M07", "M08", "M09", "M16", "M17")
         receipt = dict(
             candidate={
@@ -1531,9 +1530,7 @@ class FinalEvidenceContracts(unittest.TestCase):
             proposal_packet=self.freeze["evidence/release-native.json"],
             release_ready=False,
         )
-        os.environ["M18_DELIVERY_SHA256"] = self.pinfile(
-            "evidence/delivery-candidate.json", receipt
-        )
+        self.pins["M18_DELIVERY_SHA256"] = self.pinfile("evidence/delivery-candidate.json", receipt)
         for g in gates:
             self.pinfile(
                 "evidence/" + g + ".json",
@@ -1554,9 +1551,7 @@ class FinalEvidenceContracts(unittest.TestCase):
         self.assertEqual(r["status"], "fail")
         self.assertEqual(r["diagnostics"]["unavailable"], ["M08", "M09"])
         receipt["release_ready"] = True
-        os.environ["M18_DELIVERY_SHA256"] = self.pinfile(
-            "evidence/delivery-candidate.json", receipt
-        )
+        self.pins["M18_DELIVERY_SHA256"] = self.pinfile("evidence/delivery-candidate.json", receipt)
         self.assertIn("delivery-mode", " ".join(self.run_report()["residual_risks"]))
 
 

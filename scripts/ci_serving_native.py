@@ -22,6 +22,7 @@ from mlsecops.contracts import (
 from scripts import ci_campaign_producer as campaign
 from scripts import ci_candidate_transfer as bridge
 from scripts import ci_consumer_native as driver
+from scripts import ci_isolation_campaign as isolation_campaign
 from scripts import ci_producer_cluster as producer_cluster
 from scripts import ci_recovery_campaign as recovery_campaign
 from scripts import ci_serving_recovery as lifecycle
@@ -61,6 +62,7 @@ STAGES = (
     "arguments",
     "preflight",
     "producer_cleanup",
+    "isolation_resume",
     "proposal",
     "freeze",
     "seal",
@@ -268,18 +270,30 @@ def consumer(
     return destination, result["index_pin"], arguments
 
 
-def run(root, producer, progress, *, with_recovery=False):
+def run(root, producer, progress, *, with_recovery=False, with_isolation=False):
     driver.hosted()
     original, run_owner = driver.source(root, driver.IMAGE), driver.run_owner()
     lifecycle.binding(run_owner, original)
     offline = None
     try:
         marker = storage_bootstrap.validate(producer)
-        campaign.require_unproposed(producer)
+        if not with_isolation:
+            campaign.require_unproposed(producer)
         safe_child(producer, DIRECTORY).mkdir(mode=0o700, exist_ok=False)
         progress["stage"] = "producer_cleanup"
         producer_cluster.cleanup(producer)
-        owner = campaign.freeze_original(root, producer, original, run_owner, progress)
+        if with_isolation:
+            progress["stage"] = "isolation_resume"
+            need(with_recovery)
+            owner = isolation_campaign.resume(
+                root,
+                producer,
+                pin=os.environ["M05_ORIGINAL_RECEIPT"],
+                run_owner=run_owner,
+                source=original,
+            )
+        else:
+            owner = campaign.freeze_original(root, producer, original, run_owner, progress)
         key = secrets.token_bytes(32)
         progress["stage"] = "seal"
         reports, sealed = campaign.seal_serving(root, producer, owner, key)
@@ -385,7 +399,7 @@ def projection(progress, passed):
     return result
 
 
-def execute(root, *, cleanup=False, with_recovery=False):
+def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
     producer = root / ".runtime"
     progress = dict(stage="preflight", gate_counts={}, cleanup={})
     passed = False
@@ -402,7 +416,13 @@ def execute(root, *, cleanup=False, with_recovery=False):
                     recover(producer, original, run_owner, progress)
                     offline_check(producer, original, run_owner)
                 else:
-                    run(root, producer, progress, with_recovery=with_recovery)
+                    run(
+                        root,
+                        producer,
+                        progress,
+                        with_recovery=with_recovery,
+                        with_isolation=with_isolation,
+                    )
                 progress["stage"] = "output"
             except BaseException:
                 traceback.print_exc()
@@ -416,13 +436,15 @@ def execute(root, *, cleanup=False, with_recovery=False):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    if args not in ([], ["cleanup"], ["with-recovery"]):
+    isolated = args == ["with-recovery", "with-isolation"]
+    if not isolated and args not in ([], ["cleanup"], ["with-recovery"]):
         result = projection(dict(stage="arguments", gate_counts={}, cleanup={}), False)
     else:
         result = execute(
             Path(__file__).resolve().parents[1],
             cleanup=args == ["cleanup"],
-            with_recovery=args == ["with-recovery"],
+            with_recovery=isolated or args == ["with-recovery"],
+            with_isolation=isolated,
         )
     print(canonical(result).decode())
     return int(result["status"] != "pass")

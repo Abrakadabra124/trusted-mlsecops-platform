@@ -445,6 +445,36 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.events.count("joint"), 1)
         self.assertNotIn("PRIVATE", out.getvalue())
 
+    def test_original_isolation_reuses_proposal_after_cleanup_and_never_falls_back(self):
+        def resume(root, state, *, pin, run_owner, source):
+            self.assertEqual((root, state), (self.root, self.producer))
+            self.assertEqual((pin, run_owner, source), ("4" * 64, OWNER, SOURCE))
+            self.assertEqual(self.events[-1], "producer_cleanup")
+            self.event("resume")
+            return self.owner
+
+        with (
+            patch.dict(os.environ, M05_ORIGINAL_RECEIPT="4" * 64),
+            patch.object(self.m.isolation_campaign, "resume", resume),
+            patch.object(self.m.recovery_campaign, "capture", side_effect=Rejected("private")),
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(self.m.main(["with-recovery", "with-isolation"]), 1)
+        self.assertEqual(self.events.count("resume"), 1)
+        self.assertNotIn("proposal", self.events)
+        self.assertIn("seal_validation", self.events)
+        self.assertNotIn("materialize", self.events)
+        self.assertNotIn("PRIVATE", out.getvalue())
+
+    def test_missing_isolation_pin_never_issues_another_proposal(self):
+        with patch.dict(os.environ):
+            os.environ.pop("M05_ORIGINAL_RECEIPT", None)
+            result = self.m.execute(self.root, with_recovery=True, with_isolation=True)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "isolation_resume"))
+        self.assertNotIn("proposal", self.events)
+        self.assertNotIn("materialize", self.events)
+
     def test_recovery_refusal_never_opens_consumer_or_claims_a_joint_result(self):
         with patch.object(self.m.recovery_campaign, "capture", side_effect=Rejected("private")):
             result = self.m.execute(self.root, with_recovery=True)

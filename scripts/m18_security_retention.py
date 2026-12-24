@@ -174,7 +174,13 @@ def gather(root, read, pins, values, owner, freeze):
         objects[digest(raw)], objects[digest(body)] = raw, body
         return decode(raw, LIMIT)
 
-    report = take("evidence/M23.json", pins["report"])
+    def take_delivery(name, pin):
+        # Match m23_delivery.pinned: the file pin includes the one required LF.
+        record = take(name, pin)
+        final.need(objects[pin] == canonical(record) + b"\n", "security-delivery-format")
+        return record
+
+    report = take_delivery("evidence/M23.json", pins["report"])
     final.evidence_text(objects[pins["report"]])
     schema.shape(report, m23_delivery.REPORT_FIELDS)
     schema.shape(report["artifact_hashes"], ARTIFACTS)
@@ -210,7 +216,7 @@ def gather(root, read, pins, values, owner, freeze):
     final.same(
         take(base + "/recovery.json"), retained["binding.json"]["recovery"], "security-recovery"
     )
-    transition = take(TRANSITION, pins["transition"])
+    transition = take_delivery(TRANSITION, pins["transition"])
     schema.shape(
         transition, ("schema_version", "inputs", "transition", "outage_delivery", "owner_files")
     )

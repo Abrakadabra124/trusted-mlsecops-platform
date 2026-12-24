@@ -1,6 +1,10 @@
 """Reopen the original M10 decision and its signed denial receipts with storage offline."""
 
+import re
+from decimal import Decimal
+
 from mlsecops import final_evidence as evidence
+from mlsecops import release_bundle, release_policy
 from mlsecops.contracts import canonical, decode, digest, now, safe_child
 from mlsecops.storage import object_id
 from scripts import promotion_gate_native as promotion
@@ -30,6 +34,48 @@ def verify_refusal(record, proposal):
         registry_pin=record["registry_pin"],
         proposal=proposal,
         windows=record["windows"],
+    )
+
+
+def verify_control(control):
+    """Check the separate signed control against its own request and approval deadline."""
+    request, selection, proof = (control[k] for k in ("request", "selection", "proof"))
+    evidence.same(
+        digest(canonical(control["proposal"])), request["proposal_reference"], "controlled-proposal"
+    )
+    policy = release_policy.verify_policy(
+        proof["policy_envelope"],
+        trusted_root=control["trusted_root"],
+        expected_policy=selection["policy_sha256"],
+        environment=promotion.ENV,
+        clock=selection["issued_at"],
+    )
+    roles = policy["identities"]
+    manifest = release_bundle.index(control["proposal"], roles["publisher"]["public_key"])
+    evidence.same(digest(canonical(manifest)), control["subject"], "controlled-manifest")
+    approval = release_policy.checked(
+        proof["approval_envelope"], "release-approval", roles["approver"]["public_key"]
+    )
+    evidence.subset(
+        selection,
+        dict(
+            environment=promotion.ENV,
+            subject_sha256=approval["subject_sha256"],
+            issued_at=approval["issued_at"],
+            expires_at=approval["expires_at"],
+        ),
+        "controlled-selection",
+    )
+    expires = release_policy.integer(approval["expires_at"])
+    evidence.same(proof["decision"]["expires_at"], expires, "controlled-deadline")
+    # check_transition has already established a single identical committed/retried event.
+    # SQL exports microseconds. The in-memory journal uses whole seconds.
+    epoch = control["committed"]["events"][0].get("epoch")
+    evidence.need(
+        isinstance(epoch, str)
+        and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{6})?", epoch) is not None
+        and 0 < Decimal(epoch) < expires,
+        "controlled-event-time",
     )
 
 
@@ -79,6 +125,16 @@ def verify_primary(report, obj, values, freeze, keys, latest):
         "controlled-repeat-same-request": control["first"]["request_sha256"],
     }
     evidence.check_gate("M10", report, values, latest, digest(canonical(sorted(outcomes))))
+    # Full snapshots include externally verified descriptor times. The digest-only
+    # contract has just the proposal report. Expiry bounds capture, not later replay.
+    if "trusted-keys.json" in freeze or "proposal_expires_at" in values:
+        started = evidence.timestamp(report["started_at"]).timestamp()
+        evidence.need(
+            release_policy.integer(values.get("proposal_issued_at"))
+            <= started
+            < release_policy.integer(values.get("proposal_expires_at")),
+            "promotion-proposal-window",
+        )
     evidence.same({c["id"]: c["actual"] for c in report["cases"]}, outcomes, "promotion-cases")
     evidence.subset(
         packet,
@@ -96,7 +152,21 @@ def verify_primary(report, obj, values, freeze, keys, latest):
         sorted(control["negatives"]), sorted(promotion.NEGATIVES), "promotion-control-inventory"
     )
     for case, reason in promotion.NEGATIVES.items():
-        unchanged_denial(control["negatives"][case], reason)
+        denial = control["negatives"][case]
+        unchanged_denial(denial, reason)
+        if case == "foreign-environment-replay":
+            evidence.need(
+                release_policy.name(denial.get("environment")) != promotion.ENV,
+                "promotion-foreign-environment",
+            )
+            evidence.same(denial.get("request"), control["request"], "promotion-foreign-request")
+        elif case == "missing-approval":
+            evidence.same(denial.get("environment"), promotion.ENV, "promotion-local-environment")
+            evidence.same(
+                denial.get("request"),
+                {**control["request"], "approval_reference": None},
+                "promotion-missing-approval",
+            )
     promotion.check_transition(
         *(
             control[k]
@@ -113,6 +183,7 @@ def verify_primary(report, obj, values, freeze, keys, latest):
             )
         )
     )
+    verify_control(control)
     evidence.same(
         report["metrics"],
         dict(

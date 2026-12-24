@@ -440,6 +440,38 @@ class RetentionContract(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(Rejected):
                 self.replay(pin)
 
+    def test_resealed_report_and_transition_require_native_json_lines(self):
+        index = decode(retention.object_bytes(self.state, self.collect()["index_sha256"]))
+        for role, name in (("report", "evidence/M23.json"), ("transition", retention.TRANSITION)):
+            path = self.state / name
+            original = path.read_bytes()
+            for suffix in (b"", b" \n"):
+                raw = original[:-1] + suffix
+                path.write_bytes(raw)
+                pin = digest(raw)
+                with (
+                    self.subTest(role=role, suffix=suffix, mode="native"),
+                    self.assertRaises(Rejected),
+                ):
+                    retention.m23_delivery.pinned(path, pin)
+                pins = self.pins | {role: pin}
+                with (
+                    self.subTest(role=role, suffix=suffix, mode="capture"),
+                    self.assertRaisesRegex(Rejected, "security-delivery-format"),
+                ):
+                    self.collect(pins=pins)
+                path.unlink()
+                changed = copy.deepcopy(index)
+                changed["pins"] = pins
+                changed["files"][name] = retention.final.retain(self.state, raw)
+                index_pin = retention.final.retain(self.state, canonical(changed) + b"\n")
+                with (
+                    self.subTest(role=role, suffix=suffix, mode="replay"),
+                    self.assertRaisesRegex(Rejected, "security-delivery-format"),
+                ):
+                    self.replay(index_pin, pins=pins)
+            path.write_bytes(original)
+
     def test_inventory_canonical_alias_requires_original_LF_file(self):
         path = self.state / retention.candidate.INVENTORY_PRIMARY
         path.write_bytes(path.read_bytes()[:-1])

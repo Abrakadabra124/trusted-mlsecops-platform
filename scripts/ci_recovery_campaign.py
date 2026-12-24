@@ -58,13 +58,17 @@ def capture(root, state, owner, progress):
             progress["stage"] = "restore"
             primary = producer.put(state, restore.PACKET, restore.capture(root, state))
             os.environ["M17_PRIMARY_SHA256"] = primary
-        finally:
-            # The restore target and later serving SQL both require port 15440.
-            # Even on an interrupted restore, verify target then source before any import.
-            stage = progress["stage"]
-            progress["stage"] = "restore_cleanup"
-            restore.stop(state)
-            progress["stage"] = stage
+        except BaseException as error:
+            try:
+                restore.stop(state)
+            except BaseException:
+                error.add_note("restore_cleanup_unverified")
+            raise
+
+        # Require verified target and source shutdown before serving can reuse port 15440.
+        progress["stage"] = "restore_cleanup"
+        restore.stop(state)
+        progress["stage"] = "restore"
         values, _ = bridge._fresh(root, state, owner)
         pins = dict(
             M16=dict(traffic_packet=traffic, rollback_packet=rollback),

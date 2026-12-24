@@ -4,6 +4,9 @@ on:
     branches: [qualify/r1-m22-retention, qualify/r1-acceptance]
     paths:
       - 'scripts/m18*.py'
+      - 'scripts/ci_isolation*.py'
+      - 'scripts/r1_*_qualification.py'
+      - 'mlsecops/reproducibility_offline.py'
       - 'scripts/final_evidence_qualification.py'
       - 'mlsecops/final_evidence.py'
       - '.github/workflows/m18-offline.yml'
@@ -50,6 +53,24 @@ jobs:
           PY
       - name: Check frozen evidence in a clean process
         run: uv run --locked python -B -W error -m unittest scripts.final_evidence_qualification
+      - name: Verify original report readers without release authority
+        run: |
+          uv run --locked python -B -W error -m unittest scripts.r1_m06_original_qualification scripts.r1_m10_original_qualification scripts.r1_m19_journals_qualification scripts.r1_material_formats_qualification scripts.m18_security_retention_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation-original.coverage" --source=scripts.ci_isolation_campaign,scripts.ci_isolation_criteria -m unittest scripts.ci_isolation_campaign_qualification scripts.ci_isolation_criteria_qualification scripts.m18_isolation_original_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/isolation-original.coverage" -o "$RUNNER_TEMP/isolation-original.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ['RUNNER_TEMP']) / "isolation-original.json").read_bytes())["files"]
+          if set(files) != {"scripts/ci_isolation_campaign.py", "scripts/ci_isolation_criteria.py"}:
+              raise SystemExit("Unexpected isolation modules")
+          for name, item in files.items():
+              stats = item["summary"]
+              for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(name, covered, stats[covered], "/", stats[total])
+                  if stats[total] <= 0 or stats[covered] * 100 < stats[total] * 95:
+                      raise SystemExit("Isolation coverage below policy")
+          PY
       - name: Exercise synthetic archives with no reviewer authority or live infrastructure
         run: |
           uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_owner_plan,scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_all_reports_qualification scripts.m18_owner_plan_qualification scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
