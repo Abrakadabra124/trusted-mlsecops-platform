@@ -74,6 +74,18 @@ class Invocation(unittest.TestCase):
         self.call("capture", 1)
         self.assertFalse(self.output.exists())
 
+    def test_statistical_pair_never_exports_a_partial_or_malformed_receipt(self):
+        collect = self.stub(steps.statistical, "start")
+        collect.return_value = "private\\nextra=other"
+        self.call("statistical", 1)
+        self.assertFalse(self.output.exists())
+        collect.return_value = "b" * 64
+        self.assertIn("::add-mask::" + "b" * 64, self.call("statistical", 0))
+        collect.assert_called_with(self.root, intake_pin="1" * 64)
+        self.assertEqual(self.output.read_text(encoding="utf-8").strip(), "pin=" + "b" * 64)
+        self.measure.assert_not_called()
+        self.capture.assert_not_called()
+
     def test_inventory_output_only_after_measurement_of_the_original(self):
         call = self.stub(steps.inventory, "start")
         call.side_effect = Rejected("PRIVATE")
@@ -137,6 +149,8 @@ class Invocation(unittest.TestCase):
             "scripts.ci_decision_steps cleanup",
             "id: tracking_offline",
             "scripts.ci_decision_steps offline",
+            "id: statistical_originals",
+            "scripts.ci_decision_steps statistical",
             "id: isolation",
             "id: stop_producer_cluster",
             "id: decisions",
@@ -149,12 +163,17 @@ class Invocation(unittest.TestCase):
             "isolation.finish(",
             "decisions.finish(",
             "inventory.finish(",
+            "statistical.finish(",
         )
         positions = [text.index(name) for name in phases]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("if: always() && steps.tracking_start.outcome != 'skipped'", text)
         self.assertIn("steps.stop_tracking.outcome == 'success'", text)
         self.assertIn("steps.decisions.outcome == 'success'", text)
+        self.assertIn("steps.statistical_originals.outcome == 'success'", text)
+        self.assertEqual(
+            text.count("STATISTICAL_RECEIPT: ${{ steps.statistical_originals.outputs.pin }}"), 1
+        )
         self.assertIn("steps.inventory_original.outcome == 'success'", text)
         self.assertEqual(
             text.count("INVENTORY_RECEIPT: ${{ steps.inventory_original.outputs.pin }}"), 1

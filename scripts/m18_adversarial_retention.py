@@ -1,6 +1,7 @@
 """Retain original M08/M09 preimages; no training, runtime, new verdict or release."""
 
 import unittest
+from pathlib import Path
 
 from mlsecops import final_evidence as final
 from mlsecops.contracts import bounded_read, canonical, decode, digest, now, safe_child
@@ -9,6 +10,7 @@ from scripts import poisoning, poisoning_contracts, robustness_contracts, robust
 from scripts.evaluation_contracts import case_ids
 
 NAMES = {"M08": "poisoning", "M09": "robustness"}
+STORE = "m18-adversarial-originals"
 # The native readers and final.blob allow 16 MiB for bulk data, not for envelopes.
 BULK_LIMIT = 16 * final.LIMIT
 
@@ -121,8 +123,28 @@ def check(root, gate, report, values, obj):
     return dict(primary_files=len(manifest), source_files=len(contracts))
 
 
-def retain(root, state, values, gate, pin):
+def _destination(state, archive):
+    if archive is None:
+        return state
+    # Only this direct sibling of evidence and both campaigns can be a private archive.
+    target = Path(state).absolute() / STORE
+    final.need(
+        ".." not in target.parts and Path(archive).absolute() == target,
+        "adversarial-archive",
+    )
+    # Resolving the path first would hide links in the store or its ancestors.
+    objects = target / "evidence/M18-objects"
+    final.need(
+        all(not p.is_symlink() and not p.is_junction() for p in (objects, *objects.parents)),
+        "adversarial-archive-link",
+    )
+    return target
+
+
+def retain(root, state, values, gate, pin, *, archive=None):
+    """Read originals from state and replay from the selected M08/M09 store."""
     final.need(gate in NAMES, "adversarial-gate")
+    destination = _destination(state, archive)
     report = final.published_report(state, gate, pin)
     refs = report["artifact_hashes"]
     name = NAMES[gate]
@@ -176,8 +198,8 @@ def retain(root, state, values, gate, pin):
         raw = canonical(report) + b"\n"
     add(raw, pin)
     for raw in objects.values():
-        final.retain(state, raw)
-    return replay(root, state, values, gate, pin)
+        final.retain(destination, raw)
+    return replay(root, destination, values, gate, pin)
 
 
 def replay(root, archive, values, gate, pin):

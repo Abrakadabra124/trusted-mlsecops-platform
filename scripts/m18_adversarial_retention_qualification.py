@@ -5,6 +5,7 @@ import shutil
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from mlsecops import final_evidence as final
 from mlsecops.contracts import Rejected, canonical, digest, now, write_json
@@ -13,9 +14,17 @@ from scripts import m18_adversarial_retention as retention
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def fixture_values(*gates):
+    keys = ["policy", "source_fingerprint"]
+    for gate in gates:
+        keys.extend(final.BINDINGS[gate].split())
+    return {key: digest(key.encode()) for key in keys} | {"source_revision": "a" * 40}
+
+
 class AdversarialRetentionContracts(unittest.TestCase):
     def setUp(self):
         self.state = Path(self.enterContext(TemporaryDirectory()))
+        self.archive = self.state / "m18-adversarial-originals"
 
     def build(self, gate, frozen_values=None, root=ROOT, *, files=None):
         name = retention.NAMES[gate]
@@ -45,13 +54,7 @@ class AdversarialRetentionContracts(unittest.TestCase):
             "contracts": digest(canonical(contracts)),
             "candidate_binding": digest(binding),
         }
-        values = {
-            key: digest(key.encode())
-            for key in ("policy", "source_fingerprint", *final.BINDINGS[gate].split())
-        }
-        values["source_revision"] = "a" * 40
-        if frozen_values is not None:
-            values = frozen_values
+        values = fixture_values(gate) if frozen_values is None else frozen_values
         inputs = {key: values[key] for key in ("source_fingerprint", *final.BINDINGS[gate].split())}
         if gate == "M08":
             inputs["source"] = values["source_fingerprint"]
@@ -88,6 +91,106 @@ class AdversarialRetentionContracts(unittest.TestCase):
         path = self.state / f"evidence/{gate}.json"
         write_json(path, report)
         return values, report, digest(path.read_bytes())
+
+    def test_explicit_archive_rejects_overlap_aliases_and_other_destinations(self):
+        values, _, pin = self.build("M09")
+        with patch.object(final, "retain") as store:
+            for target in (
+                self.state,
+                self.state.parent,
+                self.state / "evidence/M18-objects",
+                self.campaign,
+                self.state / "other",
+                self.archive / "nested",
+                self.state / "evidence" / ".." / self.archive.name,
+            ):
+                with self.subTest(target=target), self.assertRaises(Rejected):
+                    retention.retain(ROOT, self.state, values, "M09", pin, archive=target)
+            store.assert_not_called()
+        self.assertFalse(self.archive.exists())
+
+    def test_explicit_archive_rejects_linked_components_before_read_or_write(self):
+        with (
+            patch.object(final, "published_report") as read,
+            patch.object(final, "retain") as store,
+        ):
+            for kind in ("is_symlink", "is_junction"):
+                for link in (
+                    self.state.parent,
+                    self.state,
+                    self.archive,
+                    self.archive / "evidence",
+                    self.archive / "evidence/M18-objects",
+                ):
+                    with (
+                        self.subTest(kind=kind, link=link),
+                        patch.object(Path, kind, autospec=True, side_effect=lambda p: p == link),
+                        self.assertRaises(Rejected),
+                    ):
+                        retention.retain(
+                            ROOT, self.state, {}, "M09", "a" * 64, archive=self.archive
+                        )
+            read.assert_not_called()
+            store.assert_not_called()
+
+    def test_explicit_archive_validates_originals_before_writing(self):
+        values, _, pin = self.build("M09")
+        with self.assertRaisesRegex(Rejected, "report-digest"):
+            retention.retain(ROOT, self.state, values, "M09", "f" * 64, archive=self.archive)
+        (self.campaign / "train.json").write_bytes(b"changed")
+        with self.assertRaisesRegex(Rejected, "digest-mismatch"):
+            retention.retain(ROOT, self.state, values, "M09", pin, archive=self.archive)
+        self.assertFalse(self.archive.exists())
+
+    def test_explicit_replay_cannot_borrow_a_missing_object_from_state(self):
+        values, report, pin = self.build("M09")
+        retention.retain(ROOT, self.state, values, "M09", pin)
+        binding = report["artifact_hashes"]["candidate_binding"]
+        write = final.retain
+
+        def drop_binding(destination, raw):
+            return binding if digest(raw) == binding else write(destination, raw)
+
+        with (
+            patch.object(final, "retain", side_effect=drop_binding),
+            self.assertRaises(final.Missing),
+        ):
+            retention.retain(ROOT, self.state, values, "M09", pin, archive=self.archive)
+        self.assertEqual(final.blob(self.archive, pin), final.blob(self.state, pin))
+        self.assertEqual(
+            final.blob(self.state, binding), (self.campaign / "candidate-binding.json").read_bytes()
+        )
+
+    def test_one_private_archive_replays_both_originals_after_source_removal(self):
+        values = fixture_values("M08", "M09")
+        retained = {}
+        for gate in ("M08", "M09"):
+            _, report, pin = self.build(gate, values)
+            path = self.state / f"evidence/{gate}.json"
+            original = path.read_bytes()
+            if gate == "M08":
+                write_json(path, dict(report, report_sha256=pin))
+            else:
+                # An unprojected report must survive byte for byte, including whitespace.
+                original += b"\n"
+                path.write_bytes(original)
+                pin = digest(original)
+            published = path.read_bytes()
+            with patch.object(retention, "replay", wraps=retention.replay) as replay:
+                result = retention.retain(ROOT, self.state, values, gate, pin, archive=self.archive)
+                replay.assert_called_once_with(ROOT, self.archive, values, gate, pin)
+            self.assertEqual(path.read_bytes(), published)
+            self.assertEqual(final.blob(self.archive, pin), original)
+            train = (self.campaign / "train.json").read_bytes()
+            self.assertEqual(final.blob(self.archive, digest(train)), train)
+            retained[gate] = pin, result
+            shutil.rmtree(self.campaign)
+
+        self.assertFalse((self.state / "evidence/M18-objects").exists())
+        shutil.rmtree(self.state / "evidence")
+        for gate, (pin, result) in retained.items():
+            with self.subTest(gate=gate):
+                self.assertEqual(retention.replay(ROOT, self.archive, values, gate, pin), result)
 
     def test_native_size_inputs_survive_replay_without_raising_the_document_limit(self):
         # Use the locked 14k training rows and real request layout. No worker or model.

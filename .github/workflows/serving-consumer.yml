@@ -56,7 +56,7 @@ jobs:
         run: |
           uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
           uv run --locked python -B -W error -m unittest scripts.isolation_gates_qualification scripts.m18_isolation_retention_qualification scripts.final_evidence_qualification
-          uv run --locked python -B -W error -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification scripts.ci_statistical_campaign_qualification scripts.ci_statistical_criteria_qualification scripts.ci_statistical_measure_qualification scripts.m18_adversarial_retention_qualification
           uv run --locked python -B -W error -m unittest scripts.m18_isolation_original_qualification scripts.ci_isolation_criteria_qualification scripts.ci_isolation_campaign_qualification
           uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/intake.coverage" --source=scripts.ci_intake_campaign -m unittest scripts.ci_intake_campaign_qualification scripts.m18_intake_retention_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/intake.coverage" -o "$RUNNER_TEMP/intake-coverage.json"
@@ -204,9 +204,15 @@ jobs:
         id: tracking_offline
         if: always() && steps.tracking_start.outcome != 'skipped'
         run: uv run --locked python -B -W error -m scripts.ci_decision_steps offline
+      - name: Measure M08 and M09 against the same evaluated model before proposal
+        id: statistical_originals
+        if: ${{ success() && steps.tracking_offline.outcome == 'success' }}
+        env:
+          M21_ORIGINAL_RECEIPT: ${{ steps.intake_complete.outputs.receipt }}
+        run: uv run --locked python -B -W error -m scripts.ci_decision_steps statistical
       - name: Verify M05 on the original cluster and freeze the single proposal
         id: isolation
-        if: ${{ success() && steps.repeated.outcome == 'success' && steps.stop_tracking.outcome == 'success' && steps.tracking_offline.outcome == 'success' }}
+        if: ${{ success() && steps.statistical_originals.outcome == 'success' && steps.repeated.outcome == 'success' && steps.stop_tracking.outcome == 'success' && steps.tracking_offline.outcome == 'success' }}
         env:
           M21_ORIGINAL_RECEIPT: ${{ steps.intake_complete.outputs.receipt }}
         run: |
@@ -282,6 +288,7 @@ jobs:
           M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}
           M06_ORIGINAL_REPORT: ${{ steps.repeated.outputs.pin }}
           DECISION_RECEIPT: ${{ steps.decisions.outputs.pin }}
+          STATISTICAL_RECEIPT: ${{ steps.statistical_originals.outputs.pin }}
           INVENTORY_RECEIPT: ${{ steps.inventory_original.outputs.pin }}
           M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}
           M21_ORIGINAL_RECEIPT: ${{ steps.intake_complete.outputs.receipt }}
@@ -293,6 +300,7 @@ jobs:
           from mlsecops.contracts import canonical, digest
           from scripts import ci_decision_campaign as decisions
           from scripts import ci_inventory_campaign as inventory
+          from scripts import ci_statistical_campaign as statistical
           from scripts import ci_intake_campaign as job
           from scripts import ci_isolation_campaign as isolation
           from scripts.ci_consumer_native import private_output
@@ -323,6 +331,13 @@ jobs:
                   if set(observed) != {"M19"} or "M19" in counts:
                       raise SystemExit("M19 original criteria mismatch")
                   counts.update(observed)
+                  tested = statistical.finish(root, plan, expected=os.environ["M18_CRITERIA_SHA256"],
+                                              isolation_pin=os.environ["M05_ORIGINAL_RECEIPT"],
+                                              intake_pin=os.environ["M21_ORIGINAL_RECEIPT"],
+                                              receipt_pin=os.environ["STATISTICAL_RECEIPT"])
+                  if set(tested) != {"M08", "M09"} or tested.keys() & counts.keys():
+                      raise SystemExit("M08/M09 original criteria mismatch")
+                  counts.update(tested)
           except job.criteria.Mismatch as error:
               raise SystemExit("M18 criteria mismatch " + str(error)) from None
           except Exception as error:
