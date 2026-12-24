@@ -2,6 +2,58 @@
 
 Сфера: owned synthetic lab и Actions этого репозитория. Ответственный: platform operator; security/ML reviewer, если изменился смысл проверки. Нельзя объявлять неуспешный запуск pass только потому, что следующая попытка прошла.
 
+## Windows. После переноса проекта uv сообщает Broken Python trampoline
+
+При обновлении зависимостей 24 декабря 2026 года старый каталог `.venv`
+оказался ссылкой Junction. В `pyvenv.cfg` сохранился прежний каталог базового
+Python. Скрипты и пакеты на диске остались, а запуск интерпретатора через
+них не работал. Для диагностики достаточно PowerShell и uv. Локальные
+контейнеры, SQL и WSL запускать не требуется.
+
+```powershell
+git status --short
+Get-Item -Force -LiteralPath .venv | Format-List LinkType,ResolvedTarget
+Get-Content -LiteralPath .venv/pyvenv.cfg -TotalCount 5
+uv python find 3.12.15 --system --no-python-downloads
+```
+
+Пути относятся к локальному профилю. Не прикладывайте их к публичным логам.
+Если каталог отсутствует или относится к другому проекту, не изменяйте его.
+В отдельном сеансе PowerShell из корня чистой копии подготовьте новый каталог.
+Перед установкой проверьте версию uv 0.12.23 и путь к Python 3.12.15.
+Если базовый интерпретатор установлен в другом профиле и поиск его не видит,
+задайте в `$env:R1_PYTHON` проверенный абсолютный путь к его `python.exe`.
+
+```powershell
+$python = $env:R1_PYTHON
+if (-not $python) {
+    $python = uv python find 3.12.15 --system --no-python-downloads
+    if ($LASTEXITCODE) { throw 'Python 3.12.15 required' }
+}
+& $python -I -B -c "import sys; sys.exit(sys.version_info[:3] != (3,12,15) or sys.prefix != sys.base_prefix)"
+if ($LASTEXITCODE) { throw 'Base interpreter mismatch' }
+$env:UV_PROJECT_ENVIRONMENT = Join-Path $env:USERPROFILE ('.virtualenvs/r1-' + [guid]::NewGuid().ToString('N'))
+if (Test-Path -LiteralPath $env:UV_PROJECT_ENVIRONMENT) { throw 'Path already in use' }
+uv sync --locked --no-build --python $python
+if ($LASTEXITCODE) { throw 'Sync failed' }
+uv sync --locked --no-build --offline --check --python $python
+if ($LASTEXITCODE) { throw 'Lock mismatch' }
+$exe = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts/python.exe'
+uv pip check --offline --python $exe
+if ($LASTEXITCODE) { throw 'Incompatible environment' }
+& $exe -B -W error -m unittest scripts.data_source_lock_qualification scripts.tracking_version_qualification
+if ($LASTEXITCODE) { throw 'Qualification failed' }
+git status --short
+```
+
+Переключайте ссылку только после остановки своих процессов, проверки владельца
+обоих каталогов и сохранения исходной ссылки вне Git. При повторном запуске
+проверьте уже настроенное окружение, не создавая новое. В новом сеансе
+повторите проверку `uv sync` с флагами `--offline --check` через штатную
+`.venv` и выполните тесты её интерпретатором. При ошибке верните сохранённую
+ссылку и оставьте оба каталога для диагностики. Если прежний интерпретатор
+недоступен, возврат ссылки восстанавливает лишь исходную конфигурацию.
+
 ## PB-13: сохранить и локализовать отказ
 
 Prerequisites: GitHub CLI с доступом к репозиторию, Docker для локальной диагностики, private `.runtime` directory. Команды не меняют remote jobs, SQL или Docker resources; перенаправление создаёт локальный закрытый log.

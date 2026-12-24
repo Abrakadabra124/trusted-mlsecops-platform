@@ -13,6 +13,12 @@ consumer context deletion. The implementation/qualification notes below describe
 the original increment; this same-job result does not establish cross-job delivery
 or full same-candidate M18/R1 acceptance.
 
+On 24 December 2026, [run 51650747052](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/51650747052/job/159655861661)
+on `6dcbdccdf3590b7822a988ded3314b3fc1e02cd0` passed M13 (515), M14 (154)
+and M15 (188) on one candidate. The five-module preflight covered 785/785
+statements and 96/96 branches. Check both the main result and the separate
+cleanup result against the [recorded sequence](../evidence/r1-2026-12-24.md).
+
 ## Local implementation plan
 
 1. Write orchestration negatives first: authority/pin forwarding, foreign inputs,
@@ -232,7 +238,7 @@ Record exact source, run/job, durations and the closed projection; keep raw logs
 pins and primary archives private. The 60-minute job limit and original
 1800-second proposal/600-second phase requirements remain unchanged.
 
-No successful native trio, private transport between jobs, M18 acceptance or
-R1 release is claimed by this prepared workflow. Retained files survive consumer
+The native trio runs inside one job. Private transport between jobs, M18
+acceptance and R1 release remain open. Retained files survive consumer
 deletion on the runner; a separate private lifecycle is still needed to preserve
 them after runner disposal.
