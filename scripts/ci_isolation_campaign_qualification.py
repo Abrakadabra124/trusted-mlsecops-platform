@@ -87,13 +87,41 @@ class OriginalCampaign(unittest.TestCase):
         )
 
     def joint(self, **updates):
+        reports = {k: self.scoped.get(k, digest(k.encode())) for k in job.combined.campaign.GATES}
+        owner = self.owner | dict(report_pins=reports) | updates
+        index = digest(b"index")
         self.write(
-            job.recovery.RECEIPT,
-            dict(
-                serving_owner=self.owner | updates,
-                reports={k: self.scoped[k] for k in ("M03", "M07")},
-            ),
+            "ci-serving-native/retention-private.json",
+            dict(authority=owner, index_pin=index, release_ready=False),
         )
+        joint = dict(
+            schema_version=1,
+            status="inconclusive",
+            release_ready=False,
+            serving_owner=owner,
+            serving_index_pin=index,
+            canary_pins=dict(report="6" * 64),
+            recovery_pins=dict(report="7" * 64),
+            reports=dict(**reports, M16="6" * 64, M17="7" * 64),
+        )
+        self.write(job.recovery.RECEIPT, joint)
+        return joint
+
+    def test_inconsistent_joined_pins_fail_before_reopening_the_archive(self):
+        pin = job.start(self.root, intake_pin=self.origin)
+        for field in ("serving_owner", "canary_pins", "recovery_pins", "serving_index_pin"):
+            joint = self.joint()
+            changed = "0" * 64
+            if field == "serving_owner":
+                joint[field]["report_pins"]["M03"] = changed
+            elif field == "serving_index_pin":
+                joint[field] = changed
+            else:
+                joint[field]["report"] = changed
+            self.write(job.recovery.RECEIPT, joint)
+            reason = "isolation-export" if field == "serving_index_pin" else "isolation-reports"
+            with self.subTest(field=field), self.assertRaisesRegex(final.Invalid, reason):
+                self.finish(pin)
 
     def test_one_proposal_before_cleanup_and_same_archived_owner_afterwards(self):
         pin = job.start(self.root, intake_pin=self.origin)
@@ -112,10 +140,12 @@ class OriginalCampaign(unittest.TestCase):
         (self.state / "ci-serving-native/retained").mkdir(parents=True)
         counts = {"M01": 10, "M04": 764, "M05": 58, "M20": 725}
         with (
+            patch.object(job.combined.serving, "replay") as retained,
             patch.object(job.combined, "_frozen_values", return_value=(self.source, {})),
             patch("scripts.ci_isolation_criteria.verify", return_value=counts) as replay,
         ):
             self.assertEqual(self.finish(pin), counts)
+            self.assertEqual(retained.call_args.kwargs["index_pin"], digest(b"index"))
             self.assertEqual(replay.call_args.kwargs["pins"], {k: self.scoped[k] for k in counts})
             self.assertEqual(replay.call_args.kwargs["proposal"], self.proposal)
         with self.assertRaisesRegex(final.Invalid, "isolation-repeat"):

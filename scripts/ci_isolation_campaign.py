@@ -119,6 +119,24 @@ def resume(root, state, *, pin, run_owner, source):
     return owner
 
 
+def _joint(state, joint):
+    """Reconcile all duplicated pins with the separate serving export after cleanup."""
+    final.subset(
+        joint, dict(schema_version=1, status="inconclusive", release_ready=False), "isolation-joint"
+    )
+    serving = joint["serving_owner"]
+    six = serving["report_pins"]
+    require_fields(six, combined.campaign.GATES)
+    expected = dict(**six, M16=joint["canary_pins"]["report"], M17=joint["recovery_pins"]["report"])
+    final.same(joint["reports"], expected, "isolation-reports")
+    exported = decode(bounded_read(safe_child(state, "ci-serving-native/retention-private.json")))
+    final.same(
+        exported,
+        dict(authority=serving, index_pin=joint["serving_index_pin"], release_ready=False),
+        "isolation-export",
+    )
+
+
 def finish(root, plan, *, expected, pin, intake_pin):
     from scripts import ci_isolation_criteria
 
@@ -129,6 +147,7 @@ def finish(root, plan, *, expected, pin, intake_pin):
     joint = decode(bounded_read(safe_child(state, recovery.RECEIPT)))
     serving = joint["serving_owner"]
     final.subset(serving, receipt["owner"], "isolation-owner")
+    _joint(state, joint)
     final.subset(joint["reports"], receipt["upstream"], "isolation-upstream")
     for gate, original in receipt["reports"].items():
         final.pinned(safe_child(state, "evidence/" + gate + ".json"), original, 16 * final.LIMIT)
@@ -138,6 +157,7 @@ def finish(root, plan, *, expected, pin, intake_pin):
         not archive.is_relative_to(retained) and not retained.is_relative_to(archive),
         "isolation-overlap",
     )
+    combined.serving.replay(root, retained, index_pin=joint["serving_index_pin"], **serving)
     values, _ = combined._frozen_values(root, retained, serving)
     return ci_isolation_criteria.verify(
         root,
