@@ -19,20 +19,60 @@ OUTPUTS = "evidence/producer-outputs.private"
 REPORT = "evidence/M21.json"
 DEMO = "storage-demo.json"
 RECEIPT = "evidence/ci-original-intake.private.json"
+AUTHORITY_FIELDS = {"M04": "authority", "M20": "authority_qualification"}
 
 
 def _original(state):
     """Use pins emitted by begin and controller capture, not regenerated replacements."""
     records = bounded_read(safe_child(state, OUTPUTS), final.LIMIT).decode("utf-8").splitlines()
-    pins = {}
+    pins, packets = {}, {}
     for key, name in (("start", source.START), ("capture", source.CAPTURE)):
         matches = [line[len(key) + 1 :] for line in records if line.startswith(key + "=")]
         final.need(len(matches) == 1, "intake-outputs")
         pins[key] = object_id(matches[0])
-        final.pinned(safe_child(state, name), pins[key])
+        packets[key] = decode(final.pinned(safe_child(state, name), pins[key]))
     inputs = decode(bounded_read(safe_child(state, INPUTS)))
     final.same(pins["start"], inputs["start"], "intake-origin")
-    return pins
+    final.same(packets["start"]["owner"]["workspace"], inputs["workspace"], "intake-origin")
+    final.same(packets["capture"]["start"], pins["start"], "intake-origin")
+    return pins, packets["capture"]
+
+
+def _controller_reports(state, capture, demo):
+    """M04 and M20 share the captured authority but are absent from the serving archive."""
+    subject = capture["subject"]
+    authority = object_id(subject["authority_report"])
+    final.same(capture["artifacts"]["authority"], authority, "intake-origin")
+    meta = demo["candidate"]["metadata"]
+    common = {
+        k: subject[k] for k in ("candidate_reference", "evaluation_reference", "dataset_reference")
+    }
+    common.update(source_fingerprint=meta["source_fingerprint"], model_digest=meta["model_digest"])
+    specific = {
+        "M04": dict(worker_image=meta["image_id"]),
+        "M20": dict(image_id=meta["image_id"], policy_digest=meta["policy_digest"]),
+    }
+    reports = {}
+    for gate, field in AUTHORITY_FIELDS.items():
+        raw = bounded_read(safe_child(state, f"evidence/{gate}.json"))
+        report = decode(raw)
+        final.subset(
+            report,
+            dict(
+                gate=gate,
+                profile="local-cpu",
+                status="pass",
+                exit_code=0,
+                source_dirty=False,
+                source_revision=os.environ["GITHUB_SHA"],
+                policy_digest=meta["policy_digest"],
+            ),
+            "intake-origin",
+        )
+        final.subset(report["input_digests"], common | specific[gate], "intake-origin")
+        final.same(report["artifact_hashes"].get(field), authority, "intake-origin")
+        reports[gate] = digest(raw)
+    return reports
 
 
 def evaluate(root):
@@ -40,8 +80,10 @@ def evaluate(root):
     state = root / ".runtime"
     producer.require_unproposed(state)
     final.need(not any(safe_child(state, p).exists() for p in (RECEIPT, REPORT)), "intake-repeat")
-    pins = _original(state)
-    demo = digest(bounded_read(safe_child(state, DEMO)))
+    pins, capture = _original(state)
+    raw = bounded_read(safe_child(state, DEMO))
+    reports = _controller_reports(state, capture, decode(raw))
+    demo = digest(raw)
     revision = os.environ["GITHUB_SHA"]
     environment = dict(
         M21_START_SHA256=pins["start"], M21_CAPTURE_SHA256=pins["capture"], M17_DEMO_SHA256=demo
@@ -87,6 +129,7 @@ def evaluate(root):
             source_revision=revision,
             demo=demo,
             pins=pins,
+            controller_reports=reports,
             release_ready=False,
         ),
     )
@@ -111,6 +154,10 @@ def finish(root, plan, *, expected, receipt_pin):
     )
     pins = receipt["pins"]
     require_fields(pins, retention.FIELDS)
+    reports = receipt.get("controller_reports")
+    require_fields(reports, AUTHORITY_FIELDS)
+    for gate, pin in reports.items():
+        final.pinned(safe_child(state, f"evidence/{gate}.json"), pin, 16 * final.LIMIT)
     joint = decode(bounded_read(safe_child(state, recovery.RECEIPT)))
     six = joint["serving_owner"]
     final.same(six["run_owner"], owner, "intake-serving-owner")

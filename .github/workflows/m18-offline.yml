@@ -52,7 +52,7 @@ jobs:
         run: uv run --locked python -B -W error -m unittest scripts.final_evidence_qualification
       - name: Exercise synthetic archives with no reviewer authority or live infrastructure
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_owner_plan,scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_owner_plan_qualification scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_owner_plan,scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_all_reports_qualification scripts.m18_owner_plan_qualification scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/isolation.coverage" -o "$RUNNER_TEMP/isolation-coverage.json"
           uv run --locked python - <<'PY'
           import json, os

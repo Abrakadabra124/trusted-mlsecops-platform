@@ -33,7 +33,9 @@ def _scope(root, scope):
         "plan-modules",
     )
     for name in modules:
-        final.need(safe_child(root, name).is_file(), "plan-source")
+        path = safe_child(root, name)
+        # Coverage looks up exact strings even on case-insensitive filesystems.
+        final.need(path.is_file() and path.resolve().as_posix() == path.as_posix(), "plan-source")
     packages = scope["image_packages"]
     final.need(isinstance(packages, dict) and MANDATORY <= packages.keys(), "plan-applications")
     for profile, items in packages.items():
@@ -107,7 +109,7 @@ def cli(args, *, root=criteria.ROOT):
         pin = check(root, args[0])
     except (FileNotFoundError, final.Missing):
         result.update(status="inconclusive", reason="missing-input")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, SyntaxError):
         result.update(status="fail", reason="invalid-plan")
     else:
         result.update(status="pass", mode=args[0], plan_sha256=pin)

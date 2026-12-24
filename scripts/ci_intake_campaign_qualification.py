@@ -19,13 +19,16 @@ class Intake(unittest.TestCase):
         self.enterContext(
             patch.dict(os.environ, {"GITHUB_SHA": self.revision, "M17_DEMO_SHA256": "old"})
         )
-        self.start = job.producer.put(self.state, job.source.START, {"stage": 1})
-        self.capture = job.producer.put(self.state, job.source.CAPTURE, {"stage": 2})
-        self.demo = job.producer.put(self.state, job.DEMO, {"stage": 3})
         self.outputs = self.state / job.OUTPUTS
-        self.initial = f"start={self.start}\nother=ignored\ncapture={self.capture}\n"
-        self.outputs.write_text(self.initial, encoding="utf-8")
-        job.producer.put(self.state, job.INPUTS, {"start": self.start, "workspace": "synthetic"})
+        self.enterContext(patch.dict(os.environ, GITHUB_OUTPUT=str(self.outputs)))
+        workspace = "a" * 32
+        with patch.object(job.source, "owner", return_value=dict(workspace=workspace)):
+            self.start = job.source.begin(self.root, self.state)
+        job.producer.put(self.state, job.INPUTS, dict(start=self.start, workspace=workspace))
+        with self.outputs.open("a", encoding="utf-8") as output:
+            print("other=ignored", file=output)
+        self.controller_outputs()
+        self.initial = self.outputs.read_text(encoding="utf-8")
         self.report = dict(
             gate="M21",
             status="pass",
@@ -72,6 +75,103 @@ class Intake(unittest.TestCase):
             job.retention, "replay", side_effect=lambda *a, **k: {"M21": k["pins"]["report"]}
         )
         mocked(job.final, "blob", side_effect=lambda *a: bounded_read(self.state / job.REPORT))
+
+    def controller_outputs(self):
+        refs = dict(
+            candidate_reference=digest(b"candidate"),
+            evaluation_reference=digest(b"original"),
+            dataset_reference=digest(b"dataset"),
+        )
+        metadata = dict(
+            source_fingerprint=digest(b"source"),
+            image_id="sha256:" + digest(b"image"),
+            model_digest=digest(b"model"),
+            policy_digest=digest(b"policy"),
+        )
+        authority = job.producer.put(self.state, job.source.PACKETS["authority"], refs)
+        packet = dict(
+            start=self.start,
+            subject=dict(**refs, authority_report=authority),
+            artifacts=dict(authority=authority),
+            release_ready=False,
+        )
+        write_json(self.state / job.source.CAPTURE, packet)
+        self.capture = job.source.output("capture", self.state / job.source.CAPTURE)
+        demo = dict(
+            candidate=dict(candidate_reference=refs["candidate_reference"], metadata=metadata),
+            dataset=dict(dataset_reference=refs["dataset_reference"]),
+            evaluation_reference=refs["evaluation_reference"],
+        )
+        self.demo = job.producer.put(self.state, job.DEMO, demo)
+        for gate, image, artifact in (
+            ("M04", "worker_image", "authority"),
+            ("M20", "image_id", "authority_qualification"),
+        ):
+            inputs = dict(
+                **refs,
+                source_fingerprint=metadata["source_fingerprint"],
+                model_digest=metadata["model_digest"],
+            )
+            inputs[image] = metadata["image_id"]
+            if gate == "M20":
+                inputs["policy_digest"] = metadata["policy_digest"]
+            report = dict(
+                gate=gate,
+                profile="local-cpu",
+                status="pass",
+                exit_code=0,
+                source_dirty=False,
+                source_revision=self.revision,
+                policy_digest=metadata["policy_digest"],
+                input_digests=inputs,
+                artifact_hashes={artifact: authority},
+            )
+            write_json(self.state / f"evidence/{gate}.json", report)
+
+    def test_controller_start_must_match_the_producer_workspace(self):
+        path = self.state / job.INPUTS
+        write_json(path, dict(start=self.start, workspace="b" * 32))
+        with self.assertRaisesRegex(Rejected, "intake-origin"):
+            job.evaluate(self.root)
+        self.live.assert_not_called()
+
+    def test_foreign_controller_reports_rejected_before_intake(self):
+        for gate, section, field in (
+            ("M04", "input_digests", "candidate_reference"),
+            ("M20", "input_digests", "evaluation_reference"),
+            ("M04", "input_digests", "dataset_reference"),
+            ("M20", "input_digests", "model_digest"),
+            ("M04", "input_digests", "source_fingerprint"),
+            ("M20", "input_digests", "policy_digest"),
+            ("M04", "input_digests", "worker_image"),
+            ("M20", "input_digests", "image_id"),
+            ("M04", "artifact_hashes", "authority"),
+            ("M20", "artifact_hashes", "authority_qualification"),
+        ):
+            path = self.state / f"evidence/{gate}.json"
+            raw = bounded_read(path)
+            changed = decode(raw)
+            changed[section][field] = digest(b"other")
+            write_json(path, changed)
+            with (
+                self.subTest(gate=gate, field=field),
+                self.assertRaisesRegex(Rejected, "intake-origin"),
+            ):
+                job.evaluate(self.root)
+            path.write_bytes(raw)
+        self.live.assert_not_called()
+        self.assertFalse((self.state / job.RECEIPT).exists())
+
+    def test_controller_report_bytes_cannot_change_before_replay(self):
+        pin = job.evaluate(self.root)
+        for gate in ("M04", "M20"):
+            path = self.state / f"evidence/{gate}.json"
+            raw = bounded_read(path)
+            path.write_bytes(raw + b" ")
+            with self.subTest(gate=gate), self.assertRaises(Rejected):
+                self.finish(pin)
+            path.write_bytes(raw)
+        self.store.assert_not_called()
 
     def test_wrong_or_duplicate_producer_outputs_never_run(self):
         for value in (

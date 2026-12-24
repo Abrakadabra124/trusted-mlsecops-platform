@@ -1,7 +1,7 @@
 name: Original candidate consumer native qualification
 on:
   push:
-    branches: [qualify/original-consumer-native]
+    branches: [qualify/original-consumer-native, qualify/r1-m11-m12]
   workflow_dispatch:
 permissions:
   contents: read
@@ -51,6 +51,11 @@ jobs:
                   if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
                       raise SystemExit('Consumer module coverage below 95%: ' + name)
           PY
+      - name: Pin all expected M18 identifiers before M11 and M12 measurements
+        id: criteria
+        run: |
+          uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
+          uv run --locked python -B -W error -m scripts.m18_criteria inventory
       - name: Prepare pinned CPU runtime
         run: |
           uv run --locked python -B -m mlsecops bootstrap
@@ -160,3 +165,43 @@ jobs:
         id: consumer_cleanup
         if: always() && steps.consumer_native.outcome != 'skipped'
         run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/consumer-outputs.private" uv run --locked python -B -W error -m scripts.ci_consumer_native cleanup
+      - name: Match M11 and M12 originals and retained copies to the pre-run plan
+        if: ${{ success() && steps.consumer_native.outcome == 'success' && steps.stop_sql.outcome == 'success' && steps.consumer_cleanup.outcome == 'success' }}
+        env:
+          M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}
+        run: |
+          uv run --locked python -B -W error - <<'PY'
+          import os
+          from pathlib import Path
+          from mlsecops import final_evidence as final
+          from mlsecops.contracts import bounded_read, canonical, decode, digest, safe_child
+          from scripts import ci_consumer_native as consumer
+          from scripts import m18_criteria as criteria
+          root = Path.cwd().resolve()
+          state = root / ".runtime"
+          try:
+              with consumer.private_output(state, "shared-criteria"):
+                  plan = criteria.build(root)
+                  pin = digest(canonical(plan))
+                  final.same(pin, os.environ["M18_CRITERIA_SHA256"], "pre-run-criteria")
+                  data = decode(bounded_read(safe_child(state, consumer.PRIVATE_PACKET)))
+                  final.same(data["authority"]["run_owner"], consumer.run_owner(), "original-owner")
+                  final.need(data["release_ready"] is False, "non-authorizing")
+                  receipt = data["retention"]["replay"]["receipt"]
+                  final.same(receipt, data["receipt"], "replayed-receipt")
+                  folder = safe_child(state, consumer.recovery.DIRECTORY)
+                  counts = {}
+                  for gate in ("M11","M12"):
+                      ref = receipt["reports"][gate]["report_sha256"]
+                      raw = final.pinned(safe_child(folder, gate + ".json"), ref)
+                      final.need(raw == final.blob(folder / "retained", ref), "original-bytes")
+                      report = decode(raw)
+                      final.same(report, data["reports"][gate], "original-report")
+                      counts[gate] = criteria.compare(gate, report, plan)
+          except criteria.Mismatch as error:
+              raise SystemExit("M18 criteria mismatch " + str(error)) from None
+          except Exception:
+              raise SystemExit("Shared candidate evidence verification failed") from None
+          print(canonical(dict(scope="M18-criteria-only", criteria_sha256=pin, planned=len(plan["cases"]),
+                               checked=counts, release_ready=False)).decode())
+          PY

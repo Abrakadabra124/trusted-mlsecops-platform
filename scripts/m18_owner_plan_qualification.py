@@ -128,6 +128,7 @@ class OwnerPlan(unittest.TestCase):
                 [],
                 ["../x"],
                 [self.module, self.module],
+                [self.module, "mlsecops/Final_Evidence.py"],
                 [self.module, "scripts/not_present.py"],
                 [self.module, "mlsecops/../mlsecops/final_evidence.py"],
                 [self.module, "scripts\\bad.py"],
@@ -191,5 +192,6 @@ class OwnerPlan(unittest.TestCase):
         os.environ["M18_PLAN_SHA256"] = self.pin
         with patch.object(plan.os, "fsync", side_effect=OSError("example")):
             self.assertEqual(self.call("install")["status"], "fail")
-        self.builder.side_effect = ValueError("example")
-        self.assertEqual(self.call("preview")["status"], "fail")
+        for error in (ValueError("example"), SyntaxError("example")):
+            self.builder.side_effect = error
+            self.assertEqual(self.call("preview")["status"], "fail")

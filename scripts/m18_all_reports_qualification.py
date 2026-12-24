@@ -1,0 +1,369 @@
+"""T21: exercise the private join, never M18 acceptance.
+
+CriteriaTests supplies synthetic cases and reports. Archive indexes, signed freeze
+verification, primary observations and the clean-source check are controlled.
+The real join checks owners, plan, per-archive report bytes, draft and receipt.
+M22 stays inconclusive with zero challenges. Only its routing is simulated in the
+22-entry draft, and its ordinary reader must reject the same unsigned fixture.
+"""
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from mlsecops import final_evidence as final
+from mlsecops import signing
+from mlsecops.contracts import canonical, decode, digest, read_json, write_json
+from scripts import m18_combined_retention as combined
+from scripts import m18_criteria_qualification as criteria
+
+ROOT = Path(__file__).resolve().parents[1]
+GROUPS = {
+    "serving": ("M02", "M03", "M07", "M13", "M14", "M15"),
+    "shared": ("M11", "M12"),
+    "isolation": ("M01", "M04", "M05", "M20"),
+    "adversarial": ("M08", "M09"),
+    "repeat": ("M06",),
+    "promotion": ("M10",),
+    "canary": ("M16",),
+    "recovery": ("M17",),
+    "inventory": ("M19",),
+    "intake": ("M21",),
+    "review": ("M22",),
+    "security": ("M23",),
+}
+
+
+def tags(names):
+    return {name: digest(name.encode()) for name in names}
+
+
+class AllReports(unittest.TestCase):
+    def setUp(self):
+        for target in (
+            "subprocess.Popen",
+            "socket.socket",
+            "mlsecops.signing.create_key",
+            "mlsecops.signing.sign",
+        ):
+            self.enterContext(patch(target, side_effect=AssertionError(target)))
+
+        fx = criteria.CriteriaTests()
+        self.addCleanup(fx.doCleanups)
+        with patch.object(criteria, "tempfile") as temp:
+            temp.TemporaryDirectory.return_value = TemporaryDirectory(dir=ROOT)
+            fx.setUp()
+        self.root = fx.state
+        self.state = self.root / ".runtime"
+        self.output = self.state / combined.DRAFTS
+        self.plan = fx.plan
+        self.plan["reviewer_key"] = signing.encode64(bytes(range(32)))
+        self.plan_path = self.state / "evidence/M18-plan.json"
+        write_json(self.plan_path, self.plan)
+        self.args = dict(plan_pin=digest(self.plan_path.read_bytes()))
+
+        delivery = combined.transfer.delivery
+        source = dict(
+            source_revision=criteria.REV,
+            source_fingerprint=criteria.SOURCE,
+            image_id="sha256:" + digest(b"image"),
+        )
+        expected = source | tags(delivery.IDENTITY)
+        self.values = dict(
+            expected,
+            model=expected["model_sha256"],
+            model_digest=expected["model_sha256"],
+            release_subject=expected["subject_sha256"],
+            image=source["image_id"],
+            policy=digest(b"policy"),
+            policy_digest=digest(b"policy"),
+        )
+        self.keys = {
+            role: signing.encode64(bytes([i]) * 32) for i, role in enumerate(signing.ROLES, 1)
+        }
+        freeze = tags(delivery.FILES)
+        index = dict(schema_version=1, **source, freeze=freeze, policy_reference=digest(b"policy"))
+        self.reports = fx.reports
+        for gate, report in self.reports.items():
+            bindings = final.BINDINGS[gate].split()
+            report["input_digests"].update(
+                {k: self.values[k] for k in bindings if k in self.values}
+            )
+        # No decision, signature, or claim of any independent observation.
+        self.reports["M22"].update(
+            status="inconclusive",
+            exit_code=2,
+            profile="local-cpu",
+            redaction_version=1,
+            policy_digest=self.values["policy"],
+            metrics=dict(checks=1, independent_challenges=0),
+            started_at="2026-01-01T00:00:00+00:00",
+            finished_at="2026-01-01T00:00:00+00:00",
+            residual_risks=["Synthetic routing fixture only. No independent review."],
+        )
+        self.reports["M22"]["cases"][0].update(status="inconclusive", actual="not-run")
+        self.archives = {name: self.state / name for name in GROUPS}
+        self.pins = {
+            gate: final.retain(self.archives[name], canonical(self.reports[gate]) + b"\n")
+            for name, gates in GROUPS.items()
+            for gate in gates
+        }
+        self.assertEqual(set(self.pins), set(final.CHILDREN))
+        self.assertEqual(len(set(self.pins.values())), 22)
+        six, pair = self.archives["serving"], self.archives["shared"]
+        frozen = canonical(index) + b"\n"
+        self.owner = dict(
+            freeze=freeze,
+            freeze_pin=final.retain(six, frozen),
+            expected=expected,
+            run_owner=dict(criteria.RUN, repository="example/platform"),
+        )
+        final.retain(pair, frozen)
+        self.clean = self.stub(final, "clean")
+        self.stub(combined.transfer, "checked_files", ({}, index, None))
+        self.frozen = self.stub(delivery, "frozen", (self.values, self.keys, None))
+        self.base_archives()
+        self.optional_archives()
+
+    def stub(self, module, name, result=None):
+        return self.enterContext(patch.object(module, name, autospec=True, return_value=result))
+
+    def group(self, name):
+        return {gate: self.pins[gate] for gate in GROUPS[name]}
+
+    def base_archives(self):
+        expected = self.owner["expected"]
+        proposal = expected["proposal_reference"]
+        six, pair = self.group("serving"), self.group("shared")
+        private = dict(classification=combined.transfer.CLASSIFICATION, release_ready=False)
+        admissions = {
+            g: final.retain(self.archives["serving"], g.encode()) for g in combined.primary.GATES
+        }
+        self.retained = {g: admissions[g] for g in ("M13", "M15")}
+        storage = digest(b"storage")
+        nodes = [
+            dict(namespace=digest(bytes([i])), volume=digest(bytes([i + 3]))) for i in range(3)
+        ]
+        self.args.update(
+            serving_owner=combined.serving.authority(
+                **self.owner,
+                report_pins=six,
+                admission_pins=admissions,
+                transitions=[
+                    dict(before=nodes[i], after=nodes[i + 1], source_sql=storage) for i in range(2)
+                ],
+                consumer_storage_pin=storage,
+            ),
+            shared_owner=combined.shared.authority(
+                **self.owner,
+                report_pins=pair,
+                actual_pin=digest(b"actual"),
+                native_pin=digest(b"native"),
+            ),
+            **tags(("serving_index_pin", "shared_index_pin")),
+        )
+        self.stub(
+            combined.serving,
+            "replay",
+            dict(
+                **private,
+                scope=combined.serving.SCOPE,
+                receipt=dict(
+                    **expected, source_files=self.owner["freeze"], reports=six, release_ready=False
+                ),
+                replay=dict(
+                    scope=combined.primary.SCOPE,
+                    source_revision=criteria.REV,
+                    proposal_reference=proposal,
+                    reports={g: six[g] for g in admissions},
+                    retained=self.retained,
+                    release_ready=False,
+                ),
+            ),
+        )
+        self.shared_reports = {g: dict(report_sha256=pin) for g, pin in pair.items()}
+        self.stub(
+            combined.shared,
+            "replay",
+            dict(
+                **private,
+                scope=combined.shared.SCOPE,
+                receipt=dict(
+                    actual_sha256=digest(b"actual"),
+                    native_sha256=digest(b"native"),
+                    proposal_packet=self.owner["freeze"][combined.transfer.delivery.PROPOSAL],
+                    proposal_reference=proposal,
+                    reports=self.shared_reports,
+                    release_ready=False,
+                ),
+            ),
+        )
+
+    def optional_archives(self):
+        self.external = {}
+        for name, gates in GROUPS.items():
+            if name in ("serving", "shared"):
+                continue
+            self.args[name + "_archive"] = self.archives[name]
+            pins = self.group(name)
+            if name == "security":
+                pins = tags(("index", *combined.security.PIN_FIELDS))
+                pins["proposal"] = self.owner["freeze"][combined.transfer.delivery.PROPOSAL]
+                pins["report"] = self.pins["M23"]
+            elif name in ("canary", "recovery", "intake", "inventory"):
+                pins = tags(getattr(combined, name).FIELDS) | {"report": self.pins[gates[0]]}
+            if name in ("repeat", "promotion", "review"):
+                self.args[name + "_pin"] = self.pins[gates[0]]
+            else:
+                self.args[name + "_pins"] = pins
+            self.external[name + "_reports"] = pins
+
+        # Keep the report-to-gate projections in the production replay wrappers.
+        self.isolation = self.stub(combined.isolation, "_verify")
+        self.adversarial = self.stub(combined.adversarial, "check")
+        self.decisions = self.stub(combined.decisions, "_verify")
+        self.stub(combined.security, "case_inventory", self.plan["cases"]["M23"])
+        self.security = self.stub(
+            combined.security, "replay", dict(report_sha256=self.pins["M23"], release_ready=False)
+        )
+        self.readers = {
+            name: self.stub(getattr(combined, name), "_verify", result)
+            for name, result in (
+                ("canary", {}),
+                ("recovery", ({}, None, None)),
+                ("intake", None),
+                ("inventory", {}),
+            )
+        }
+
+    def assemble(self, **changes):
+        return combined.assemble_draft(
+            self.root, self.archives["serving"], self.archives["shared"], **(self.args | changes)
+        )
+
+    def test_real_review_refuses_unsigned_inconclusive_fixture(self):
+        with self.assertRaisesRegex(final.Missing, "M22-replay/gate-inconclusive"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_substituted_review_reference_disagrees_with_original_receipt(self):
+        self.stub(combined.review, "replay", self.group("review"))
+        with self.assertRaisesRegex(final.Invalid, "combined-review-receipt"):
+            self.assemble(review_pin=self.pins["M21"])
+        self.assertFalse(self.output.exists())
+
+    def test_changed_review_bytes_behind_the_same_pin_are_refused(self):
+        self.stub(combined.review, "replay", self.group("review"))
+        path = self.archives["review"] / combined.transfer.CAS / self.pins["M22"]
+        write_json(path, self.reports["M21"])
+        with self.assertRaisesRegex(final.Invalid, "digest-mismatch"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_reader_cannot_authorize_release(self):
+        self.security.return_value["release_ready"] = True
+        with self.assertRaisesRegex(final.Invalid, "combined-security-receipt"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_each_missing_report_blocks_publication_even_with_a_copy_elsewhere(self):
+        self.stub(combined.review, "replay", self.group("review"))
+        for name, gates in GROUPS.items():
+            for gate in gates:
+                with self.subTest(gate=gate):
+                    archive = self.archives[name]
+                    pin = self.pins[gate]
+                    raw = final.blob(archive, pin)
+                    final.retain(self.state, raw)
+                    (archive / combined.transfer.CAS / pin).unlink()
+                    try:
+                        with self.assertRaisesRegex(final.Missing, "material-missing"):
+                            self.assemble()
+                        self.assertFalse(self.output.exists())
+                    finally:
+                        final.retain(archive, raw)
+
+    def test_repinned_shared_report_from_another_candidate_is_refused(self):
+        report = self.reports["M12"]
+        report["input_digests"]["candidate_reference"] = digest(b"another candidate")
+        pin = final.retain(self.archives["shared"], canonical(report) + b"\n")
+        self.args["shared_owner"]["report_pins"]["M12"] = pin
+        self.shared_reports["M12"]["report_sha256"] = pin
+        with self.assertRaisesRegex(final.Invalid, "campaign-inputs"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_other_frozen_candidate_cannot_supply_optional_groups(self):
+        other = dict(self.values, candidate_reference=digest(b"another candidate"))
+        self.frozen.return_value = other, self.keys, None
+        with self.assertRaisesRegex(final.Invalid, "combined-original-identity"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_rehashed_plan_cannot_replace_review_inventories(self):
+        self.stub(combined.review, "replay", self.group("review"))
+        for field in ("cases", "artifacts"):
+            with self.subTest(field=field):
+                changed = dict(self.plan[field], M22=digest(b"foreign inventory"))
+                write_json(self.plan_path, self.plan | {field: changed})
+                with self.assertRaisesRegex(final.Invalid, "combined-plan-" + field):
+                    self.assemble(plan_pin=digest(self.plan_path.read_bytes()))
+                self.assertFalse(self.output.exists())
+
+    def read_draft(self, result):
+        pin = result["index_sha256"]
+        draft = decode(final.blob(self.output, pin))
+        receipt = read_json(self.output / "receipts" / (pin + ".json"))
+        for record in (result, draft, receipt):
+            self.assertIs(record["release_ready"], False)
+            self.assertEqual(record["status"], "inconclusive")
+        self.assertEqual(draft["scope"], "M18-private-index-draft")
+        self.assertEqual(draft["plan"], self.args["plan_pin"])
+        self.assertEqual(draft["freeze_sha256"], self.owner["freeze_pin"])
+        self.assertEqual(draft["proposal_reference"], self.values["proposal_reference"])
+        self.assertEqual(draft["retained"], self.retained)
+        self.assertFalse((self.state / final.INDEX).exists())
+        return draft, receipt
+
+    def test_omitted_review_leaves_exactly_the_other_21_reports(self):
+        draft, receipt = self.read_draft(self.assemble(review_archive=None, review_pin=None))
+        self.assertEqual(draft["reports"], {g: p for g, p in self.pins.items() if g != "M22"})
+        self.assertNotIn("review_reports", receipt)
+
+    def test_all_22_reports_survive_one_private_join(self):
+        review = self.stub(combined.review, "replay", self.group("review"))
+        result = self.assemble()
+        draft, receipt = self.read_draft(result)
+        self.assertEqual(draft["reports"], self.pins)
+        self.assertEqual(
+            receipt,
+            dict(
+                **result,
+                serving_index_sha256=self.args["serving_index_pin"],
+                shared_index_sha256=self.args["shared_index_pin"],
+                plan_sha256=self.args["plan_pin"],
+                **self.external,
+            ),
+        )
+        review.assert_called_once_with(
+            self.root,
+            self.archives["review"],
+            pin=self.pins["M22"],
+            values=self.values,
+            keys=self.keys,
+            reviewer=self.plan["reviewer_key"],
+            cases=self.plan["cases"]["M22"],
+            artifacts=self.plan["artifacts"]["M22"],
+        )
+        self.clean.assert_called_once_with(self.root, criteria.REV, criteria.SOURCE)
+        self.isolation.assert_called_once()
+        self.security.assert_called_once()
+        self.assertCountEqual([c.args[1] for c in self.adversarial.call_args_list], ("M08", "M09"))
+        self.assertCountEqual([c.args[0] for c in self.decisions.call_args_list], ("M06", "M10"))
+        for name, reader in self.readers.items():
+            reader.assert_called_once()
+            self.assertEqual(reader.call_args.kwargs["pins"], self.args[name + "_pins"])
+            self.assertEqual(reader.call_args.kwargs["values"], self.values)
+            for key in ("freeze", "run_owner"):
+                self.assertEqual(reader.call_args.kwargs[key], self.owner[key])
