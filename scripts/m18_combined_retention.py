@@ -157,7 +157,7 @@ def _security_report(root, archive, external, values, owner, cases):
     return {"M23": pins["report"]}
 
 
-def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups):
+def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups, expected):
     pin = digest(raw)
     result = dict(status="inconclusive", release_ready=False, index_sha256=pin)
     # Keep the draft schema unchanged. Its private receipt binds both source indexes.
@@ -174,7 +174,10 @@ def _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups)
         )
         + b"\n"
     )
-    if not path.exists():
+    if expected is not None:
+        # An externally approved draft can only be re-read, never issued or repaired here.
+        final.same(pin, object_id(expected), "combined-draft-pin")
+    elif not path.exists():
         primary.put(output, raw)
         final.blob(output, pin, final.LIMIT)
         atomic_write(path, receipt)
@@ -213,6 +216,7 @@ def assemble_draft(
     recovery_pins=None,
     review_archive=None,
     review_pin=None,
+    expected_draft_pin=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
     left, right = _owners(serving_owner, shared_owner)
@@ -345,4 +349,6 @@ def assemble_draft(
     final.need(len(raw) <= final.LIMIT, "combined-draft-size")
     final.pinned(path, plan_pin)
     final.clean(root, left["expected"]["source_revision"], left["expected"]["source_fingerprint"])
-    return _publish(output, raw, serving_index_pin, shared_index_pin, plan_pin, groups)
+    return _publish(
+        output, raw, serving_index_pin, shared_index_pin, plan_pin, groups, expected_draft_pin
+    )

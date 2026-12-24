@@ -331,6 +331,20 @@ class AllReports(unittest.TestCase):
         self.assertEqual(draft["reports"], {g: p for g, p in self.pins.items() if g != "M22"})
         self.assertNotIn("review_reports", receipt)
 
+    def test_external_draft_replay_cannot_create_or_repair_the_private_draft(self):
+        self.stub(combined.review, "replay", self.group("review"))
+        with self.assertRaisesRegex(final.Invalid, "combined-draft-pin"):
+            self.assemble(expected_draft_pin="f" * 64)
+        self.assertFalse(self.output.exists())
+        result = self.assemble()
+        pin = result["index_sha256"]
+        self.assertEqual(self.assemble(expected_draft_pin=pin), result)
+        receipt = self.output / "receipts" / (pin + ".json")
+        receipt.unlink()
+        with self.assertRaises(final.Missing):
+            self.assemble(expected_draft_pin=pin)
+        self.assertFalse(receipt.exists())
+
     def test_all_22_reports_survive_one_private_join(self):
         review = self.stub(combined.review, "replay", self.group("review"))
         result = self.assemble()

@@ -32,10 +32,11 @@ def _plan(root, state, pin):
     return plan
 
 
-def compose(root):
+def compose(root, *, state=None):
     draft_pin = _pin("M18_DRAFT_SHA256")
     plan_pin = _pin("M18_PLAN_SHA256")
-    state = safe_child(root, ".runtime")
+    if state is None:
+        state = safe_child(root, ".runtime")
     plan = _plan(root, state, plan_pin)
     index, proposal = inputs.read(state, draft_pin=draft_pin, plan_pin=plan_pin)
     raw = canonical(index) + b"\n"
@@ -61,14 +62,19 @@ def compose(root):
     return raw
 
 
-def check(root, mode):
+def check(root, mode, *, restored=False):
     final.need(mode in ("preview", "install", "verify"), "index-mode")
     approved = None if mode == "preview" else _pin("M18_INDEX_SHA256")
-    raw = compose(root)
+    state = None
+    if restored:
+        from scripts.m18_owner_restore import checked_state
+
+        state = checked_state(root, "verify")
+    raw = compose(root, state=state)
     pin = digest(raw)
     if approved is not None:
         final.same(approved, pin, "index-authorization")
-        path = safe_child(root / ".runtime", final.INDEX)
+        path = safe_child(state or safe_child(root, ".runtime"), final.INDEX)
         if mode == "install":
             owner._install(path, raw)
         final.need(
@@ -80,8 +86,8 @@ def check(root, mode):
 def cli(args, *, root=criteria.ROOT):
     result = dict(scope="M18-index-only", release_ready=False, production_authorized=False)
     try:
-        final.need(len(args) == 1, "index-args")
-        pin = check(root, args[0])
+        final.need(len(args) == 1 or (len(args) == 2 and args[1] == "restored"), "index-args")
+        pin = check(root, args[0], restored=len(args) == 2)
     except (FileNotFoundError, final.Missing):
         result.update(status="inconclusive", reason="missing-input")
     except (

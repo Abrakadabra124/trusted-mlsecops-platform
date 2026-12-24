@@ -128,7 +128,13 @@ class JoinInputs(unittest.TestCase):
             with self.subTest(name=name):
                 self.reject({k: v for k, v in self.doc.items() if k != name})
                 self.reject(self.doc | {name: None})
-        for name in ("root", "extra", "join_pin", *(r + "_archive" for r in GROUPS)):
+        for name in (
+            "root",
+            "extra",
+            "join_pin",
+            "expected_draft_pin",
+            *(r + "_archive" for r in GROUPS),
+        ):
             with self.subTest(name=name):
                 self.reject(self.doc | {name: "../elsewhere"})
         self.reject(dict(schema_version=1, kwargs=self.doc))
@@ -204,5 +210,5 @@ class JoinInputs(unittest.TestCase):
         expected = {k: v for k, v in self.doc.items() if k != "schema_version"}
         expected.update({role + "_archive": STORE / role for role in GROUPS})
         self.assertEqual(result, expected)
-        self.assertEqual(set(result), set(ASSEMBLE.parameters) - {"root"})
+        self.assertEqual(set(result), set(ASSEMBLE.parameters) - {"root", "expected_draft_pin"})
         ASSEMBLE.bind(STATE.parent, **result)
