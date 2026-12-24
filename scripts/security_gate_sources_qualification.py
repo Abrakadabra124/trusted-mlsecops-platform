@@ -198,9 +198,14 @@ class GateSources(unittest.TestCase):
             },
         )
         self.assertEqual(len(self.golden), 7)
-        self.assertEqual(
-            value["artifact_hashes"], {k: digest(raw) for k, raw in self.golden.items()}
-        )
+        expected = {
+            k: digest(raw) for k, raw in self.golden.items() if k.startswith("evidence/security-")
+        }
+        for role in ("identity", "trust"):
+            for key in ("primary", "binding"):
+                expected[f"{role}-{key}"] = self.pins[role][key + "_sha256"]
+        self.assertEqual(len(expected), 7)
+        self.assertEqual(value["artifact_hashes"], expected)
         self.assertEqual(len(value["cases"]), len(set(value["cases"])))
         self.assertEqual(
             [
@@ -230,6 +235,37 @@ class GateSources(unittest.TestCase):
                 gate.replay(self.root, state, manifest)
         with self.assertRaises(Rejected):
             gate.capture(self.root.parent, self.root.parent / ".runtime")
+
+    def test_dynamic_paths_change_but_evidence_roles_and_exact_pins_do_not(self):
+        inventories = []
+        for ordinal in (1, 2):
+            hashes = {}
+            for role in ("identity", "trust"):
+                root = f"controlled-{ordinal}-{role}"
+                names = [root + suffix for suffix in (".json", ".binding.json")]
+                files = [canonical({"attempt": ordinal, "file": name}) for name in names]
+                for name, raw in zip(names, files, strict=True):
+                    path = self.state / name
+                    path.write_bytes(raw)
+                    self.addCleanup(path.unlink)
+                pins = {"primary_sha256": digest(files[0]), "binding_sha256": digest(files[1])}
+                gate._pair(self.state, *names, pins, hashes, role=role)
+                self.assertEqual(hashes[role + "-binding"], pins["binding_sha256"])
+                self.assertEqual(hashes[role + "-primary"], pins["primary_sha256"])
+                with self.assertRaises(Rejected):
+                    gate._pair(self.state, *names, pins, hashes, role=role)
+                if ordinal == 2:
+                    with self.assertRaises(Rejected):
+                        gate._pair(
+                            self.state,
+                            *names,
+                            dict(pins, binding_sha256=inventories[0][role + "-binding"]),
+                            {},
+                            role=role,
+                        )
+            inventories.append(hashes)
+        self.assertEqual(sorted(inventories[0]), sorted(inventories[1]))
+        self.assertTrue(set(inventories[0].values()).isdisjoint(inventories[1].values()))
 
     def test_all_seven_exact_byte_pins_and_missing_owner(self):
         for name, raw in self.golden.items():

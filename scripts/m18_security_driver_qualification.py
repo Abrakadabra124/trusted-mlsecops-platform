@@ -56,6 +56,7 @@ class SecurityDriver(unittest.TestCase):
             pins=self.fixture.pins,
             owner=self.fixture.owner,
             expected_cases=self.fixture.expected_cases,
+            expected_artifacts=retention.artifact_inventory(),
         )
         return driver.run(ROOT, self.state, mode, **(args | changes))
 
@@ -65,6 +66,7 @@ class SecurityDriver(unittest.TestCase):
         index = result["index_sha256"]
         self.assertEqual(result["frozen_inputs_sha256"], self.freeze_pin)
         self.assertEqual(result["expected_cases_sha256"], self.fixture.expected_cases)
+        self.assertEqual(result["expected_artifacts_sha256"], retention.artifact_inventory())
         self.assertEqual(result["artifact_count"], 20)
         self.assertIs(result["release_ready"], False)
         self.assertEqual(original, (self.state / "evidence/M23.json").read_bytes())
@@ -115,6 +117,7 @@ class SecurityDriver(unittest.TestCase):
     def test_independent_cases_seven_pins_and_original_owner_are_required(self):
         for changes in (
             {"expected_cases": "0" * 64},
+            {"expected_artifacts": "0" * 64},
             {"pins": {k: v for k, v in self.fixture.pins.items() if k != "workspace"}},
             {"pins": self.fixture.pins | {"workspace": "0" * 64}},
             {"pins": self.fixture.pins | {"report": True}},
@@ -198,6 +201,7 @@ class OriginalFreeze(unittest.TestCase):
             pins=self.pins,
             owner=self.owner,
             expected_cases=self.expected_cases,
+            expected_artifacts=retention.artifact_inventory(),
         )
         return driver.run(self.root, self.state, "capture", **(args | changes))
 
@@ -283,6 +287,7 @@ class CommandLine(unittest.TestCase):
         self.env = dict(
             M18_FREEZE_SHA256="a" * 64,
             M18_SECURITY_CASES_SHA256="b" * 64,
+            M18_SECURITY_ARTIFACTS_SHA256="d" * 64,
             M18_SECURITY_INDEX_SHA256="c" * 64,
             M23_RUN_ID="12345",
             M23_RUN_ATTEMPT="2",
@@ -322,6 +327,7 @@ class CommandLine(unittest.TestCase):
                 },
                 owner=dict(GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="2"),
                 expected_cases="b" * 64,
+                expected_artifacts="d" * 64,
                 index_pin="c" * 64 if mode == "replay" else None,
             )
             self.assertEqual(decode(output.getvalue().encode()), result)
@@ -337,6 +343,7 @@ class CommandLine(unittest.TestCase):
             driver.main(["case-inventory"])
         result = decode(output.getvalue().encode())
         self.assertEqual(result["expected_cases_sha256"], expected)
+        self.assertEqual(result["expected_artifacts_sha256"], retention.artifact_inventory())
         self.assertIs(result["release_ready"], False)
 
     def test_missing_original_owner_never_falls_back_to_current_GitHub_run(self):

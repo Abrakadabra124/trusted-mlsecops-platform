@@ -31,6 +31,35 @@ ARCHIVE = "m18-M23-originals"
 TRANSITION = "evidence/M23-delivery-transition.json"
 SOURCE_FIELDS = ("source_revision", "source_fingerprint")
 LIMIT = max(candidate.OUTAGE_LIMIT, 17 * 1024 * 1024)
+ARTIFACTS = (
+    "sources-evidence/security-source-private.json",
+    "sources-evidence/security-source-private.bindings.json",
+    "sources-evidence/security-sequence-private.json",
+    "sources-identity-primary",
+    "sources-identity-binding",
+    "sources-trust-primary",
+    "sources-trust-binding",
+    "candidate-inventory-public_sha256",
+    "candidate-inventory-primary_sha256",
+    "candidate-inventory-binding_sha256",
+    "candidate-outage-public_sha256",
+    "candidate-outage-primary_sha256",
+    "candidate-outage-proposal_sha256",
+    "candidate-outage-binding.json",
+    "candidate-outage-packet.json",
+    "candidate-outage-operator.json",
+    "method_materials",
+    "stage-sources",
+    "stage-inventory",
+    "stage-outage",
+)
+
+
+def artifact_inventory():
+    """Pin the exact report key set without inspecting the candidate or its results."""
+    final.same(len(ARTIFACTS), 20, "security-artifact-count")
+    final.same(len(set(ARTIFACTS)), 20, "security-artifact-duplicates")
+    return digest(canonical(sorted(ARTIFACTS)))
 
 
 def case_inventory(root):
@@ -147,6 +176,8 @@ def gather(root, read, pins, values, owner, freeze):
 
     report = take("evidence/M23.json", pins["report"])
     final.evidence_text(objects[pins["report"]])
+    schema.shape(report, m23_delivery.REPORT_FIELDS)
+    schema.shape(report["artifact_hashes"], ARTIFACTS)
     stages = {name: take("evidence/M23-" + name + ".json", pins[name]) for name in gate.STAGES}
     source = stages["sources"]["binding"]
     schema.shape(source, ("schema_version", "source", "intake", "identity", "trust", "sequence"))
@@ -234,9 +265,9 @@ def replay_sources(root, state, manifest):
 
 
 def verify(root, report, files, objects, *, values, pins, owner, expected_cases):
-    schema.shape(report, m23_delivery.REPORT_FIELDS)
     # check_gate preserves the independent case inventory and original frozen values.
     refs = final.check_gate("M23", report, values, final.timestamp(now()), expected_cases)
+    final.same(digest(canonical(sorted(refs))), artifact_inventory(), "security-artifacts")
     for pin in refs.values():
         schema.hexadecimal(pin)
         final.need(pin in objects and digest(objects[pin]) == pin, "security-artifact-preimage")

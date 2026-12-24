@@ -60,9 +60,9 @@ class RetentionContract(unittest.TestCase):
         )
         hashes = {}
 
-        def source_file(name):
+        def source_file(name, role=None):
             pin = self.put(name, {"fixture": name})
-            hashes[name] = pin
+            hashes[role or name] = pin
             return pin
 
         manifest["intake"] = dict(
@@ -75,15 +75,21 @@ class RetentionContract(unittest.TestCase):
         path = "security-identity-primary/" + pin + ".json"
         (self.state / path).parent.mkdir(parents=True)
         (self.state / path).write_bytes(raw)
-        hashes[path] = pin
+        hashes["identity-primary"] = pin
         manifest["identity"] = dict(
             primary_sha256=pin,
-            binding_sha256=source_file("security-identity-primary/" + pin + ".bindings.json"),
+            binding_sha256=source_file(
+                "security-identity-primary/" + pin + ".bindings.json", "identity-binding"
+            ),
         )
         manifest["trust"] = dict(
             run_id="3" * 32,
-            primary_sha256=source_file("evidence/trust-service-" + "3" * 32 + ".primary.json"),
-            binding_sha256=source_file("evidence/trust-service-" + "3" * 32 + ".binding.json"),
+            primary_sha256=source_file(
+                "evidence/trust-service-" + "3" * 32 + ".primary.json", "trust-primary"
+            ),
+            binding_sha256=source_file(
+                "evidence/trust-service-" + "3" * 32 + ".binding.json", "trust-binding"
+            ),
         )
         manifest["sequence"] = dict(
             primary_sha256=source_file("evidence/security-sequence-private.json")
@@ -254,6 +260,23 @@ class RetentionContract(unittest.TestCase):
         changed = retention.final.retain(self.state, canonical(index) + b"\n")
         with self.assertRaises(Rejected):
             self.replay(changed, pins=index["pins"])
+
+    def test_missing_additional_and_swapped_roles_do_not_publish(self):
+        refs = self.report["artifact_hashes"]
+        self.assertEqual(digest(canonical(sorted(refs))), retention.artifact_inventory())
+        wrong = dict(refs)
+        a, b = "sources-identity-binding", "sources-trust-binding"
+        wrong[a], wrong[b] = refs[b], refs[a]
+        for altered in [
+            wrong,
+            refs | {"extra": refs[a]},
+            *[{k: v for k, v in refs.items() if k != missing} for missing in refs],
+        ]:
+            report = self.report | {"artifact_hashes": altered}
+            self.pins["report"] = self.put("evidence/M23.json", report)
+            with self.assertRaises(Rejected):
+                self.collect()
+            self.assertFalse((self.state / retention.ARCHIVE).exists())
 
     def test_every_original_report_artifact_has_exact_M18_preimage(self):
         before = (self.state / "evidence/M23.json").read_bytes()
@@ -495,6 +518,7 @@ class OriginalSourceVerifier(unittest.TestCase):
     def test_pre_run_source_inventory_equals_one_and_multi_window_ordinary_replay(self):
         # Compute before opening any report/capture. No tested result enters the pin.
         frozen_cases = retention.case_inventory(ROOT)
+        frozen_artifacts = retention.artifact_inventory()
         fixture = source_fixtures.GateSources
         source = retention.sources.replay(fixture.root, fixture.state, fixture.manifest)
         candidate_fixtures.CandidateGate.setUpClass()
@@ -511,6 +535,13 @@ class OriginalSourceVerifier(unittest.TestCase):
                 self.assertEqual(len(cases), len(set(cases)))
                 self.assertEqual(frozen_cases, digest(canonical(sorted(cases))))
                 self.assertEqual(frozen_cases, retention.case_inventory(ROOT))
+                keys = {f"sources-{k}" for k in source["artifact_hashes"]}
+                keys.update(f"candidate-{k}" for k in result["artifact_hashes"])
+                keys.update(
+                    {"method_materials", "stage-sources", "stage-inventory", "stage-outage"}
+                )
+                self.assertEqual(len(keys), 20)
+                self.assertEqual(digest(canonical(sorted(keys))), frozen_artifacts)
 
     def test_case_inventory_rejects_foreign_checkout_and_colliding_source_criteria(self):
         with self.assertRaises(Rejected):

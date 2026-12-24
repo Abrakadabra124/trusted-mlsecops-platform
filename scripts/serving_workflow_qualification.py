@@ -15,6 +15,20 @@ class WorkflowTests(unittest.TestCase):
         cls.text = (ROOT / WORKFLOW).read_text(encoding="utf-8")
         cls.steps = re.split(r"^      - ", cls.text, flags=re.M)[1:]
 
+    def test_disposable_security_job_checks_both_preregistered_inventories(self):
+        workflow = (ROOT / ".github/workflows/kubernetes-security-outage.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertLess(workflow.index("id: security_plan"), workflow.index("id: sources"))
+        for kind in ("cases", "artifacts"):
+            variable = f"M23_{kind.upper()}_SHA256"
+            self.assertIn(
+                variable + ": ${{ steps.security_plan.outputs.expected_" + kind + "_sha256 }}",
+                workflow,
+            )
+            self.assertIn(f"!= os.environ['{variable}']", workflow)
+        self.assertIn("digest(canonical(sorted(result['artifact_hashes'])))", workflow)
+
     def test_default_complete_composition_preserves_one_proposal_producer(self):
         self.assertEqual(self.text.count("-m scripts.release_native --state .runtime"), 1)
         self.assertIn('test "$DELIVERY_SERVING_GATE" = M11-M12', self.text)
@@ -256,6 +270,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("steps.m23_gate.outcome == 'success'", capture)
         self.assertIn("steps.security_primary.outcome == 'success'", replay)
         for step in (capture, replay):
+            self.assertIn(
+                "M18_SECURITY_ARTIFACTS_SHA256: ${{ steps.security_plan.outputs.expected_artifacts_sha256 }}",
+                step,
+            )
             self.assertIn(
                 "M18_SECURITY_CASES_SHA256: ${{ steps.security_plan.outputs.expected_cases_sha256 }}",
                 step,

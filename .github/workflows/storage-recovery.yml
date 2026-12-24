@@ -757,6 +757,7 @@ jobs:
         env:
           M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}
           M18_SECURITY_CASES_SHA256: ${{ steps.security_plan.outputs.expected_cases_sha256 }}
+          M18_SECURITY_ARTIFACTS_SHA256: ${{ steps.security_plan.outputs.expected_artifacts_sha256 }}
           M23_RUN_ID: ${{ github.run_id }}
           M23_RUN_ATTEMPT: ${{ github.run_attempt }}
           M23_REPORT_SHA256: ${{ steps.m23_gate.outputs.sha256 }}
@@ -773,6 +774,7 @@ jobs:
           M18_SECURITY_INDEX_SHA256: ${{ steps.security_primary.outputs.index_sha256 }}
           M18_FREEZE_SHA256: ${{ steps.m18_freeze.outputs.sha256 }}
           M18_SECURITY_CASES_SHA256: ${{ steps.security_plan.outputs.expected_cases_sha256 }}
+          M18_SECURITY_ARTIFACTS_SHA256: ${{ steps.security_plan.outputs.expected_artifacts_sha256 }}
           M23_RUN_ID: ${{ github.run_id }}
           M23_RUN_ATTEMPT: ${{ github.run_attempt }}
           M23_REPORT_SHA256: ${{ steps.m23_gate.outputs.sha256 }}

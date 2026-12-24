@@ -97,20 +97,29 @@ def capture(root, state):
     return manifest
 
 
-def _read(state, name, pin, hashes, *, newline=False):
+def _read(state, name, pin, hashes, *, newline=False, role=None):
     events.hexadecimal(pin)
     raw = bounded_read(safe_child(state, name), MAX_BYTES)
     _require(digest(raw) == pin)
     document = decode(raw, MAX_BYTES)
     _require(raw == canonical(document) + (b"\n" if newline else b""))
-    hashes[name] = pin
+    # Retain the original path for lookup, but never make a run ID a criterion.
+    key = name if role is None else role
+    _require(key not in hashes)
+    hashes[key] = pin
     return document
 
 
-def _pair(state, path, binding_path, pins, hashes, *, newline=False):
+def _pair(state, path, binding_path, pins, hashes, *, newline=False, role=None):
+    _require(role in (None, "identity", "trust"))
+    binding_key, primary_key = (
+        (None, None) if role is None else (role + "-binding", role + "-primary")
+    )
     file_pin = pins["primary_file_sha256"] if newline else pins["primary_sha256"]
-    owner = _read(state, binding_path, pins["binding_sha256"], hashes, newline=newline)
-    packet = _read(state, path, file_pin, hashes, newline=newline)
+    owner = _read(
+        state, binding_path, pins["binding_sha256"], hashes, newline=newline, role=binding_key
+    )
+    packet = _read(state, path, file_pin, hashes, newline=newline, role=primary_key)
     return packet, owner
 
 
@@ -178,7 +187,9 @@ def _intake(root, state, pins, current, methods, hashes, routes):
 def _identity(state, pins, current, methods, hashes, routes):
     events.shape(pins, ("primary_sha256", "binding_sha256"))
     base = "security-identity-primary/" + events.hexadecimal(pins["primary_sha256"])
-    packet, owner = _pair(state, base + ".json", base + ".bindings.json", pins, hashes)
+    packet, owner = _pair(
+        state, base + ".json", base + ".bindings.json", pins, hashes, role="identity"
+    )
     expected = _expected(
         owner,
         pins["primary_sha256"],
@@ -197,7 +208,9 @@ def _identity(state, pins, current, methods, hashes, routes):
 def _trust(state, pins, current, methods, hashes, routes):
     events.shape(pins, ("primary_sha256", "binding_sha256", "run_id"))
     base = "evidence/trust-service-" + events.hexadecimal(pins["run_id"], 32)
-    packet, owner = _pair(state, base + ".primary.json", base + ".binding.json", pins, hashes)
+    packet, owner = _pair(
+        state, base + ".primary.json", base + ".binding.json", pins, hashes, role="trust"
+    )
     _require(
         owner["expected_source"] == current["source"]
         and owner["expected_fingerprint"] == current["fingerprint"]

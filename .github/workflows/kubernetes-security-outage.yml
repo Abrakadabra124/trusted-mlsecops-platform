@@ -1,8 +1,8 @@
 name: M23 security event acceptance
 on:
   push:
-    branches: [codex/cp4-m23-security-events-20261107]
-    paths: ['mlsecops/acceptance.py', 'mlsecops/cluster.py', 'scripts/cluster_command_qualification.py', 'mlsecops/security_gate*.py', 'scripts/security_gate*.py', 'scripts/security_event_sequence_native.py', 'scripts/security_identity_events_native.py', 'scripts/security_source_campaign.py', 'scripts/security_trust_service_native.py', 'mlsecops/security_outage*.py', 'mlsecops/security_*evidence.py', 'mlsecops/security_inventory_events.py', 'scripts/security_inventory*.py', 'scripts/security_source_capture.py', 'scripts/kube_security*.py', 'scripts/security_audit_boundary*.py', 'scripts/kube_candidate_native.py', 'scripts/kube_serving_native.py', 'scripts/kube_privacy_bundle.py', '.github/workflows/kubernetes-security-outage.yml', 'Dockerfile', 'pyproject.toml', 'uv.lock']
+    branches: [codex/cp4-m23-security-events-20261107, qualify/r1-m23-preregister]
+    paths: ['mlsecops/acceptance.py', 'mlsecops/cluster.py', 'scripts/cluster_command_qualification.py', 'mlsecops/security_gate*.py', 'scripts/security_gate*.py', 'scripts/m18_security*.py', 'scripts/serving_workflow_qualification.py', 'scripts/security_event_sequence_native.py', 'scripts/security_identity_events_native.py', 'scripts/security_source_campaign.py', 'scripts/security_trust_service_native.py', 'mlsecops/security_outage*.py', 'mlsecops/security_*evidence.py', 'mlsecops/security_inventory_events.py', 'scripts/security_inventory*.py', 'scripts/security_source_capture.py', 'scripts/kube_security*.py', 'scripts/security_audit_boundary*.py', 'scripts/kube_candidate_native.py', 'scripts/kube_serving_native.py', 'scripts/kube_privacy_bundle.py', '.github/workflows/kubernetes-security-outage.yml', 'Dockerfile', 'pyproject.toml', 'uv.lock']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +30,7 @@ jobs:
           uv run --locked python scripts/check_docs.py
           uv run --locked python -B -W error -m unittest scripts.cluster_command_qualification scripts.security_outage_exchange_qualification scripts.security_outage_packet_qualification scripts.security_outage_probe_qualification scripts.kube_security_boundary_qualification scripts.kube_security_outage_operator_qualification scripts.kube_security_outage_native_qualification scripts.security_audit_boundary_probe_qualification scripts.kube_candidate_qualification scripts.kube_monitoring_native_qualification scripts.kube_serving_native_qualification scripts.kube_privacy_bundle_qualification
           uv run --locked python -B -W error -m unittest scripts.security_inventory_evidence_qualification scripts.security_source_evidence_qualification scripts.security_source_capture_qualification
+          uv run --locked python -B -W error -m unittest scripts.m18_security_retention_qualification scripts.m18_security_driver_qualification scripts.serving_workflow_qualification
       - name: Require per-module coverage for the M23 acceptance path
         run: |
           uv run --locked coverage run --branch --data-file="$RUNNER_TEMP/m23.coverage" --source=mlsecops.security_gate,mlsecops.security_gate_sources,mlsecops.security_gate_candidate -m unittest scripts.security_gate_qualification scripts.security_gate_sources_qualification scripts.security_gate_candidate_qualification scripts.security_gate_dispatch_qualification
@@ -122,6 +123,7 @@ jobs:
       - name: Replay all signed source evidence and report M23 after cleanup
         env:
           M23_CASES_SHA256: ${{ steps.security_plan.outputs.expected_cases_sha256 }}
+          M23_ARTIFACTS_SHA256: ${{ steps.security_plan.outputs.expected_artifacts_sha256 }}
           M23_SOURCES_SHA256: ${{ steps.sources.outputs.sha256 }}
           M23_INVENTORY_SHA256: ${{ steps.inventory.outputs.sha256 }}
           M23_OUTAGE_SHA256: ${{ steps.outage.outputs.sha256 }}
@@ -136,5 +138,7 @@ jobs:
           print(canonical(result).decode())
           if digest(canonical(sorted(row['id'] for row in result['cases']))) != os.environ['M23_CASES_SHA256']:
               raise SystemExit('M23 cases differ from the independently frozen source criteria')
+          if digest(canonical(sorted(result['artifact_hashes']))) != os.environ['M23_ARTIFACTS_SHA256']:
+              raise SystemExit('M23 artifact keys differ from the independently frozen source criteria')
           PY
           exit "$result"

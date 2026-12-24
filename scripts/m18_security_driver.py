@@ -1,10 +1,10 @@
 """Bounded M18/M23 primary assembly CLI; no capture campaign or replacement report.
 
 Before measurements: python -m scripts.m18_security_driver case-inventory
-Save expected_cases_sha256 externally, alongside the exact source revision.
+Save expected_cases_sha256 and expected_artifacts_sha256 alongside the exact source revision.
 After original M23 + transition: run capture, then replay using its index_sha256.
 
-Both modes require M18_FREEZE_SHA256, M18_SECURITY_CASES_SHA256,
+Both modes require M18_FREEZE_SHA256, M18_SECURITY_CASES_SHA256, M18_SECURITY_ARTIFACTS_SHA256,
 M23_{REPORT,PROPOSAL,SOURCES,INVENTORY,OUTAGE,TRANSITION,WORKSPACE}_SHA256,
 M23_RUN_ID and M23_RUN_ATTEMPT. WORKSPACE is the hash of original workspace.json
 bytes, not the workspace ID. Replay also requires M18_SECURITY_INDEX_SHA256.
@@ -29,11 +29,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SCOPE = "M18-original-security-primary"
 
 
-def run(root, state, mode, *, freeze_pin, pins, owner, expected_cases, index_pin=None):
+def run(
+    root,
+    state,
+    mode,
+    *,
+    freeze_pin,
+    pins,
+    owner,
+    expected_cases,
+    expected_artifacts,
+    index_pin=None,
+):
     """Verify the original signed M18 inputs before either ordinary M23 replay."""
     final, schema = retention.final, retention.schema
     final.need(mode in ("capture", "replay"), "security-driver-mode")
     final.same(expected_cases, retention.case_inventory(root), "security-prerun-cases")
+    final.same(expected_artifacts, retention.artifact_inventory(), "security-prerun-artifacts")
     schema.shape(pins, retention.PIN_FIELDS)
     for pin in (*pins.values(), freeze_pin):
         schema.hexadecimal(pin)
@@ -83,6 +95,7 @@ def run(root, state, mode, *, freeze_pin, pins, owner, expected_cases, index_pin
         scope=SCOPE,
         frozen_inputs_sha256=freeze_pin,
         expected_cases_sha256=expected_cases,
+        expected_artifacts_sha256=expected_artifacts,
         **result,
     )
 
@@ -98,6 +111,7 @@ def main(arguments=None):
             scope=SCOPE,
             release_ready=False,
             expected_cases_sha256=retention.case_inventory(ROOT),
+            expected_artifacts_sha256=retention.artifact_inventory(),
         )
     else:
         result = run(
@@ -113,6 +127,7 @@ def main(arguments=None):
                 "GITHUB_RUN_ATTEMPT": os.environ["M23_RUN_ATTEMPT"],
             },
             expected_cases=os.environ["M18_SECURITY_CASES_SHA256"],
+            expected_artifacts=os.environ["M18_SECURITY_ARTIFACTS_SHA256"],
             index_pin=os.environ["M18_SECURITY_INDEX_SHA256"] if args == ["replay"] else None,
         )
     if output := os.environ.get("GITHUB_OUTPUT"):
