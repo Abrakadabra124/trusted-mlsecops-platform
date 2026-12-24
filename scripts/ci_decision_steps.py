@@ -1,0 +1,79 @@
+"""Hosted-only M06 / M10 entry points with fixed private logs and masked original pins."""
+
+import os
+import socket
+import sys
+from pathlib import Path
+
+from mlsecops import final_evidence as final
+from mlsecops.storage import object_id
+from scripts import ci_campaign_producer as producer
+from scripts import ci_decision_campaign as job
+from scripts import ci_repeat_campaign as repeat
+from scripts import ci_tracking_cleanup as tracking
+from scripts.ci_consumer_native import private_output
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTIONS = ("start", "measure", "cleanup", "offline", "capture")
+
+
+def execute(root, action):
+    producer.hosted()
+    final.need(action in ACTIONS, "unknown-decision-action")
+    state = root / ".runtime"
+    env = os.environ
+    original = env["GITHUB_OUTPUT"]
+    pin = None
+    try:
+        env["GITHUB_OUTPUT"] = str(state / "evidence" / f"decision-{action}.private")
+        with private_output(state, "decision-" + action):
+            if action == "measure":
+                pin = object_id(
+                    repeat.measure(root, intake_pin=object_id(env["M21_ORIGINAL_RECEIPT"]))
+                )
+            elif action == "capture":
+                pin = object_id(
+                    job.capture(
+                        root,
+                        isolation_pin=object_id(env["M05_ORIGINAL_RECEIPT"]),
+                        repeat_pin=object_id(env["M06_ORIGINAL_REPORT"]),
+                    )
+                )
+            else:
+                folder = state / "tracking-service"
+                if action == "start":
+                    result = tracking.start(root, folder)
+                elif action == "cleanup":
+                    result = tracking.cleanup(folder)
+                else:
+                    result = tracking.verify_stopped(folder)
+                final.subset(result, dict(status="pass", release_ready=False), "tracking-state")
+                if action == "offline":
+                    # M10 and M16 independently bind this same loopback port.
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", 15445))
+    finally:
+        env["GITHUB_OUTPUT"] = original
+    if pin is not None:
+        print("::add-mask::" + pin, flush=True)
+        with Path(original).open("a", encoding="utf-8") as output:
+            print("pin=" + pin, file=output)
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1 or args[0] not in ACTIONS:
+        return 1
+    action = args[0]
+    try:
+        execute(ROOT, action)
+    except Exception:
+        # Credentials, environment values and private paths must never reach the job log.
+        print("decision_" + action + "=failed")
+        return 1
+    print("decision_" + action + "=pass")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

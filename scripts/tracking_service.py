@@ -219,10 +219,13 @@ def wait_https(state, spec):
     raise Rejected("tracking_https_not_ready")
 
 
-def up(root, state, port):
+def up(root, state, port, *, register=None, container_label=None):
+    """A fresh bootstrap may register each create result and use its verified ID."""
     spec = initialize(state, inspect_image(root), port)
     resources = names(spec)
     if (state / "resources.json").exists():
+        if register is not None:
+            raise Rejected("tracking_service_registration_requires_fresh_state")
         verify(state, spec)
         docker(["start", resources["pg"]])
         wait_postgres(resources["pg"])
@@ -284,7 +287,8 @@ def up(root, state, port):
             ],
             timeout=120,
         )
-        docker(
+        extra_labels = ["--label", container_label] if container_label is not None else []
+        created = docker(
             [
                 "create",
                 "--name",
@@ -296,6 +300,7 @@ def up(root, state, port):
                 "--user",
                 "999:999",
                 *labels(spec),
+                *extra_labels,
                 *limits(512 * 1024**2, 64, 999),
                 *pg_mount,
                 "--entrypoint",
@@ -307,6 +312,8 @@ def up(root, state, port):
                 "config_file=" + PG_MOUNT + "/config/postgresql.conf",
             ]
         )
+        if register is not None:
+            resources["pg"] = register(spec, "pg", pg_image, created.stdout)
         docker(["start", resources["pg"]])
         wait_postgres(resources["pg"])
         for role in ROLES:
@@ -317,7 +324,7 @@ def up(root, state, port):
             )
             admin(resources["pg"], f"REVOKE ALL ON DATABASE {role} FROM PUBLIC;", "postgres")
             admin(resources["pg"], "REVOKE ALL ON SCHEMA public FROM PUBLIC;", role)
-        docker(
+        created = docker(
             [
                 "create",
                 "--name",
@@ -327,6 +334,7 @@ def up(root, state, port):
                 "--user",
                 "65532:65532",
                 *labels(spec),
+                *extra_labels,
                 *limits(2 * 1024**3, 128, 65532),
                 "--mount",
                 f"type=volume,source={resources['config']},target=/config,readonly",
@@ -338,6 +346,8 @@ def up(root, state, port):
                 "/app/server.py",
             ]
         )
+        if register is not None:
+            resources["server"] = register(spec, "server", spec["image"], created.stdout)
         docker(["network", "connect", resources["network"], resources["server"]])
         receipt = {
             "network": inspect("network", resources["network"])["Id"],
@@ -377,11 +387,26 @@ def up(root, state, port):
     }
 
 
-def stop(state):
+def stop_registered(ids):
+    """Attempt both independently, propagating any error to the caller."""
+    try:
+        if "server" in ids:
+            docker(["stop", "--time", "20", ids["server"]])
+    finally:
+        if "pg" in ids:
+            docker(["stop", "--time", "20", ids["pg"]])
+
+
+def stop(state, *, expected_ids=None):
     spec = read_json(state / "configuration.json")
     observed = verify(state, spec, require_current_certificates=False)
-    for role in ("server", "pg"):
-        docker(["stop", "--time", "20", observed[role]["Id"]])
+    if expected_ids is None:
+        for role in ("server", "pg"):
+            docker(["stop", "--time", "20", observed[role]["Id"]])
+    else:
+        if {role: row["Id"] for role, row in observed.items()} != expected_ids:
+            raise Rejected("tracking_stop_identity_changed")
+        stop_registered(expected_ids)
     if any(
         container["State"]["Running"]
         for container in verify(state, spec, require_current_certificates=False).values()

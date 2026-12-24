@@ -215,5 +215,5 @@ class OriginalCampaign(unittest.TestCase):
         self.assertEqual(marks, sorted(marks))
         self.assertIn("steps.isolation.outcome == 'success'", text)
         self.assertEqual(
-            text.count("M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}"), 2
+            text.count("M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}"), 3
         )

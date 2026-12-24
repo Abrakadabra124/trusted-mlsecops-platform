@@ -1,0 +1,145 @@
+"""Exercise only offline GitHub step boundaries, never the backing services."""
+
+import io
+import os
+import runpy
+import sys
+import unittest
+from contextlib import nullcontext, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from mlsecops.contracts import Rejected
+from scripts import ci_decision_steps as steps
+
+
+class Invocation(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.output = self.root / "github-output"
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                GITHUB_OUTPUT=str(self.output),
+                M21_ORIGINAL_RECEIPT="1" * 64,
+                M05_ORIGINAL_RECEIPT="5" * 64,
+                M06_ORIGINAL_REPORT="6" * 64,
+            )
+        )
+        self.stub(steps, "ROOT", self.root)
+        self.stub(steps, "private_output").return_value = nullcontext()
+        self.hosted = self.stub(steps.producer, "hosted")
+        self.measure = self.stub(steps.repeat, "measure")
+        self.capture = self.stub(steps.job, "capture")
+        self.start = self.stub(steps.tracking, "start")
+        self.stop = self.stub(steps.tracking, "cleanup")
+        self.verify = self.stub(steps.tracking, "verify_stopped")
+        self.verify.return_value = dict(status="pass", release_ready=False)
+        self.bind = self.stub(steps.socket, "socket").return_value.__enter__.return_value.bind
+        self.measure.return_value = "6" * 64
+        self.capture.return_value = "3" * 64
+        self.start.return_value = self.stop.return_value = dict(status="pass", release_ready=False)
+
+    def stub(self, module, name, *args):
+        return self.enterContext(patch.object(module, name, *args))
+
+    def call(self, action, code):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(steps.main([action]), code)
+        self.assertNotIn("PRIVATE", output.getvalue())
+        self.assertEqual(os.environ["GITHUB_OUTPUT"], str(self.output))
+        return output.getvalue()
+
+    def test_invalid_command_exits_before_environment_or_service_access(self):
+        with (
+            patch.object(sys, "argv", [steps.__file__, "invalid"]),
+            self.assertRaises(SystemExit) as failure,
+        ):
+            runpy.run_path(steps.__file__, run_name="__main__")
+        self.assertEqual(failure.exception.code, 1)
+        self.hosted.assert_not_called()
+
+    def test_invalid_action_or_runner_rejected_without_service_access(self):
+        self.call("PRIVATE", 1)
+        self.hosted.side_effect = Rejected("PRIVATE")
+        self.call("start", 1)
+        self.start.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_failure_or_non_digest_does_not_publish_any_output(self):
+        self.measure.side_effect = RuntimeError("PRIVATE")
+        self.call("measure", 1)
+        self.capture.return_value = "PRIVATE\nreceipt=other"
+        self.call("capture", 1)
+        self.assertFalse(self.output.exists())
+
+    def test_uncertain_stop_is_not_a_receipt(self):
+        for result in (
+            dict(status="inconclusive", release_ready=False),
+            dict(status="pass", release_ready=True),
+        ):
+            self.stop.return_value = result
+            self.call("cleanup", 1)
+        self.assertFalse(self.output.exists())
+
+    def test_independent_check_never_starts_or_stops_services(self):
+        self.verify.return_value = dict(status="inconclusive", release_ready=False)
+        self.call("offline", 1)
+        self.bind.assert_not_called()
+        self.verify.return_value["status"] = "pass"
+        self.bind.side_effect = OSError("PRIVATE")
+        self.call("offline", 1)
+        self.bind.side_effect = None
+        self.call("offline", 0)
+        self.bind.assert_called_with(("127.0.0.1", 15445))
+        self.stop.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_each_step_exposes_only_its_masked_pin_or_completion(self):
+        self.call("start", 0)
+        self.start.assert_called_once_with(self.root, self.root / ".runtime" / "tracking-service")
+        self.assertIn("::add-mask::" + "6" * 64, self.call("measure", 0))
+        self.measure.assert_called_once_with(self.root, intake_pin="1" * 64)
+        self.call("cleanup", 0)
+        self.stop.assert_called_once_with(self.root / ".runtime" / "tracking-service")
+        self.assertIn("::add-mask::" + "3" * 64, self.call("capture", 0))
+        self.capture.assert_called_once_with(self.root, isolation_pin="5" * 64, repeat_pin="6" * 64)
+        self.assertEqual(
+            self.output.read_text(encoding="utf-8").splitlines(),
+            ["pin=" + "6" * 64, "pin=" + "3" * 64],
+        )
+
+    def test_workflow_cannot_reuse_tracking_port_or_promote_after_failed_cleanup(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/serving-consumer.yml"
+        text = workflow.read_text(encoding="utf-8")
+        phases = (
+            "id: intake_complete",
+            "scripts.tracking_spike build",
+            "id: tracking_start",
+            "scripts.ci_decision_steps start",
+            "id: repeated",
+            "scripts.ci_decision_steps measure",
+            "id: stop_tracking",
+            "scripts.ci_decision_steps cleanup",
+            "id: tracking_offline",
+            "scripts.ci_decision_steps offline",
+            "id: isolation",
+            "id: stop_producer_cluster",
+            "id: decisions",
+            "scripts.ci_decision_steps capture",
+            "id: consumer_native",
+            "id: stop_sql",
+            "id: consumer_cleanup",
+            "isolation.finish(",
+            "decisions.finish(",
+        )
+        positions = [text.index(name) for name in phases]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("if: always() && steps.tracking_start.outcome != 'skipped'", text)
+        self.assertIn("steps.stop_tracking.outcome == 'success'", text)
+        self.assertIn("steps.decisions.outcome == 'success'", text)
+        self.assertIn("steps.tracking_offline.outcome == 'success'", text)
+        self.assertEqual(text.count("scripts.ci_decision_steps offline"), 2)
+        self.assertEqual(text.count("M06_ORIGINAL_REPORT: ${{ steps.repeated.outputs.pin }}"), 2)
+        self.assertEqual(text.count("DECISION_RECEIPT: ${{ steps.decisions.outputs.pin }}"), 1)

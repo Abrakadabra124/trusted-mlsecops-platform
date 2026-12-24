@@ -5,6 +5,12 @@ on:
     paths:
       - 'scripts/m18*.py'
       - 'scripts/ci_isolation*.py'
+      - 'scripts/ci_decision*.py'
+      - 'scripts/ci_repeat_campaign*.py'
+      - 'scripts/ci_promotion_campaign*.py'
+      - 'scripts/ci_tracking_cleanup*.py'
+      - 'scripts/tracking_service.py'
+      - '.github/workflows/serving-consumer.yml'
       - 'scripts/r1_*_qualification.py'
       - 'mlsecops/reproducibility_offline.py'
       - 'scripts/final_evidence_qualification.py'
@@ -70,6 +76,33 @@ jobs:
                   print(name, covered, stats[covered], "/", stats[total])
                   if stats[total] <= 0 or stats[covered] * 100 < stats[total] * 95:
                       raise SystemExit("Isolation coverage below policy")
+          PY
+      - name: Recheck decision contracts and interrupted tracking startup with synthetic inputs
+        run: |
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/decisions.coverage" -o "$RUNNER_TEMP/decisions.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ['RUNNER_TEMP']) / "decisions.json").read_bytes())["files"]
+          expected = {
+              "scripts/ci_tracking_cleanup.py",
+              "scripts/ci_repeat_campaign.py",
+              "scripts/ci_promotion_campaign.py",
+              "scripts/ci_decision_campaign.py",
+              "scripts/ci_decision_criteria.py",
+              "scripts/ci_decision_steps.py",
+          }
+          if set(files) != expected:
+              raise SystemExit("Unexpected decision modules")
+          for module, item in files.items():
+              stats = item["summary"]
+              if stats["num_statements"] <= 0:
+                  raise SystemExit("Empty decision module")
+              for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(module, covered, stats[covered], "/", stats[total])
+                  if stats[covered] * 100 < 95 * stats[total]:
+                      raise SystemExit(f"Decision coverage below policy in {module}")
           PY
       - name: Exercise synthetic archives with no reviewer authority or live infrastructure
         run: |
