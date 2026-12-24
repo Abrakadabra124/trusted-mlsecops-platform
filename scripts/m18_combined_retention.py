@@ -10,6 +10,7 @@ from mlsecops.storage import object_id
 from scripts import ci_serving_retention as serving
 from scripts import frozen_candidate_transfer as transfer
 from scripts import m18_adversarial_retention as adversarial
+from scripts import m18_canary_retention as canary
 from scripts import m18_decision_retention as decisions
 from scripts import m18_intake_retention as intake
 from scripts import m18_inventory_retention as inventory
@@ -204,6 +205,8 @@ def assemble_draft(
     intake_pins=None,
     inventory_archive=None,
     inventory_pins=None,
+    canary_archive=None,
+    canary_pins=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
     left, right = _owners(serving_owner, shared_owner)
@@ -222,6 +225,7 @@ def assemble_draft(
         ("security", security_archive, security_pins, ("index", *security.PIN_FIELDS)),
         ("intake", intake_archive, intake_pins, intake.FIELDS),
         ("inventory", inventory_archive, inventory_pins, inventory.FIELDS),
+        ("canary", canary_archive, canary_pins, canary.FIELDS),
         (
             "promotion",
             promotion_archive,
@@ -283,8 +287,8 @@ def assemble_draft(
                 values=values,
                 proposal=left["freeze"][transfer.delivery.PROPOSAL],
             )
-        elif name in ("intake", "inventory"):
-            reader = {"intake": intake, "inventory": inventory}[name]
+        elif name in ("intake", "inventory", "canary"):
+            reader = {"intake": intake, "inventory": inventory, "canary": canary}[name]
             pins = reader.replay(
                 root,
                 archive,

@@ -24,6 +24,8 @@ def response(golden, identifier):
 
 
 class Native(unittest.TestCase):
+    image_id = "sha256:" + "f" * 64
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -46,7 +48,7 @@ class Native(unittest.TestCase):
             model_sha256=second.model,
             subject_sha256=second.bundle,
             proposal_reference="7" * 64,
-            image_id="sha256:" + "f" * 64,
+            image_id=self.image_id,
             permit_sha256="6" * 64,
             trust_root=root,
             candidate_reference="5" * 64,

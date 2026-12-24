@@ -23,6 +23,7 @@ on:
       - 'scripts/m18_decision_retention*.py'
       - 'scripts/m18_security_*.py'
       - 'scripts/m18_combined_retention*.py'
+      - 'scripts/m18_canary_retention*.py'
       - 'scripts/m18_promotion_replay.py'
       - 'scripts/promotion_gate_qualification.py'
       - 'policies/m18-foundation-intake.json'
@@ -872,8 +873,19 @@ jobs:
           for gate in intake_gates(os.environ["DELIVERY_SERVING_GATE"]):
               raw = bounded_read(evidence / (gate + ".json"))
               result = decode(raw)
+              if gate == "M16":
+                  with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+                      print("canary_report=" + digest(raw), file=out)
               print(canonical(result | {"report_sha256": digest(raw)}).decode())
           PY
+      - name: Retain and replay original M16 after verified cleanup
+        env:
+          M16_REPORT_SHA256: ${{ steps.delivery.outputs.canary_report }}
+          M16_DEMO_SHA256: ${{ steps.source.outputs.demo }}
+          T19_PROPOSAL_SHA256: ${{ steps.source.outputs.proposal }}
+          T19_PRIMARY_SHA256: ${{ steps.canary.outputs.sha256 }}
+          T19_ROLLBACK_SHA256: ${{ steps.rollback.outputs.sha256 }}
+        run: uv run --locked python -B -W error -m scripts.m18_canary_retention
       - name: Join retained serving trio after both native cleanups and parent replay
         if: env.DELIVERY_SERVING_TRIO == 'true'
         id: trio_delivery

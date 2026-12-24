@@ -254,16 +254,20 @@ def controlled_rollback(root, state):
 
 def measured(root, state):
     """Replay both independently pinned packets after all owned stores have stopped."""
-    from scripts.canary_rollback_native import replay
-
     hosted()
     marker = validate(state)
     require(inspect("container", marker["container_id"])["State"]["Running"] is False)
     inputs, pin, packet, summary = owned_traffic(root, state)
+    durable = replay_rollback(state, inputs, pin, packet, os.environ["T19_ROLLBACK_SHA256"])
+    return packet, summary, durable
+
+
+def replay_rollback(state, inputs, pin, packet, rollback_pin):
+    """Check the second packet against the original traffic, without inspecting live resources."""
+    from scripts.canary_rollback_native import replay
+
     record = decode(
-        canary_native_evidence.read_pinned(
-            safe_child(state, ROLLBACK_PACKET), os.environ["T19_ROLLBACK_SHA256"]
-        )
+        canary_native_evidence.read_pinned(safe_child(state, ROLLBACK_PACKET), rollback_pin)
     )
     require_fields(
         record, ("schema_version", "owner", "traffic_sha256", "started_at", "finished_at", "drill")
@@ -281,7 +285,7 @@ def measured(root, state):
         for s in (packet["finished_at"], record["started_at"], record["finished_at"], now())
     ]
     require(all(s.utcoffset() is not None for s in stamps) and stamps == sorted(stamps))
-    return packet, summary, replay(drill)
+    return replay(drill)
 
 
 def publish_pin(state, name, record):

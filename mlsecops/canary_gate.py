@@ -102,6 +102,11 @@ def qualify(root, state):
     proposal_pin, traffic_pin, rollback_pin = (hexadecimal(os.environ[name]) for name in pins)
     packet, traffic, durable = native.measured(root, state)
     owner = native.capture_inputs(root)
+    return checked(owner, packet, traffic, durable, proposal_pin, traffic_pin, rollback_pin)
+
+
+def checked(owner, packet, traffic, durable, proposal_pin, traffic_pin, rollback_pin):
+    """Apply the same bindings and thresholds to native and retained observations."""
     candidate = packet["candidate"]
     if (
         packet["source"] != owner["source"]

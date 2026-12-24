@@ -78,7 +78,8 @@ class WorkflowTests(unittest.TestCase):
         action = (ROOT / ".github/actions/serving-campaign-transition/action.yml").read_text(
             encoding="utf-8"
         )
-        for source in (self.text, action):
+        canary = (ROOT / ".github/workflows/canary-traffic.yml").read_text(encoding="utf-8")
+        for source in (self.text, action, canary):
             scripts = re.findall(r"<<'PY'\n(.*?)^\s*PY$", source, re.M | re.S)
             self.assertTrue(scripts)
             for script in scripts:
@@ -86,6 +87,45 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('"M15": "M11-M12"', action)
         self.assertIn('phase == "M15" and not retention', action)
         self.assertEqual(action.count("preflight(root, state, retention"), 2)
+
+    def test_canary_archive_receives_only_producer_pins_after_cleanup_and_live_gate(self):
+        canary = (ROOT / ".github/workflows/canary-traffic.yml").read_text(encoding="utf-8")
+        for text, report, source, proposal, traffic, stopped in (
+            (
+                canary,
+                "accepted.outputs.report",
+                "proposal",
+                "sha256",
+                "traffic",
+                "canary_cleanup_failed",
+            ),
+            (
+                self.text,
+                "delivery.outputs.canary_report",
+                "source",
+                "proposal",
+                "canary",
+                "id: stop_sql",
+            ),
+        ):
+            with self.subTest(source=source):
+                command = "-m scripts.m18_canary_retention"
+                self.assertEqual(text.count(command), 1)
+                gate = text.index("--gate M16 --output .runtime/evidence/M16.json")
+                self.assertLess(text.index(stopped), gate)
+                self.assertLess(gate, text.index(command))
+                step = next(s for s in re.split(r"^      - ", text, flags=re.M) if command in s)
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+                self.assertNotIn("secrets.", step)
+                for key, value in (
+                    ("M16_REPORT_SHA256", report),
+                    ("M16_DEMO_SHA256", source + ".outputs.demo"),
+                    ("T19_PROPOSAL_SHA256", source + ".outputs." + proposal),
+                    ("T19_PRIMARY_SHA256", traffic + ".outputs.sha256"),
+                    ("T19_ROLLBACK_SHA256", "rollback.outputs.sha256"),
+                ):
+                    self.assertIn(key + ": ${{ steps." + value + " }}", step)
 
     def test_retained_isolation_and_authority_use_original_producer_pins(self):
         capture = next(s for s in self.steps if "scripts.m18_isolation_retention capture" in s)

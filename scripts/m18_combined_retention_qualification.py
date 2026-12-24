@@ -325,6 +325,31 @@ class CombinedTests(unittest.TestCase):
                 self.assemble(security_archive=archive, security_pins=pins)
         self.assertFalse(self.output.exists())
 
+    def test_canary_requires_external_pins_and_the_original_owner_before_join(self):
+        archive = self.runtime / "canary-archive"
+        pins = dict.fromkeys(("report", "traffic_packet", "rollback_packet"), digest(b"x"))
+        with self.replay_results() as (left, right):
+            for location, expected in (
+                (archive, None),
+                (None, pins),
+                (self.six, pins),
+                (self.pair, pins),
+                (archive, {"report": pins["report"]}),
+            ):
+                with self.assertRaises(Rejected):
+                    self.assemble(canary_archive=location, canary_pins=expected)
+            left.assert_not_called()
+            right.assert_not_called()
+            with patch.object(
+                combined.canary, "replay", side_effect=Rejected("foreign-rollback")
+            ) as read:
+                with self.assertRaisesRegex(Rejected, "foreign-rollback"):
+                    self.assemble(canary_archive=archive, canary_pins=pins)
+                for key in ("run_owner", "freeze"):
+                    self.assertEqual(read.call_args.kwargs[key], self.args["serving_owner"][key])
+                self.assertEqual(read.call_args.kwargs["pins"], pins)
+        self.assertFalse(self.output.exists())
+
     def test_inventory_join_needs_private_originals_and_the_same_run(self):
         archive = self.runtime / "inventory-archive"
         pins = dict.fromkeys(
