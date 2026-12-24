@@ -241,6 +241,31 @@ class Refusals(unittest.TestCase):
             self.assertFalse((self.state / REPORT).exists())
         self.driver.assert_not_called()
 
+    def test_unfinished_gate_preserves_reason_without_claiming_source_cleanliness(self):
+        # acceptance.report does not set source_dirty when qualify raises.
+        for status, code, error, reason in (
+            ("inconclusive", 2, final.Missing, "gate-inconclusive"),
+            ("fail", 1, final.Invalid, "gate-not-pass"),
+        ):
+            report = self.fx.report | dict(
+                status=status, exit_code=code, cases=[], metrics={}, artifact_hashes={}
+            )
+            report.pop("source_dirty")
+            self.gate.return_value = report
+            with self.subTest(status=status), self.assertRaisesRegex(error, "^" + reason + "$"):
+                self.finish()
+            self.assertFalse((self.state / REPORT).exists())
+        self.driver.assert_not_called()
+
+    def test_success_still_requires_explicit_clean_source(self):
+        report = self.fx.report.copy()
+        report.pop("source_dirty")
+        self.gate.return_value = report
+        with self.assertRaisesRegex(Rejected, "^unexpected_fields$"):
+            self.finish()
+        self.assertFalse((self.state / REPORT).exists())
+        self.driver.assert_not_called()
+
     def test_existing_report_or_archive_never_overwritten(self):
         for name in (REPORT, retention.ARCHIVE):
             path = self.state / name

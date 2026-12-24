@@ -125,7 +125,16 @@ def finish(root, *, owner, measured, offline_pin, plan, expected):
     values = _original(root, state, owner, plan)
     freeze = owner["freeze"]
     report = _gate(root, state, freeze, measured, object_id(offline_pin))
-    require_fields(report, delivery.REPORT_FIELDS)
+    # A qualification error returns the base acceptance envelope. Only an
+    # unsuccessful result may omit source_dirty. check_gate rejects both states.
+    fields = delivery.REPORT_FIELDS
+    if (
+        isinstance(report, dict)
+        and report.get("status") in ("fail", "inconclusive")
+        and "source_dirty" not in report
+    ):
+        fields = set(fields) - {"source_dirty"}
+    require_fields(report, fields)
     refs = final.check_gate("M23", report, values, final.timestamp(now()), plan["cases"]["M23"])
     proposal = freeze[retention.candidate.PROPOSAL]
     final.subset(

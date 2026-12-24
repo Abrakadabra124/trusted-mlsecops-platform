@@ -361,7 +361,7 @@ jobs:
               raise SystemExit("M18 criteria mismatch " + str(error)) from None
           except Exception as error:
               code = str(error) if isinstance(error, job.Rejected) else ""
-              if code not in {"intake-attempt", "intake-revision", "intake-serving-demo", "intake-capture", "intake-replay", "intake-metrics", "criteria-changed"}:
+              if code not in {"intake-attempt", "intake-revision", "intake-serving-demo", "intake-capture", "intake-replay", "intake-metrics", "criteria-changed", "gate-inconclusive", "gate-not-pass"}:
                   code = "verification"
               raise SystemExit("Original report replay failed at " + code) from None
           print(canonical(dict(scope="M18-criteria-only", criteria_sha256=digest(canonical(plan)),
