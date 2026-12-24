@@ -6,6 +6,7 @@ on:
       - 'scripts/m18*.py'
       - 'scripts/ci_isolation*.py'
       - 'scripts/ci_decision*.py'
+      - 'scripts/ci_inventory_*.py'
       - 'scripts/ci_repeat_campaign*.py'
       - 'scripts/ci_promotion_campaign*.py'
       - 'scripts/ci_tracking_cleanup*.py'
@@ -77,9 +78,9 @@ jobs:
                   if stats[total] <= 0 or stats[covered] * 100 < stats[total] * 95:
                       raise SystemExit("Isolation coverage below policy")
           PY
-      - name: Recheck decision contracts and interrupted tracking startup with synthetic inputs
+      - name: Recheck M06 M10 M19 and interrupted tracking startup with synthetic inputs
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps,scripts.ci_inventory_measure,scripts.ci_inventory_replay,scripts.ci_inventory_campaign -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/decisions.coverage" -o "$RUNNER_TEMP/decisions.json"
           uv run --locked python - <<'PY'
           import json, os
@@ -92,6 +93,9 @@ jobs:
               "scripts/ci_decision_campaign.py",
               "scripts/ci_decision_criteria.py",
               "scripts/ci_decision_steps.py",
+              "scripts/ci_inventory_measure.py",
+              "scripts/ci_inventory_replay.py",
+              "scripts/ci_inventory_campaign.py",
           }
           if set(files) != expected:
               raise SystemExit("Unexpected decision modules")

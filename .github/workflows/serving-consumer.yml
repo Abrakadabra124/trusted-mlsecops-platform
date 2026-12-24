@@ -56,7 +56,7 @@ jobs:
         run: |
           uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
           uv run --locked python -B -W error -m unittest scripts.isolation_gates_qualification scripts.m18_isolation_retention_qualification scripts.final_evidence_qualification
-          uv run --locked python -B -W error -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_steps_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification
           uv run --locked python -B -W error -m unittest scripts.m18_isolation_original_qualification scripts.ci_isolation_criteria_qualification scripts.ci_isolation_campaign_qualification
           uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/intake.coverage" --source=scripts.ci_intake_campaign -m unittest scripts.ci_intake_campaign_qualification scripts.m18_intake_retention_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/intake.coverage" -o "$RUNNER_TEMP/intake-coverage.json"
@@ -243,9 +243,15 @@ jobs:
           M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}
           M06_ORIGINAL_REPORT: ${{ steps.repeated.outputs.pin }}
         run: uv run --locked python -B -W error -m scripts.ci_decision_steps capture
+      - name: Observe the original and three related deployments before recovery
+        id: inventory_original
+        if: ${{ success() && steps.decisions.outcome == 'success' }}
+        env:
+          M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}
+        run: uv run --locked python -B -W error -m scripts.ci_decision_steps inventory
       - name: Verify M16 M17 on the producer and M13 M14 M15 on the same sealed candidate
         id: consumer_native
-        if: ${{ success() && steps.evaluated.outcome == 'success' && steps.intake_complete.outcome == 'success' && steps.decisions.outcome == 'success' && steps.isolation.outcome == 'success' && steps.stop_producer_cluster.outcome == 'success' }}
+        if: ${{ success() && steps.evaluated.outcome == 'success' && steps.intake_complete.outcome == 'success' && steps.decisions.outcome == 'success' && steps.inventory_original.outcome == 'success' && steps.isolation.outcome == 'success' && steps.stop_producer_cluster.outcome == 'success' }}
         env:
           M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}
         run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/consumer-outputs.private" uv run --locked python -B -W error -m scripts.ci_serving_native with-recovery with-isolation
@@ -276,6 +282,7 @@ jobs:
           M05_ORIGINAL_RECEIPT: ${{ steps.isolation.outputs.receipt }}
           M06_ORIGINAL_REPORT: ${{ steps.repeated.outputs.pin }}
           DECISION_RECEIPT: ${{ steps.decisions.outputs.pin }}
+          INVENTORY_RECEIPT: ${{ steps.inventory_original.outputs.pin }}
           M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}
           M21_ORIGINAL_RECEIPT: ${{ steps.intake_complete.outputs.receipt }}
         run: |
@@ -285,6 +292,7 @@ jobs:
           from pathlib import Path
           from mlsecops.contracts import canonical, digest
           from scripts import ci_decision_campaign as decisions
+          from scripts import ci_inventory_campaign as inventory
           from scripts import ci_intake_campaign as job
           from scripts import ci_isolation_campaign as isolation
           from scripts.ci_consumer_native import private_output
@@ -308,6 +316,13 @@ jobs:
                   if set(pair) != {"M06", "M10"} or pair.keys() & counts.keys():
                       raise SystemExit("M06/M10 original criteria mismatch")
                   counts.update(pair)
+                  observed = inventory.finish(root, plan, expected=os.environ["M18_CRITERIA_SHA256"],
+                                              isolation_pin=os.environ["M05_ORIGINAL_RECEIPT"],
+                                              intake_pin=os.environ["M21_ORIGINAL_RECEIPT"],
+                                              receipt_pin=os.environ["INVENTORY_RECEIPT"])
+                  if set(observed) != {"M19"} or "M19" in counts:
+                      raise SystemExit("M19 original criteria mismatch")
+                  counts.update(observed)
           except job.criteria.Mismatch as error:
               raise SystemExit("M18 criteria mismatch " + str(error)) from None
           except Exception as error:

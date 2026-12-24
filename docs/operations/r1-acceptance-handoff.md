@@ -81,7 +81,8 @@ python -B -W error -m scripts.m18_criteria inventory
 1. После M21 [измерьте M06 и остановите tracking](m18-decision-primary.md#запуск-на-одном-кандидате).
    Шаг `isolation` фиксирует единственное предложение и выполняет M05 на
    исходном кластере. После успешного `stop_producer_cluster` шаг `decisions`
-   связывает M06 и M10 с этим предложением. Запуск `with-recovery with-isolation`
+   связывает M06 и M10 с этим предложением. Затем `inventory_original`
+   фиксирует наблюдения M19. Запуск `with-recovery with-isolation`
    использует `M05_ORIGINAL_RECEIPT` того же шага `isolation`.
 2. После успеха `consumer_native` (`stage=complete`), `stop_sql` и `consumer_cleanup`
    [проверка](../../scripts/ci_isolation_campaign.py) сверяет отдельный экспорт
@@ -95,7 +96,9 @@ python -B -W error -m scripts.m18_criteria inventory
    сверьте `DECISION_RECEIPT` и `M06_ORIGINAL_REPORT`. Добавляются только
    два новых ключа. Ожидаются 15 разных отчётов в `checked`, 19 критериев
    в каждом из M06 и M10. Это условие проверки, а не результат запуска.
-   Для M18 требуются ещё M08, M09, M11, M12, M19, M22 и M23 одной попытки.
+5. После [повторной проверки M19](m18-inventory-primary.md#как-сверить-m19-в-общей-цепочке)
+   ожидаются 16 разных отчётов, включая 14 критериев M19.
+   Для M18 требуются ещё M08, M09, M11, M12, M22 и M23 одной попытки.
 
 **Остановитесь до сборки индекса M18**, если очистка не подтверждена,
 есть расхождение или отсутствуют экспорт, квитанция либо оригинал.

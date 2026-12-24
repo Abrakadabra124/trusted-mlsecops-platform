@@ -74,6 +74,19 @@ class Invocation(unittest.TestCase):
         self.call("capture", 1)
         self.assertFalse(self.output.exists())
 
+    def test_inventory_output_only_after_measurement_of_the_original(self):
+        call = self.stub(steps.inventory, "start")
+        call.side_effect = Rejected("PRIVATE")
+        self.call("inventory", 1)
+        self.assertFalse(self.output.exists())
+        call.side_effect = None
+        call.return_value = "a" * 64
+        self.assertIn("::add-mask::" + "a" * 64, self.call("inventory", 0))
+        call.assert_called_with(self.root, isolation_pin="5" * 64)
+        self.assertEqual(self.output.read_text(encoding="utf-8").strip(), "pin=" + "a" * 64)
+        self.measure.assert_not_called()
+        self.capture.assert_not_called()
+
     def test_uncertain_stop_is_not_a_receipt(self):
         for result in (
             dict(status="inconclusive", release_ready=False),
@@ -128,17 +141,24 @@ class Invocation(unittest.TestCase):
             "id: stop_producer_cluster",
             "id: decisions",
             "scripts.ci_decision_steps capture",
+            "id: inventory_original",
+            "scripts.ci_decision_steps inventory",
             "id: consumer_native",
             "id: stop_sql",
             "id: consumer_cleanup",
             "isolation.finish(",
             "decisions.finish(",
+            "inventory.finish(",
         )
         positions = [text.index(name) for name in phases]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("if: always() && steps.tracking_start.outcome != 'skipped'", text)
         self.assertIn("steps.stop_tracking.outcome == 'success'", text)
         self.assertIn("steps.decisions.outcome == 'success'", text)
+        self.assertIn("steps.inventory_original.outcome == 'success'", text)
+        self.assertEqual(
+            text.count("INVENTORY_RECEIPT: ${{ steps.inventory_original.outputs.pin }}"), 1
+        )
         self.assertIn("steps.tracking_offline.outcome == 'success'", text)
         self.assertEqual(text.count("scripts.ci_decision_steps offline"), 2)
         self.assertEqual(text.count("M06_ORIGINAL_REPORT: ${{ steps.repeated.outputs.pin }}"), 2)
