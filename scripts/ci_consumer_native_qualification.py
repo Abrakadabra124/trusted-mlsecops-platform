@@ -1096,6 +1096,46 @@ class OrchestrationTests(unittest.TestCase):
         self.assertNotIn("c" * 64, self.docker.rows)
         self.assertIn("retention", read_json(self.producer / self.d.PRIVATE_PACKET))
 
+    def test_native_refusal_keeps_only_validated_source_locations(self):
+        self.failure = "actual"
+        self.primary = Rejected("PRIVATE-EXCEPTION")
+        self.primary.add_note("PRIVATE-NOTE")
+        result = self.result()
+        self.assertEqual(
+            (result["stage"], result["status"], result["cause"]), ("actual", "fail", "rejected")
+        )
+        self.assertEqual(result["cleanup"], {"cluster": True, "sql": True})
+        frames = result["failure_sites"]
+        self.assertTrue(any(f["source_file"] == "scripts/ci_consumer_native.py" for f in frames))
+        self.assertLessEqual(len(frames), 12)
+        for frame in frames:
+            self.assertEqual(set(frame), {"source_file", "source_line", "exception"})
+            self.assertEqual(frame, self.d.validated(frame))
+        for canary in ("PRIVATE-EXCEPTION", "PRIVATE-NOTE", str(self.root)):
+            self.assertNotIn(canary, canonical(result).decode())
+
+    def test_bad_diagnostic_never_replaces_the_failure_or_reaches_public_output(self):
+        known = dict(source_file="scripts/ci_consumer_native.py", source_line=1, exception="other")
+        with patch.object(self.d.shared, "failure_report") as diagnostic:
+            for data in (
+                dict(callers=[known, dict(known, source_file="PRIVATE")]),
+                dict(callers=[dict(known, detail="PRIVATE")]),
+                dict(callers=[dict(known, source_line=True)]),
+                {"callers": "PRIVATE"},
+                None,
+            ):
+                diagnostic.return_value = data
+                self.assertEqual(self.d.failure_sites(Rejected("private")), [])
+            diagnostic.return_value = dict(callers=[known] * 16)
+            self.assertEqual(self.d.failure_sites(Rejected("private")), [known] * 12)
+            diagnostic.side_effect = RuntimeError("PRIVATE")
+            self.failure = "actual"
+            result = self.result()
+        self.assertEqual(result["failure_sites"], [])
+        self.assertEqual(result["cause"], "rejected")
+        self.assertEqual(result["cleanup"], {"cluster": True, "sql": True})
+        self.assertNotIn("PRIVATE", canonical(result).decode())
+
     def test_native_and_cleanup_cli_publish_only_closed_cleanup_diagnostics(self):
         self.failure, self.cleanup_cluster_failure = "actual", True
         result = self.result()

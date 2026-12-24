@@ -37,6 +37,7 @@ from scripts import (
     shared_serving_native as shared,
 )
 from scripts.ci_campaign_producer import IMAGE, put, run_owner
+from scripts.kube_privacy_diagnostic import validated
 from scripts.kube_trust_native import hosted
 from scripts.serving_output_native import source
 
@@ -307,6 +308,21 @@ def run(root, producer, summary):
         raise
 
 
+def failure_sites(error):
+    """Project only validated repository source locations, never request data or exception text."""
+    try:
+        frames = shared.failure_report(error)["callers"]
+        if type(frames) is not list:
+            return []
+        tail = frames[-12:]
+        if any(validated(frame) is None for frame in tail):
+            return []
+        return tail
+    except Exception:
+        # An unavailable location cannot replace the original refusal or cleanup result.
+        return []
+
+
 def projection():
     return dict(
         schema_version=1,
@@ -343,6 +359,8 @@ def execute(root, *, cleanup=False):
                 summary.update(status="pass", cause="none")
             except BaseException as error:
                 traceback.print_exc()
+                if summary["stage"] in ("actual", "controlled"):
+                    summary["failure_sites"] = failure_sites(error)
                 summary["cause"] = (
                     "interrupted"
                     if isinstance(error, (KeyboardInterrupt, SystemExit))
