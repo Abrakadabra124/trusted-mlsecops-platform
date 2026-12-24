@@ -9,14 +9,14 @@ RUN apk add --no-cache \
         'cyrus-sasl-heimdal-libs=2.1.28-r58' \
         'ecpg-18=18.7-r0' \
         'gdbm=1.26-r7' \
-        'glibc-2.44=2.44-r33' \
-        'glibc-2.44-locale-posix=2.44-r33' \
+        'glibc-2.44=2.44-r39' \
+        'glibc-2.44-locale-posix=2.44-r39' \
         'heimdal-libs=7.8.0-r54' \
         'icu79-data-full=79.1-r2' \
         'keyutils-libs=1.6.3-r41' \
         'krb5-conf=1.0-r10' \
         'krb5-libs=1.22.2-r5' \
-        'ld-linux-2.44=2.44-r33' \
+        'ld-linux-2.44=2.44-r39' \
         'libacl1=2.4.0-r4' \
         'libattr1=2.6.0-r4' \
         'libLLVM=19.1.7-r8' \
@@ -24,7 +24,7 @@ RUN apk add --no-cache \
         'libbrotlidec1=1.2.1-r2' \
         'libbrotlienc1=1.2.1-r2' \
         'libcom_err=1.47.4-r3' \
-        'libcrypt1-2.44=2.44-r33' \
+        'libcrypt1-2.44=2.44-r39' \
         'libcrypto3=3.6.5-r5' \
         'libedit=3.1-r20' \
         'libffi=3.8.0-r2' \
@@ -54,7 +54,7 @@ RUN apk add --no-cache \
         'postgresql-18-client=18.7-r0' \
         'postgresql-18-client-base=18.7-r0' \
         'readline=8.3-r3' \
-        'sqlite-libs=3.54.1-r0' \
+        'sqlite-libs=3.55.0-r0' \
         'tzdata=2026e-r0' \
         'wolfi-base=1-r7' \
         'wolfi-baselayout=20230201-r30' \

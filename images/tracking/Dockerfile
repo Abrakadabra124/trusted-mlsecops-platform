@@ -5,14 +5,14 @@ RUN apk add --no-cache \
         'busybox=1.38.0-r3' \
         'ca-certificates-bundle=20260909-r3' \
         'gdbm=1.26-r7' \
-        'glibc-2.44=2.44-r33' \
-        'glibc-2.44-locale-posix=2.44-r33' \
-        'ld-linux-2.44=2.44-r33' \
+        'glibc-2.44=2.44-r39' \
+        'glibc-2.44-locale-posix=2.44-r39' \
+        'ld-linux-2.44=2.44-r39' \
         'libbrotlicommon1=1.2.1-r2' \
         'libbrotlidec1=1.2.1-r2' \
         'libbrotlienc1=1.2.1-r2' \
         'libbz2-1=1.0.8-r25' \
-        'libcrypt1-2.44=2.44-r33' \
+        'libcrypt1-2.44=2.44-r39' \
         'libexpat1=2.11.0-r0' \
         'libffi=3.8.0-r2' \
         'libgcc=16.2.0-r1' \
@@ -29,7 +29,7 @@ RUN apk add --no-cache \
         'python-3.12=3.12.16-r3' \
         'python-3.12-base=3.12.16-r3' \
         'readline=8.3-r3' \
-        'sqlite-libs=3.54.1-r0' \
+        'sqlite-libs=3.55.0-r0' \
         'wolfi-base=1-r7' \
         'wolfi-baselayout=20230201-r30' \
         'wolfi-keys=1-r13' \

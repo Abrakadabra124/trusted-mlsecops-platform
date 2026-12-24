@@ -14,11 +14,11 @@ from scripts import image_candidates
 
 def qualify():
     cases = []
-    # Candidate APKs for blocking findings in run 49009683081. The runtime
+    # Candidate APKs for blocking findings in run 51650890902. The runtime
     # storage image remains pinned independently until signed restore and publication.
-    # Wolfi x86_64 APKINDEX.tar.gz SHA-256 7decc747154f291b4ae19052399599d1a3dfb6dd1a18b44fa48d28be6beb29d3
-    python_inventory = "b1367a129c73fdabeffe0f480ade968e4276f2a2c4352e2314e1ded201f959fd"
-    storage_inventory = "64d658ec1d9121b0f7c6321e9ab910ef0fda35aa21e3c6d94df1cfd86be0e3ab"
+    # Wolfi x86_64 APKINDEX.tar.gz SHA-256 4eb103aa0551deb3d1b01fa24fd657f003a399a06acba0455556309991c2dbe2
+    python_inventory = "113ce8bfa513fc1edb0e6e58806917dee28d372272ff8ca89299d9654baafb43"
+    storage_inventory = "06c681958779d66326e9190bd5431e27a3d806d4faf94d8b343cb4e16a6b689c"
     repository = Path(__file__).resolve().parents[1]
     for recipe, expected in (
         ("Dockerfile", python_inventory),
