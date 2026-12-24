@@ -200,17 +200,26 @@ class CriteriaTests(unittest.TestCase):
             "id: criteria",
             "-m scripts.m18_criteria inventory",
             "-m mlsecops bootstrap",
+            "id: intake_start",
             "id: evaluated",
+            "id: intake_complete",
+            "pin = job.evaluate(root)",
+            "id: stop_producer_cluster",
             "id: consumer_native",
             "id: stop_sql",
             "id: consumer_cleanup",
-            "-m scripts.m18_criteria verify",
+            "counts = job.finish(root, plan, expected=os.environ",
         )
         marks = [source.index(key) for key in phases]
         self.assertEqual(marks, sorted(marks))
         self.assertEqual(
-            source.count("M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}"), 1
+            source.count("M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}"), 2
         )
+        self.assertIn("M21_ORIGINAL_RECEIPT: ${{ steps.intake_complete.outputs.receipt }}", source)
+        self.assertIn("steps.intake_complete.outcome == 'success'", source)
+        self.assertIn('job.criteria.compare("M21"', source)
+        self.assertIn('print("::add-mask::" + pin)', source)
+        self.assertIn("scripts.ci_intake_campaign_qualification", source)
         self.assertIn("steps.consumer_cleanup.outcome == 'success'", source)
         self.assertIn("steps.stop_sql.outcome == 'success'", source)
         self.assertNotIn("scripts.m18_criteria export", source)

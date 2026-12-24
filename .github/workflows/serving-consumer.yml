@@ -1,7 +1,7 @@
 name: Original candidate M13 through M17 with verified recovery
 on:
   push:
-    branches: [qualify/original-serving-consumer-native, qualify/r1-m16-originals, qualify/r1-m18-criteria]
+    branches: [qualify/original-serving-consumer-native, qualify/r1-m16-originals, qualify/r1-m18-criteria, qualify/r1-m21-originals]
   workflow_dispatch:
 permissions:
   contents: read
@@ -56,6 +56,20 @@ jobs:
         run: |
           uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
           uv run --locked python -B -W error -m unittest scripts.isolation_gates_qualification scripts.m18_isolation_retention_qualification scripts.final_evidence_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/intake.coverage" --source=scripts.ci_intake_campaign -m unittest scripts.ci_intake_campaign_qualification scripts.m18_intake_retention_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/intake.coverage" -o "$RUNNER_TEMP/intake-coverage.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ['RUNNER_TEMP']) / 'intake-coverage.json').read_bytes())['files']
+          if set(files) != {'scripts/ci_intake_campaign.py'}:
+              raise SystemExit("M21 coverage inventory mismatch")
+          stats = files['scripts/ci_intake_campaign.py']['summary']
+          for covered, total in (('covered_lines', 'num_statements'), ('covered_branches', 'num_branches')):
+              print('scripts/ci_intake_campaign.py', covered, stats[covered], '/', stats[total])
+              if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
+                  raise SystemExit("M21 campaign coverage below 95%")
+          PY
           uv run --locked python -B -W error -m scripts.m18_criteria inventory
       - name: Prepare pinned CPU runtime
         run: |
@@ -137,13 +151,45 @@ jobs:
           PY
           uv run --locked python -B -W error -m scripts.ci_m07_diagnostic 2> .runtime/evidence/producer-M07-diagnostic.private.log || printf '%s\n' '{"gate":"M07","status":"unavailable","exit_code":null,"reason":"unavailable","diagnostic_only":true,"release_ready":false}'
           exit "$result"
+      - name: Verify original M21 and refuse a changed controller digest before proposal
+        id: intake_complete
+        env:
+          M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}
+        run: |
+          uv run --locked python -B -W error - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts import ci_intake_campaign as job
+          from scripts.ci_consumer_native import private_output
+          root = Path.cwd().resolve()
+          state = root / ".runtime"
+          channel = Path(os.environ["GITHUB_OUTPUT"])
+          os.environ["GITHUB_OUTPUT"] = str(state / "evidence/intake-outputs.private")
+          try:
+              with private_output(state, "intake-qualification"):
+                  plan = job.criteria.build(root)
+                  job.final.same(job.digest(job.criteria.canonical(plan)), os.environ["M18_CRITERIA_SHA256"], "criteria-changed")
+                  pin = job.evaluate(root)
+                  cases = job.criteria.compare("M21", job.decode(job.bounded_read(state / job.REPORT)), plan)
+          except job.criteria.Mismatch as error:
+              raise SystemExit("M18 criteria mismatch " + str(error)) from None
+          except Exception as error:
+              code = str(error) if isinstance(error, job.Rejected) else ""
+              if code not in {"intake-outputs", "intake-origin", "intake-result", "M21_delivery_subject", "M21_delivery_digest_substitution_accepted"}:
+                  code = "verification"
+              raise SystemExit("M21 original intake failed at " + code) from None
+          print("::add-mask::" + pin)
+          with channel.open("a", encoding="utf-8") as output:
+              print("receipt=" + pin, file=output)
+          print("M21=pass checked=" + str(cases) + " digest_substitution=rejected")
+          PY
       - name: Remove producer cluster before opening the original proposal window
         id: stop_producer_cluster
         if: always() && steps.cluster.outcome != 'skipped'
         run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/producer-cluster-outputs.private" uv run --locked python -B -W error -m scripts.ci_producer_cluster cleanup
       - name: Verify M16 M17 on the producer and M13 M14 M15 on the same sealed candidate
         id: consumer_native
-        if: ${{ success() && steps.evaluated.outcome == 'success' && steps.stop_producer_cluster.outcome == 'success' }}
+        if: ${{ success() && steps.evaluated.outcome == 'success' && steps.intake_complete.outcome == 'success' && steps.stop_producer_cluster.outcome == 'success' }}
         run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/consumer-outputs.private" uv run --locked python -B -W error -m scripts.ci_serving_native with-recovery
       - name: Stop and verify owned storage
         id: stop_sql
@@ -170,4 +216,27 @@ jobs:
         if: ${{ success() && steps.consumer_native.outcome == 'success' && steps.stop_sql.outcome == 'success' && steps.consumer_cleanup.outcome == 'success' }}
         env:
           M18_CRITERIA_SHA256: ${{ steps.criteria.outputs.criteria_sha256 }}
-        run: uv run --locked python -B -W error -m scripts.m18_criteria verify
+          M21_ORIGINAL_RECEIPT: ${{ steps.intake_complete.outputs.receipt }}
+        run: |
+          uv run --locked python -B -W error - <<'PY'
+          import os
+          from pathlib import Path
+          from mlsecops.contracts import canonical, digest
+          from scripts import ci_intake_campaign as job
+          from scripts.ci_consumer_native import private_output
+          root = Path.cwd().resolve()
+          try:
+              with private_output(root / ".runtime", "intake-replay"):
+                  plan = job.criteria.build(root)
+                  counts = job.finish(root, plan, expected=os.environ["M18_CRITERIA_SHA256"],
+                                      receipt_pin=os.environ["M21_ORIGINAL_RECEIPT"])
+          except job.criteria.Mismatch as error:
+              raise SystemExit("M18 criteria mismatch " + str(error)) from None
+          except Exception as error:
+              code = str(error) if isinstance(error, job.Rejected) else ""
+              if code not in {"intake-attempt", "intake-revision", "intake-serving-demo", "intake-capture", "intake-replay", "intake-metrics", "criteria-changed"}:
+                  code = "verification"
+              raise SystemExit("M21 original replay failed at " + code) from None
+          print(canonical(dict(scope="M18-criteria-only", criteria_sha256=digest(canonical(plan)),
+                               planned=len(plan["cases"]), checked=counts, release_ready=False)).decode())
+          PY
