@@ -8,6 +8,12 @@ on:
       - 'scripts/ci_decision*.py'
       - 'scripts/ci_inventory_*.py'
       - 'scripts/ci_statistical_*.py'
+      - 'scripts/ci_security_*.py'
+      - 'scripts/controller_serving_handoff.py'
+      - 'scripts/ci_handoff_hooks_qualification.py'
+      - 'scripts/ci_host_snapshot_qualification.py'
+      - 'scripts/controller_delivery_qualification.py'
+      - 'scripts/m23_delivery*.py'
       - 'scripts/ci_repeat_campaign*.py'
       - 'scripts/ci_promotion_campaign*.py'
       - 'scripts/ci_tracking_cleanup*.py'
@@ -79,9 +85,9 @@ jobs:
                   if stats[total] <= 0 or stats[covered] * 100 < stats[total] * 95:
                       raise SystemExit("Isolation coverage below policy")
           PY
-      - name: Recheck M06 M08 M09 M10 M19 and interrupted tracking startup with synthetic inputs
+      - name: Recheck M06 M08 M09 M10 M19 M23 and interrupted tracking startup with synthetic inputs
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps,scripts.ci_inventory_measure,scripts.ci_inventory_replay,scripts.ci_inventory_campaign,scripts.ci_statistical_campaign,scripts.ci_statistical_criteria,scripts.ci_statistical_measure,scripts.m18_adversarial_retention -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification scripts.ci_statistical_campaign_qualification scripts.ci_statistical_criteria_qualification scripts.ci_statistical_measure_qualification scripts.m18_adversarial_retention_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps,scripts.ci_inventory_measure,scripts.ci_inventory_replay,scripts.ci_inventory_campaign,scripts.ci_statistical_campaign,scripts.ci_statistical_criteria,scripts.ci_statistical_measure,scripts.m18_adversarial_retention,scripts.ci_security_campaign,scripts.ci_security_measure,scripts.ci_security_replay,scripts.ci_security_clusters,scripts.m23_delivery,scripts.controller_serving_handoff -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification scripts.ci_statistical_campaign_qualification scripts.ci_statistical_criteria_qualification scripts.ci_statistical_measure_qualification scripts.m18_adversarial_retention_qualification scripts.ci_security_campaign_qualification scripts.ci_security_measure_qualification scripts.ci_security_replay_qualification scripts.ci_security_clusters_qualification scripts.m23_delivery_qualification scripts.ci_handoff_hooks_qualification scripts.controller_delivery_qualification scripts.ci_host_snapshot_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/decisions.coverage" -o "$RUNNER_TEMP/decisions.json"
           uv run --locked python - <<'PY'
           import json, os
@@ -101,6 +107,12 @@ jobs:
               "scripts/ci_statistical_criteria.py",
               "scripts/ci_statistical_measure.py",
               "scripts/m18_adversarial_retention.py",
+              "scripts/ci_security_campaign.py",
+              "scripts/ci_security_measure.py",
+              "scripts/ci_security_replay.py",
+              "scripts/ci_security_clusters.py",
+              "scripts/m23_delivery.py",
+              "scripts/controller_serving_handoff.py",
           }
           if set(files) != expected:
               raise SystemExit("Unexpected decision modules")

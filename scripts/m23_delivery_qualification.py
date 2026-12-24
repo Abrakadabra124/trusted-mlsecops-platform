@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from mlsecops.contracts import Rejected, canonical, digest, write_json
 from scripts import m23_delivery as delivery
@@ -218,7 +218,98 @@ class DeliveryContracts(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(Rejected):
                 delivery.inputs(self.state, env)
 
-    def make_transition(self):
+    def test_invalid_transition_hooks_rejected_before_any_work(self):
+        hook = Mock()
+        with (
+            patch.object(delivery, "chain") as chain,
+            patch.object(delivery.serving_campaign, "transition") as native,
+            patch.object(delivery, "write_json") as write,
+        ):
+            for hooks in (
+                dict(delete=hook),
+                dict(bootstrap=hook),
+                dict(delete=False, bootstrap=hook),
+                dict(delete=hook, bootstrap="bootstrap"),
+                dict(delete=lambda required: None, bootstrap=hook),
+                dict(delete=hook, bootstrap=lambda *, required: None),
+                dict(delete=hook, bootstrap=type),  # No inspectable signature.
+                dict(delete=hook, bootstrap=AsyncMock()),
+                dict(delete=lambda: (yield), bootstrap=hook),
+            ):
+                with self.subTest(hooks=hooks), self.assertRaises(Rejected):
+                    delivery.transition(self.root, self.state, self.env, **hooks)
+            with self.assertRaises(TypeError):
+                delivery.transition(self.root, self.state, self.env, hook, hook)
+        chain.assert_not_called()
+        native.assert_not_called()
+        hook.assert_not_called()
+        write.assert_not_called()
+
+    def test_hooked_transition_requires_intact_chain_before_delegation(self):
+        native = self.prepare_transition()
+        env = self.env | {"M23_OUTAGE_DELIVERY_SHA256": "0" * 64}
+        delete, bootstrap = Mock(), Mock()
+        with self.assertRaises(Rejected):
+            delivery.transition(self.root, self.state, env, delete=delete, bootstrap=bootstrap)
+        native.assert_not_called()
+        delete.assert_not_called()
+        bootstrap.assert_not_called()
+        self.assertFalse(self.transition_path.exists())
+
+    def test_interrupted_delete_stops_before_bootstrap_and_receipt(self):
+        self.prepare_transition()
+        delete, bootstrap = Mock(side_effect=InterruptedError("delete")), Mock()
+        with self.assertRaisesRegex(InterruptedError, "delete"):
+            delivery.transition(self.root, self.state, self.env, delete=delete, bootstrap=bootstrap)
+        delete.assert_called_once_with()
+        bootstrap.assert_not_called()
+        self.assertTrue((self.state / "kubernetes-security").is_dir())
+        self.assertFalse(self.transition_path.exists())
+
+    def test_interrupted_bootstrap_leaves_archive_without_receipt(self):
+        self.prepare_transition()
+        delete, bootstrap = Mock(), Mock(side_effect=InterruptedError("bootstrap"))
+        with self.assertRaisesRegex(InterruptedError, "bootstrap"):
+            delivery.transition(self.root, self.state, self.env, delete=delete, bootstrap=bootstrap)
+        delete.assert_called_once_with()
+        bootstrap.assert_called_once_with()
+        self.assertTrue((self.retired / "kubernetes-security").is_dir())
+        self.assertFalse(self.transition_path.exists())
+
+    def test_hooked_transition_rechecks_archived_owner_before_receipt(self):
+        self.prepare_transition()
+
+        def substitute():
+            write_json(self.retired / "kubernetes-security/resources.json", {"changed": True})
+
+        with self.assertRaises(Rejected):
+            delivery.transition(
+                self.root, self.state, self.env, delete=Mock(), bootstrap=substitute
+            )
+        self.assertFalse(self.transition_path.exists())
+
+    def test_hooked_transition_rechecks_original_inputs_before_receipt(self):
+        self.prepare_transition()
+
+        def substitute():
+            write_json(self.state / "storage-trust.json", {"changed": True})
+
+        with self.assertRaises(Rejected):
+            delivery.transition(
+                self.root, self.state, self.env, delete=Mock(), bootstrap=substitute
+            )
+        self.assertFalse(self.transition_path.exists())
+
+    def test_hooked_transition_rejects_reused_volume_before_receipt(self):
+        self.prepare_transition()
+        self.movement["after"]["volume"] = self.movement["before"]["volume"]
+        with self.assertRaises(Rejected):
+            delivery.transition(self.root, self.state, self.env, delete=Mock(), bootstrap=Mock())
+        self.assertFalse(self.transition_path.exists())
+
+    def prepare_transition(self):
+        self.retired = self.state / "M23-retired-serving"
+        self.transition_path = self.state / "evidence/M23-delivery-transition.json"
         self.capture_all()
         self.movement = dict(
             before=dict(namespace="6" * 64, volume="7" * 64),
@@ -228,17 +319,58 @@ class DeliveryContracts(unittest.TestCase):
         for name in delivery.OWNER_FILES:
             write_json(self.state / "kubernetes-security" / name, {"M23": name})
 
-        def move(state, retired, pin):
+        def move(state, retired, pin, *, delete=None, bootstrap=None):
             self.assertEqual(pin, self.env["M23_SQL_SHA256"])
             retired.mkdir()
+            if delete is not None:
+                delete()
             (state / "kubernetes-security").rename(retired / "kubernetes-security")
+            if bootstrap is not None:
+                bootstrap()
             return self.movement
 
-        with patch.object(delivery.serving_campaign, "transition", side_effect=move):
-            pins = delivery.transition(self.root, self.state, self.env)
+        return self.enterContext(
+            patch.object(delivery.serving_campaign, "transition", autospec=True, side_effect=move)
+        )
+
+    def make_transition(self):
+        native = self.prepare_transition()
+        pins = delivery.transition(self.root, self.state, self.env)
+        native.assert_called_once_with(self.state, self.retired, self.env["M23_SQL_SHA256"])
         self.env["M23_TRANSITION_SHA256"] = pins["sha256"]
         for name in delivery.OWNER_FILES:
             write_json(self.state / "kubernetes-security" / name, {"late": name})
+
+    def test_explicit_none_uses_original_call_even_with_hook_names_in_env(self):
+        native = self.prepare_transition()
+        env = self.env | {"M23_DELETE": "ignored", "M23_BOOTSTRAP": "ignored"}
+        delivery.transition(self.root, self.state, env, delete=None, bootstrap=None)
+        native.assert_called_once_with(self.state, self.retired, self.env["M23_SQL_SHA256"])
+
+    def test_hooked_transition_forwards_pair_once_and_keeps_receipt_contract(self):
+        native = self.prepare_transition()
+        delete, bootstrap = Mock(), Mock()
+        pins = delivery.transition(
+            self.root, self.state, self.env, delete=delete, bootstrap=bootstrap
+        )
+        native.assert_called_once_with(
+            self.state, self.retired, self.env["M23_SQL_SHA256"], delete=delete, bootstrap=bootstrap
+        )
+        delete.assert_called_once_with()
+        bootstrap.assert_called_once_with()
+        record = delivery.pinned(self.transition_path, pins["sha256"])
+        self.assertEqual(
+            record,
+            dict(
+                schema_version=1,
+                inputs=delivery.inputs(self.state, self.env),
+                transition=self.movement,
+                outage_delivery=self.env["M23_OUTAGE_DELIVERY_SHA256"],
+                owner_files={
+                    name: digest(canonical({"M23": name}) + b"\n") for name in delivery.OWNER_FILES
+                },
+            ),
+        )
 
     def test_transition_reuses_owned_existing_mechanism_and_keeps_pins(self):
         self.make_transition()
@@ -740,12 +872,19 @@ class DeliveryContracts(unittest.TestCase):
             patch.dict(os.environ, env),
             patch.object(delivery, "hosted"),
             patch.object(delivery, "capture", return_value=dict(sha256="d" * 64)),
-            patch.object(delivery, "transition", return_value=dict(sha256="e" * 64)),
+            patch.object(delivery, "transition", return_value=dict(sha256="e" * 64)) as transition,
             patch.object(delivery.shared_serving_receipt, "offline_pin", return_value="f" * 64),
         ):
             for args in (["capture", "sources"], ["transition"], ["offline"]):
                 with patch.object(sys, "argv", ["m23_delivery", *args]):
                     delivery.main()
+            with (
+                patch.object(sys, "argv", ["m23_delivery", "transition", "delete", "bootstrap"]),
+                self.assertRaises(Rejected),
+            ):
+                delivery.main()
+            root = Path(delivery.__file__).resolve().parents[1]
+            transition.assert_called_once_with(root, root / ".runtime", os.environ)
             self.assertEqual(
                 (self.root / "outputs").read_text().splitlines(),
                 ["sha256=" + c * 64 for c in "def"],

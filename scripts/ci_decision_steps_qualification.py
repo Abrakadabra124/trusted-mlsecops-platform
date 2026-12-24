@@ -74,6 +74,25 @@ class Invocation(unittest.TestCase):
         self.call("capture", 1)
         self.assertFalse(self.output.exists())
 
+    def test_security_cleanup_runs_without_any_live_owner_pin(self):
+        stop = self.stub(steps.security.clusters, "cleanup")
+        run = self.stub(steps.security, "start")
+        del os.environ["M05_ORIGINAL_RECEIPT"]
+        self.call("security", 1)
+        self.call("retire", 0)
+        stop.assert_called_once_with(self.root)
+        run.assert_not_called()
+        stop.side_effect = Rejected("PRIVATE")
+        self.call("retire", 1)
+        self.assertFalse(self.output.exists())
+
+    def test_security_measurement_exports_only_its_masked_receipt(self):
+        run = self.stub(steps.security, "start")
+        run.return_value = "c" * 64
+        self.assertIn("::add-mask::" + "c" * 64, self.call("security", 0))
+        run.assert_called_once_with(self.root, isolation_pin="5" * 64)
+        self.assertEqual(self.output.read_text(encoding="utf-8").strip(), "pin=" + "c" * 64)
+
     def test_statistical_pair_never_exports_a_partial_or_malformed_receipt(self):
         collect = self.stub(steps.statistical, "start")
         collect.return_value = "private\\nextra=other"
@@ -152,6 +171,10 @@ class Invocation(unittest.TestCase):
             "id: statistical_originals",
             "scripts.ci_decision_steps statistical",
             "id: isolation",
+            "id: security_original",
+            "scripts.ci_decision_steps security",
+            "id: retire_security",
+            "scripts.ci_decision_steps retire",
             "id: stop_producer_cluster",
             "id: decisions",
             "scripts.ci_decision_steps capture",
@@ -164,11 +187,18 @@ class Invocation(unittest.TestCase):
             "decisions.finish(",
             "inventory.finish(",
             "statistical.finish(",
+            "security.finish(",
         )
         positions = [text.index(name) for name in phases]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("if: always() && steps.tracking_start.outcome != 'skipped'", text)
         self.assertIn("steps.stop_tracking.outcome == 'success'", text)
+        self.assertIn("if: always() && steps.security_original.outcome != 'skipped'", text)
+        self.assertIn("steps.retire_security.outcome == 'success'", text)
+        self.assertIn("steps.security_original.outcome == 'success'", text)
+        self.assertEqual(
+            text.count("SECURITY_RECEIPT: ${{ steps.security_original.outputs.pin }}"), 1
+        )
         self.assertIn("steps.decisions.outcome == 'success'", text)
         self.assertIn("steps.statistical_originals.outcome == 'success'", text)
         self.assertEqual(

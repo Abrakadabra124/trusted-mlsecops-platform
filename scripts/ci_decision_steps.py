@@ -1,4 +1,4 @@
-"""Hosted-only M06 / M08 / M09 / M10 / M19 entry points with fixed private logs and masked original pins."""
+"""Hosted-only M06 / M08 / M09 / M10 / M19 / M23 entry points with fixed private logs and masked original pins."""
 
 import os
 import socket
@@ -11,12 +11,23 @@ from scripts import ci_campaign_producer as producer
 from scripts import ci_decision_campaign as job
 from scripts import ci_inventory_campaign as inventory
 from scripts import ci_repeat_campaign as repeat
+from scripts import ci_security_campaign as security
 from scripts import ci_statistical_campaign as statistical
 from scripts import ci_tracking_cleanup as tracking
 from scripts.ci_consumer_native import private_output
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIONS = ("start", "measure", "cleanup", "offline", "capture", "inventory", "statistical")
+ACTIONS = (
+    "start",
+    "measure",
+    "cleanup",
+    "offline",
+    "capture",
+    "inventory",
+    "statistical",
+    "security",
+    "retire",
+)
 
 
 def execute(root, action):
@@ -37,6 +48,12 @@ def execute(root, action):
                 pin = object_id(
                     statistical.start(root, intake_pin=object_id(env["M21_ORIGINAL_RECEIPT"]))
                 )
+            elif action == "security":
+                pin = object_id(
+                    security.start(root, isolation_pin=object_id(env["M05_ORIGINAL_RECEIPT"]))
+                )
+            elif action == "retire":
+                security.clusters.cleanup(root)
             elif action == "inventory":
                 pin = object_id(
                     inventory.start(root, isolation_pin=object_id(env["M05_ORIGINAL_RECEIPT"]))

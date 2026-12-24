@@ -1,0 +1,149 @@
+"""Offline contract for the M23 handoff before and after a verified producer stop."""
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from mlsecops.contracts import Rejected, canonical, digest, write_json
+from scripts import ci_security_campaign as job
+
+
+class SecurityCampaign(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.state = self.root / ".runtime"
+        self.m05, self.m21 = digest(b"m05"), digest(b"m21")
+        self.run = {"run_id": 1, "run_attempt": 2}
+        self.source = dict(source_revision="a" * 40)
+        self.keys = {"public": "synthetic"}
+        freeze = {
+            "storage-demo.json": digest(b"demo"),
+            job.isolation.PROPOSAL: digest(b"proposal"),
+            "trusted-keys.json": job.producer.put(self.state, "trusted-keys.json", self.keys),
+        }
+        self.owner = dict(
+            freeze=freeze,
+            freeze_pin=digest(b"freeze"),
+            run_owner=self.run,
+            expected=dict(
+                candidate_reference=digest(b"candidate"), evaluation_reference=digest(b"evaluation")
+            ),
+        )
+        reports = {k: digest(k.encode()) for k in ("M03", "M04", "M05", "M07", "M20")}
+        self.origin = dict(
+            intake_pin=self.m21,
+            owner=self.owner,
+            upstream={k: reports[k] for k in ("M03", "M07")},
+            reports={k: reports[k] for k in ("M04", "M05", "M20")} | {"M01": digest(b"1")},
+        )
+        self.handoff = dict(
+            status="pass",
+            release_ready=False,
+            proposal_packet=freeze[job.isolation.PROPOSAL],
+            demo_packet=freeze["storage-demo.json"],
+            keys=digest(canonical(self.keys)),
+            candidate=self.owner["expected"]["candidate_reference"],
+            evaluation=self.owner["expected"]["evaluation_reference"],
+            reports=reports,
+        )
+        self.pins = {k: digest(k.encode()) for k in job.replay.MEASURED}
+        self.plan, self.expected = {}, digest(b"criteria")
+        self.offline = digest(b"offline")
+        self.delete, self.bootstrap = Mock(), Mock()
+        self.stub(job.producer, "hosted", None)
+        self.stub(job.producer, "source", self.source)
+        self.stub(job.producer, "run_owner", self.run)
+        self.stub(job.isolation, "_read", self.origin)
+        self.resume = self.stub(job.isolation, "resume", self.owner)
+        self.stub(job.clusters, "hooks", (self.delete, self.bootstrap))
+        self.replace = self.stub(job.handoff, "replace", None)
+        self.replace.side_effect = self.swap
+        self.measure = self.stub(job.measurement, "measure", self.pins)
+        self.stop = self.stub(job.serving, "offline_check", None)
+        self.reader = self.stub(job.replay, "finish", {"M23": 136})
+
+    def stub(self, module, name, value):
+        return self.enterContext(patch.object(module, name, return_value=value))
+
+    def swap(self, root, state, **kw):
+        self.assertEqual((root, state), (self.root, self.state))
+        self.assertIs(kw["delete"], self.delete)
+        self.assertIs(kw["bootstrap"], self.bootstrap)
+        self.assertEqual(kw["keys_pin"], digest(canonical(self.keys)))
+        write_json(state / job.HANDOFF, self.handoff)
+        return self.handoff
+
+    def start(self):
+        return job.start(self.root, isolation_pin=self.m05)
+
+    def finish(self, pin):
+        return job.finish(
+            self.root,
+            self.plan,
+            expected=self.expected,
+            isolation_pin=self.m05,
+            intake_pin=self.m21,
+            receipt_pin=pin,
+        )
+
+    def test_cannot_replace_cluster_after_expiry(self):
+        self.resume.side_effect = Rejected("expired")
+        with self.assertRaises(Rejected):
+            self.start()
+        self.replace.assert_not_called()
+
+    def test_mismatched_report_prevents_observation(self):
+        self.handoff["reports"]["M05"] = digest(b"other")
+        with self.assertRaises(Rejected):
+            self.start()
+        self.measure.assert_not_called()
+
+    def test_missing_transition_cannot_create_receipt(self):
+        del self.pins["transition"]
+        with self.assertRaises(Rejected):
+            self.start()
+        self.assertFalse((self.state / job.RECEIPT).exists())
+
+    def test_repeat_and_changed_handoff_rejected(self):
+        pin = self.start()
+        with self.assertRaises(Rejected):
+            self.start()
+        self.replace.assert_called_once()
+        (self.state / job.HANDOFF).write_bytes(b"{}")
+        with self.assertRaises(Rejected):
+            self.finish(pin)
+        self.reader.assert_not_called()
+
+    def test_different_attempt_and_intake_stop_before_replay(self):
+        pin = self.start()
+        self.run["run_attempt"] += 1
+        with self.assertRaises(Rejected):
+            self.finish(pin)
+        self.run["run_attempt"] -= 1
+        self.m21 = digest(b"other")
+        with self.assertRaises(Rejected):
+            self.finish(pin)
+        self.reader.assert_not_called()
+
+    def test_unverified_storage_stops_before_replay(self):
+        pin = self.start()
+        self.stop.side_effect = Rejected("not stopped")
+        with self.assertRaises(Rejected):
+            self.finish(pin)
+        self.reader.assert_not_called()
+
+    def test_handled_as_one_proposal_before_and_after_cleanup(self):
+        pin = self.start()
+        write_json(self.state / job.serving.OFFLINE, dict(offline_pin=self.offline))
+        self.assertEqual(self.finish(pin), {"M23": 136})
+        self.stop.assert_called_once_with(self.state, self.source, self.run)
+        self.measure.assert_called_once_with(self.root, owner=self.owner)
+        self.reader.assert_called_once_with(
+            self.root,
+            owner=self.owner,
+            measured=self.pins,
+            offline_pin=self.offline,
+            plan=self.plan,
+            expected=self.expected,
+        )

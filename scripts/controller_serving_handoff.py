@@ -1,5 +1,6 @@
 """Replace the disposable training cluster, preserving the authoritative host SQL."""
 
+import inspect
 import os
 import time
 from pathlib import Path
@@ -132,7 +133,27 @@ def owned_node(state):
     return {"container": node["Id"], "namespace": marker["namespace_uid"], "volumes": volumes}
 
 
-def replace(root, state, *, demo_pin, proposal_pin, keys_pin):
+def _validate_hooks(delete, bootstrap):
+    if delete is None and bootstrap is None:
+        return
+    for hook in (delete, bootstrap):
+        # A deferred call would return without performing the lifecycle operation.
+        if not callable(hook) or any(
+            inspect.iscoroutinefunction(target)
+            or inspect.isgeneratorfunction(target)
+            or inspect.isasyncgenfunction(target)
+            for target in (hook, type(hook).__call__)
+        ):
+            raise Rejected("serving_handoff_hooks")
+        try:
+            inspect.signature(hook).bind()
+        except (TypeError, ValueError):
+            raise Rejected("serving_handoff_hooks") from None
+
+
+def replace(root, state, *, demo_pin, proposal_pin, keys_pin, delete=None, bootstrap=None):
+    """Only a trusted in-process coordinator may supply the two synchronous hooks."""
+    _validate_hooks(delete, bootstrap)
     hosted()
     if (
         state != (root / ".runtime").resolve()
@@ -189,10 +210,21 @@ def replace(root, state, *, demo_pin, proposal_pin, keys_pin):
         raise Rejected("serving_handoff_training_node_changed")
     cleanup_config = retired / "teardown-kubeconfig"
     atomic_write(cleanup_config, bounded_read(state / "kubeconfig"))
-    command(
-        ["kind", "delete", "cluster", "--name", cluster.NAME, "--kubeconfig", str(cleanup_config)],
-        timeout=120,
-    )
+    if delete is None:
+        command(
+            [
+                "kind",
+                "delete",
+                "cluster",
+                "--name",
+                cluster.NAME,
+                "--kubeconfig",
+                str(cleanup_config),
+            ],
+            timeout=120,
+        )
+    else:
+        delete()
     if (
         cluster.NAME in command(["kind", "get", "clusters"]).splitlines()
         or old["container"] in command(["docker", "ps", "-aq", "--no-trunc"]).splitlines()
@@ -202,7 +234,10 @@ def replace(root, state, *, demo_pin, proposal_pin, keys_pin):
         raise Rejected("serving_handoff_training_node_survived")
     for path in markers:
         path.rename(retired / path.name)
-    cluster.bootstrap(state)
+    if bootstrap is None:
+        cluster.bootstrap(state)
+    else:
+        bootstrap()
     kube_storage.bootstrap(state)
     new = owned_node(state)
     fresh = kube_storage.validate(state)

@@ -7,6 +7,7 @@ prepare reads the original signed proposal from SQL; it cannot run after stop.
 Never renew the proposal or reuse mutable M23 authorities for M11/M12.
 """
 
+import inspect
 import os
 import sys
 from contextlib import contextmanager
@@ -175,7 +176,21 @@ def capture(root, state, stage, env):
     return dict(sha256=pin, delivery=digest(canonical(record) + b"\n"))
 
 
-def transition(root, state, env):
+def transition(root, state, env, *, delete=None, bootstrap=None):
+    # The campaign calls both trusted hooks synchronously. Check both before teardown.
+    if delete is not None or bootstrap is not None:
+        for hook in (delete, bootstrap):
+            require(callable(hook))
+            require(
+                not inspect.iscoroutinefunction(hook)
+                and not inspect.isgeneratorfunction(hook)
+                and not inspect.isasyncgenfunction(hook)
+            )
+            try:
+                inspect.signature(hook).bind()
+            except (TypeError, ValueError):
+                raise Rejected("M23_delivery_binding") from None
+
     chain(root, state, env)
     original = inputs(state, env)
     retired = safe_child(state, "M23-retired-serving")
@@ -185,7 +200,12 @@ def transition(root, state, env):
         name: digest(bounded_read(safe_child(state, "kubernetes-security/" + name)))
         for name in OWNER_FILES
     }
-    packet = serving_campaign.transition(state, retired, env["M23_SQL_SHA256"])
+    if delete is None:
+        packet = serving_campaign.transition(state, retired, env["M23_SQL_SHA256"])
+    else:
+        packet = serving_campaign.transition(
+            state, retired, env["M23_SQL_SHA256"], delete=delete, bootstrap=bootstrap
+        )
     for name, pin in owner_files.items():
         read_pinned(safe_child(retired, "kubernetes-security/" + name), pin)
     same(inputs(state, env), original)

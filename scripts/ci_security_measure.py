@@ -1,0 +1,116 @@
+"""Collect the original M23 stages after the coordinator's serving handoff."""
+
+import os
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from mlsecops import final_evidence as final
+from mlsecops.contracts import Rejected, canonical, decode, require_fields, safe_child
+from scripts import ci_campaign_producer as producer
+from scripts import ci_candidate_transfer as bridge
+from scripts import ci_inventory_measure as inventory
+from scripts import ci_security_clusters as clusters
+from scripts import m23_delivery as delivery
+from scripts.ci_campaign_guard import isolated_environment
+
+PROPOSAL = producer.transfer.delivery.PROPOSAL
+CLAIM = "ci-security-measure-claim"
+TRANSITION = "evidence/M23-delivery-transition.json"
+
+
+def _claim(state):
+    paths = [
+        safe_child(state, TRANSITION),
+        safe_child(state, "M23-retired-serving"),
+        safe_child(state, "evidence/M23.json"),
+    ]
+    for stage in delivery.STAGES:
+        paths.extend((delivery.path(state, stage), delivery.security_gate.stage_path(state, stage)))
+    final.need(not any(path.exists() for path in paths), "security-repeat")
+    # A failed native stage can already have altered the mutable serving authorities.
+    try:
+        safe_child(state, CLAIM).mkdir(mode=0o700)
+    except FileExistsError:
+        raise Rejected("security-repeat") from None
+
+
+def _fresh(root, state, owner):
+    final.same(owner["run_owner"], producer.run_owner(), "security-attempt")
+    final.same(owner["expected"]["source_revision"], os.environ["GITHUB_SHA"], "security-revision")
+    final.need(Path(os.environ["GITHUB_WORKSPACE"]).resolve() == root.resolve(), "security-root")
+    values, _ = bridge._fresh(root, state, owner)
+    return values
+
+
+def _original(state, owner, values):
+    # Reuse M19's controller, SQL container and workspace checks. Discard its M19
+    # environment, in particular the canonical key digest. M23 pins the raw file.
+    with isolated_environment():
+        os.environ.pop("GITHUB_OUTPUT", None)
+        pins, _, _ = inventory._original(state, owner)
+    files = owner["freeze"] | {"storage.json": pins["sql"]}
+    env = {key: files[name] for key, name in delivery.FILES.items()}
+    env["M23_WORKSPACE_SHA256"] = pins["workspace"]
+    os.environ.update(env)
+    original = delivery.inputs(state, os.environ)
+    expected = owner["expected"].copy()
+    expected["release_subject"] = expected.pop("subject_sha256")
+    expected.update(files=files, policy_digest=values["policy"])
+    final.same(original, expected, "security-original")
+    inventory._unchanged(state, owner["freeze"], pins)
+    return pins, env, original
+
+
+def measure(root, *, owner):
+    """Capture on live source SQL, then retire M23 authorities via the existing transition."""
+    producer.hosted()
+    final.need(not any(k.startswith("M23_") for k in os.environ), "security-inherited")
+    owner = decode(canonical(owner))
+    state = safe_child(root, ".runtime")
+    with (
+        isolated_environment(),
+        open(os.devnull, "w", encoding="utf-8") as sink,
+        redirect_stdout(sink),
+        redirect_stderr(sink),
+    ):
+        os.environ.pop("GITHUB_OUTPUT", None)
+        values = _fresh(root, state, owner)
+        pins, env, original = _original(state, owner, values)
+        _claim(state)
+
+        def recheck(count):
+            final.need("GITHUB_OUTPUT" not in os.environ, "security-output")
+            final.same(
+                {k: v for k, v in os.environ.items() if k.startswith("M23_")},
+                env,
+                "security-environment",
+            )
+            _fresh(root, state, owner)
+            inventory._unchanged(state, owner["freeze"], pins)
+            # The existing reader also reopens the raw stage files and checks ordering.
+            delivery.chain(root, state, os.environ, count)
+
+        for count, stage in enumerate(delivery.STAGES, 1):
+            result = delivery.capture(root, state, stage, os.environ)
+            require_fields(result, ("sha256", "delivery"))
+            for name, field in ((stage, "sha256"), (stage + "_delivery", "delivery")):
+                pins[name] = delivery.schema.hexadecimal(result[field])
+                key = "M23_" + name.upper() + "_SHA256"
+                env[key] = pins[name]
+                os.environ[key] = pins[name]
+            recheck(count)
+
+        outage = delivery.pinned(delivery.security_gate.stage_path(state, "outage"), pins["outage"])
+        final.same(
+            outage["binding"]["proposal_sha256"],
+            owner["freeze"][PROPOSAL],
+            "security-outage-proposal",
+        )
+        delete, bootstrap = clusters.hooks(root, 2)
+        result = delivery.transition(root, state, os.environ, delete=delete, bootstrap=bootstrap)
+        require_fields(result, ("sha256",))
+        pins["transition"] = delivery.schema.hexadecimal(result["sha256"])
+        recheck(len(delivery.STAGES))
+        record = delivery.pinned(safe_child(state, TRANSITION), pins["transition"])
+        delivery.validate_transition(record, original, env)
+        return pins
