@@ -1,7 +1,7 @@
 name: M18 offline evidence contracts
 on:
   push:
-    branches: [qualify/r1-m22-retention]
+    branches: [qualify/r1-m22-retention, qualify/r1-acceptance]
     paths:
       - 'scripts/m18*.py'
       - 'scripts/final_evidence_qualification.py'
@@ -34,11 +34,25 @@ jobs:
           uv run --locked python scripts/check_docs.py
           uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
           uv run --locked python -B -W error -m scripts.m18_criteria inventory
+      - name: Refuse missing private owner inputs on a clean checkout
+        run: |
+          uv run --locked python -B -W error - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          result = subprocess.run([sys.executable, "-B", "-W", "error", "-m", "scripts.m18_owner_plan", "verify"],
+                                  capture_output=True, check=False)
+          if (result.returncode != 2 or result.stderr or
+              json.loads(result.stdout) != dict(status="inconclusive", reason="missing-input",
+                                                scope="M18-plan-only", release_ready=False) or
+              Path(".runtime/evidence/M18-plan.json").exists()):
+              raise SystemExit("Unapproved M18 plan must be unavailable")
+          print("missing_owner_plan=refused")
+          PY
       - name: Check frozen evidence in a clean process
         run: uv run --locked python -B -W error -m unittest scripts.final_evidence_qualification
       - name: Exercise synthetic archives with no reviewer authority or live infrastructure
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_owner_plan,scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_owner_plan_qualification scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/isolation.coverage" -o "$RUNNER_TEMP/isolation-coverage.json"
           uv run --locked python - <<'PY'
           import json, os
@@ -46,6 +60,7 @@ jobs:
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "isolation-coverage.json").read_text())["files"]
           modules = [f"scripts/m18_{name}_retention.py" for name in ("review", "isolation", "combined", "decision", "intake")]
           modules.append("scripts/controller_intake.py")
+          modules.append("scripts/m18_owner_plan.py")
           if set(files) != set(modules):
               raise SystemExit("M18 coverage inventory mismatch")
           for module in modules:
