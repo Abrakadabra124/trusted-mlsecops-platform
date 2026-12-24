@@ -408,6 +408,61 @@ class DriverTests(unittest.TestCase):
         self.assertFalse((self.root / "public-output").exists())
         return result
 
+    def test_recovery_mode_pins_before_consumer_and_joins_after_export_replay(self):
+        proof = {"M16": {"report": "6" * 64}, "M17": {"report": "7" * 64}}
+
+        def capture(root, producer, owner, progress):
+            self.assertEqual((root, producer, owner), (self.root, self.producer, self.owner))
+            self.assertIn("seal_validation", self.events)
+            self.assertNotIn("materialize", self.events)
+            self.event("recovery")
+            return proof
+
+        def join(root, producer, owner, pins, destination, index, arguments, replay):
+            self.assertEqual(self.events[-1], "replay")
+            self.assertEqual(
+                (root, producer, owner, pins), (self.root, self.producer, self.owner, proof)
+            )
+            self.assertEqual((index, arguments), ("9" * 64, self.retention_args))
+            self.assertFalse(replay["release_ready"])
+            self.event("joint")
+            return {"M16": 8, "M17": 10, "original_reports": 8}
+
+        with (
+            patch.object(self.m.recovery_campaign, "capture", capture),
+            patch.object(self.m.recovery_campaign, "join", join),
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(self.m.main(["with-recovery"]), 0)
+        result = decode(out.getvalue().encode())
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 1))
+        self.assertEqual(
+            result["recovery"],
+            dict(M16=8, M17=10, same_candidate=True, original_reports=8, release_ready=False),
+        )
+        self.assertEqual(self.events.count("proposal"), 1)
+        self.assertEqual(self.events.count("joint"), 1)
+        self.assertNotIn("PRIVATE", out.getvalue())
+
+    def test_recovery_refusal_never_opens_consumer_or_claims_a_joint_result(self):
+        with patch.object(self.m.recovery_campaign, "capture", side_effect=Rejected("private")):
+            result = self.m.execute(self.root, with_recovery=True)
+        self.assertEqual(result["status"], "fail")
+        self.assertNotIn("recovery", result)
+        self.assertNotIn("materialize", self.events)
+        self.assertIn("producer_stop", self.events)
+
+    def test_no_joint_success_if_recovery_is_missing_after_consumer_exit(self):
+        with (
+            patch.object(self.m.recovery_campaign, "capture", return_value={}),
+            patch.object(self.m.recovery_campaign, "join", side_effect=Rejected("missing")),
+        ):
+            result = self.m.execute(self.root, with_recovery=True)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "joint_replay"))
+        self.assertIn("replay", self.events)
+        self.assertNotIn("recovery", result)
+
     def test_gate_failure_stops_same_pipeline_and_preserves_stage_during_cleanup(self):
         self.gate_change = dict(status="pass", exit_code=1)
         result = self.execute()

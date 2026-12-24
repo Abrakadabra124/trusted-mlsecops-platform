@@ -1,0 +1,232 @@
+"""Closed-boundary tests for joining the live producer to the archived serving measurements."""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from mlsecops import final_evidence as final
+from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest
+from scripts import ci_recovery_campaign as joint
+from scripts.ci_producer_cluster_qualification import OWNER, SOURCE
+
+
+class Campaign(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.state = self.root / ".runtime"
+        self.source = self.state / "ci-serving-native/retained"
+        self.source.mkdir(parents=True)
+        self.events = []
+        self.progress = {}
+        self.fault = None
+        self.freeze = {
+            joint.recovery.KEYS: joint.producer.put(
+                self.state, joint.recovery.KEYS, {"mock": "registry"}
+            ),
+            joint.recovery.PROPOSAL: "1" * 64,
+            joint.recovery.DEMO: "2" * 64,
+        }
+        self.expected = SOURCE | {"proposal_reference": "9" * 64}
+        self.owner = dict(
+            freeze=self.freeze, freeze_pin="3" * 64, expected=self.expected, run_owner=OWNER
+        )
+        self.enterContext(
+            patch.dict(os.environ, {"T19_PRIMARY_SHA256": "stale", "M17_PRIMARY_SHA256": "stale"})
+        )
+        self.before = dict(os.environ)
+        self.enterContext(patch("subprocess.Popen", side_effect=AssertionError("not hosted")))
+        self.enterContext(patch("socket.socket", side_effect=AssertionError("network forbidden")))
+        self.enterContext(patch.object(joint.restore, "hosted"))
+        self.run_owner = self.enterContext(
+            patch.object(joint.producer, "run_owner", return_value=OWNER)
+        )
+        self.enterContext(patch.object(joint.bridge, "_fresh", return_value=(SOURCE, 123)))
+        self.enterContext(
+            patch.object(joint.rollout, "traffic", side_effect=lambda *a: self.step("traffic"))
+        )
+        self.enterContext(
+            patch.object(
+                joint.rollout, "controlled_rollback", side_effect=lambda *a: self.step("rollback")
+            )
+        )
+        self.enterContext(
+            patch.object(joint.restore, "capture", side_effect=lambda *a: self.step("restore"))
+        )
+        self.enterContext(
+            patch.object(joint.restore, "stop", side_effect=lambda state: self.step("stop"))
+        )
+        self.enterContext(patch.object(joint.acceptance, "report", side_effect=self.report))
+        for gate, reader in joint.READERS.items():
+            self.enterContext(patch.object(reader, "capture", side_effect=self.retain))
+            self.enterContext(patch.object(reader, "replay", side_effect=self.replay))
+
+    def step(self, key):
+        self.events.append(key)
+        if self.fault == key:
+            raise Rejected("PRIVATE")
+        if key == "traffic":
+            self.assertEqual(os.environ["T19_PROPOSAL_SHA256"], self.freeze[joint.canary.PROPOSAL])
+            self.assertNotIn("T19_PRIMARY_SHA256", os.environ)
+            self.assertNotIn("M17_PRIMARY_SHA256", os.environ)
+        if key == "rollback":
+            self.assertEqual(
+                os.environ["T19_PRIMARY_SHA256"],
+                digest(bounded_read(self.state / joint.rollout.PACKET)),
+            )
+        if key == "restore":
+            self.assertEqual(os.environ["M17_KEYS_SHA256"], digest(canonical({"mock": "registry"})))
+            self.assertEqual(os.environ["M17_DEMO_SHA256"], self.freeze[joint.recovery.DEMO])
+        return {"packet": key}
+
+    def report(self, gate, profile, root, state):
+        self.assertIn("stop", self.events)
+        self.assertEqual((profile, root, state), ("local-cpu", self.root, self.state))
+        self.events.append(gate)
+        for env, name in (
+            ("T19_ROLLBACK_SHA256", joint.rollout.ROLLBACK_PACKET),
+            ("M17_PRIMARY_SHA256", joint.restore.PACKET),
+        ):
+            self.assertEqual(os.environ[env], digest(bounded_read(state / name)))
+        count = {"M16": 8, "M17": 10}[gate]
+        return dict(
+            gate=gate,
+            status="inconclusive" if self.fault == gate else "pass",
+            release_ready=False,
+            exit_code=0,
+            cases=[{}] * count,
+            metrics={"checks": count},
+        )
+
+    def retain(self, root, state, *, pins, values, freeze, run_owner):
+        self.assertEqual((values, freeze, run_owner), (SOURCE, self.freeze, OWNER))
+        gate = self.events[-1]
+        reader = joint.READERS[gate]
+        self.assertEqual(set(pins), set(reader.FIELDS))
+        raw = bounded_read(state / reader.REPORT)
+        self.assertEqual(final.retain(state / reader.STORE, raw), pins["report"])
+        return {gate: pins["report"]}
+
+    def replay(self, root, archive, *, pins, values, freeze, run_owner):
+        gate = "M16" if archive.name == joint.canary.STORE else "M17"
+        self.assertEqual(archive, self.state / joint.READERS[gate].STORE)
+        self.assertEqual((values, freeze, run_owner), (SOURCE, self.freeze, OWNER))
+        self.step("replay-" + gate)
+        return {gate: pins["report"]}
+
+    def capture(self):
+        try:
+            return joint.capture(self.root, self.state, self.owner, self.progress)
+        finally:
+            self.assertEqual(dict(os.environ), self.before)
+
+    def join(self, pins, *, source=None, owner=None):
+        reports = {g: digest(g.encode()) for g in joint.combined.campaign.GATES}
+        privacy = final.retain(self.source, b"privacy")
+        monitor = final.retain(self.source, b"monitor")
+        arguments = dict(
+            **(owner or self.owner), report_pins=reports, admission_pins={"M13": privacy}
+        )
+        receipt = dict(
+            **self.expected, source_files=self.freeze, reports=reports, release_ready=False
+        )
+        trio = dict(
+            scope=joint.combined.primary.SCOPE,
+            source_revision=SOURCE["source_revision"],
+            proposal_reference=self.expected["proposal_reference"],
+            release_ready=False,
+            reports={g: reports[g] for g in joint.combined.primary.GATES},
+            retained={"M13": privacy, "M15": monitor},
+        )
+        with (
+            patch.object(joint.combined, "_frozen_values", return_value=(SOURCE, {})) as fresh,
+            patch.object(final, "clean"),
+        ):
+            result = joint.join(
+                self.root,
+                self.state,
+                self.owner,
+                pins,
+                source or self.source,
+                "4" * 64,
+                arguments,
+                dict(receipt=receipt, replay=trio),
+            )
+            fresh.assert_called_once_with(self.root, self.source, arguments)
+            return result
+
+    def test_hosted_job_runs_locked_original_and_both_cleanup_steps_without_secrets(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/serving-consumer.yml"
+        source = workflow.read_text(encoding="utf-8")
+        self.assertEqual(source.count("-m scripts.ci_serving_native with-recovery"), 1)
+        order = [
+            "id: evaluated",
+            "id: stop_producer_cluster",
+            "id: consumer_native",
+            "-m scripts.ci_serving_native with-recovery",
+            "id: stop_sql",
+            "stop(state)",
+            "offline_pin(state)",
+            "id: consumer_cleanup",
+            "-m scripts.ci_serving_native cleanup",
+        ]
+        positions = [source.index(s) for s in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("steps.stop_producer_cluster.outcome == 'success'", source)
+        self.assertIn("if: always() && steps.sql.outcome != 'skipped'", source)
+        self.assertIn("if: always() && steps.consumer_native.outcome != 'skipped'", source)
+        self.assertIn("scripts.ci_recovery_campaign_qualification", source)
+        for item in ("secrets.", "upload-artifact", "continue-on-error", "self-hosted"):
+            self.assertNotIn(item, source)
+
+    def test_same_frozen_owner_eight_original_reports_and_no_release(self):
+        pins = self.capture()
+        self.assertEqual(self.join(pins), dict(M16=8, M17=10, original_reports=8))
+        self.assertEqual(
+            self.events,
+            ["traffic", "rollback", "restore", "stop", "M16", "M17", "replay-M16", "replay-M17"],
+        )
+        receipt = decode(bounded_read(self.state / joint.RECEIPT))
+        self.assertEqual(receipt["status"], "inconclusive")
+        self.assertFalse(receipt["release_ready"])
+        self.assertEqual(
+            set(receipt["reports"]), {"M02", "M03", "M07", "M13", "M14", "M15", "M16", "M17"}
+        )
+        self.assertEqual(receipt["canary_pins"], pins["M16"])
+        self.assertEqual(receipt["recovery_pins"], pins["M17"])
+
+    def test_abort_at_capture_or_stop_blocks_the_live_reports(self):
+        for step in ("traffic", "rollback", "restore", "stop"):
+            self.events.clear()
+            self.fault = step
+            with self.assertRaises(Rejected):
+                self.capture()
+            self.assertEqual(self.events[-1], "stop")
+            self.assertNotIn("M16", self.events)
+            self.assertEqual(self.progress["stage"], "restore_cleanup" if step == "stop" else step)
+
+    def test_foreign_attempt_and_inconclusive_gate_never_yield_a_receipt(self):
+        self.run_owner.return_value = OWNER | {"run_attempt": 3}
+        with self.assertRaises(Rejected):
+            self.capture()
+        self.assertEqual(self.events, [])
+        self.run_owner.return_value = OWNER
+        self.fault = "M16"
+        with self.assertRaises(Rejected):
+            self.capture()
+        self.assertNotIn("M17", self.events)
+        self.assertFalse((self.state / joint.RECEIPT).exists())
+
+    def test_reject_mixed_or_partial_archives_and_failed_post_cleanup_replay(self):
+        pins = self.capture()
+        for options in (
+            dict(owner=self.owner | {"freeze_pin": "5" * 64}),
+            dict(source=self.state / joint.canary.STORE),
+            {},
+        ):
+            self.fault = "replay-M17"
+            with self.assertRaises(Rejected):
+                self.join(pins, **options)
+        self.assertEqual(self.events.count("replay-M16"), 1)
+        self.assertFalse((self.state / joint.RECEIPT).exists())

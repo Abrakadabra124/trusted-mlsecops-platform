@@ -23,6 +23,7 @@ from scripts import ci_campaign_producer as campaign
 from scripts import ci_candidate_transfer as bridge
 from scripts import ci_consumer_native as driver
 from scripts import ci_producer_cluster as producer_cluster
+from scripts import ci_recovery_campaign as recovery_campaign
 from scripts import ci_serving_recovery as lifecycle
 from scripts import ci_serving_retention as exporter
 from scripts import ci_upstream_transfer as upstream
@@ -63,6 +64,7 @@ STAGES = (
     "proposal",
     "freeze",
     "seal",
+    *recovery_campaign.STAGES,
     "producer_offline",
     "materialize",
     "upstream",
@@ -266,7 +268,7 @@ def consumer(
     return destination, result["index_pin"], arguments
 
 
-def run(root, producer, progress):
+def run(root, producer, progress, *, with_recovery=False):
     driver.hosted()
     original, run_owner = driver.source(root, driver.IMAGE), driver.run_owner()
     lifecycle.binding(run_owner, original)
@@ -281,6 +283,8 @@ def run(root, producer, progress):
         key = secrets.token_bytes(32)
         progress["stage"] = "seal"
         reports, sealed = campaign.seal_serving(root, producer, owner, key)
+        if with_recovery:
+            recovery_pins = recovery_campaign.capture(root, producer, owner, progress)
         progress["stage"] = "producer_offline"
         m17_recovery_native.stop_owned(producer)
         offline = shared_serving_receipt.offline_pin(producer)
@@ -333,6 +337,11 @@ def run(root, producer, progress):
         progress["stage"] = "replay"
         replay = exporter.replay(root, destination, index_pin=index_pin, **arguments)
         need(replay["release_ready"] is False)
+        if with_recovery:
+            progress["stage"] = "joint_replay"
+            progress["recovery"] = recovery_campaign.join(
+                root, producer, owner, recovery_pins, destination, index_pin, arguments, replay
+            )
         need(driver.source(root, driver.IMAGE) == original)
         need(shared_serving_receipt.offline_pin(producer) == offline)
     except BaseException as primary:
@@ -353,7 +362,7 @@ def run(root, producer, progress):
 
 
 def projection(progress, passed):
-    return dict(
+    result = dict(
         status="pass" if passed else "fail",
         stage=progress["stage"] if progress["stage"] in STAGES else "preflight",
         gate_counts={
@@ -364,9 +373,19 @@ def projection(progress, passed):
             required=4, verified=sum(progress["cleanup"].get(g) is True for g in (*GATES, "SQL"))
         ),
     )
+    if passed and "recovery" in progress:
+        counts = progress["recovery"]
+        result["recovery"] = dict(
+            M16=counts["M16"],
+            M17=counts["M17"],
+            original_reports=counts["original_reports"],
+            same_candidate=True,
+            release_ready=False,
+        )
+    return result
 
 
-def execute(root, *, cleanup=False):
+def execute(root, *, cleanup=False, with_recovery=False):
     producer = root / ".runtime"
     progress = dict(stage="preflight", gate_counts={}, cleanup={})
     passed = False
@@ -383,7 +402,7 @@ def execute(root, *, cleanup=False):
                     recover(producer, original, run_owner, progress)
                     offline_check(producer, original, run_owner)
                 else:
-                    run(root, producer, progress)
+                    run(root, producer, progress, with_recovery=with_recovery)
                 progress["stage"] = "output"
             except BaseException:
                 traceback.print_exc()
@@ -397,10 +416,14 @@ def execute(root, *, cleanup=False):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    if args not in ([], ["cleanup"]):
+    if args not in ([], ["cleanup"], ["with-recovery"]):
         result = projection(dict(stage="arguments", gate_counts={}, cleanup={}), False)
     else:
-        result = execute(Path(__file__).resolve().parents[1], cleanup=bool(args))
+        result = execute(
+            Path(__file__).resolve().parents[1],
+            cleanup=args == ["cleanup"],
+            with_recovery=args == ["with-recovery"],
+        )
     print(canonical(result).decode())
     return int(result["status"] != "pass")
 

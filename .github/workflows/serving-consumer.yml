@@ -1,7 +1,7 @@
-name: Original candidate serving trio consumer qualification
+name: Original candidate M13 through M17 with verified recovery
 on:
   push:
-    branches: [qualify/original-serving-consumer-native]
+    branches: [qualify/original-serving-consumer-native, qualify/r1-m16-originals]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,13 +28,14 @@ jobs:
           uv run --locked ruff format --check .
           uv run --locked python scripts/check_docs.py
           uv run --locked python -B -W error -m unittest scripts.data_source_lock_qualification scripts.ci_candidate_transfer_qualification scripts.ci_validation_transfer_qualification scripts.consumer_candidate_state_qualification scripts.ci_upstream_transfer_qualification scripts.consumer_candidate_storage_qualification scripts.consumer_validation_storage_qualification
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/serving-consumer.coverage" --source=scripts.ci_serving_native,scripts.ci_serving_job,scripts.ci_serving_recovery,scripts.ci_serving_retention,scripts.serving_campaign -m unittest scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification scripts.ci_serving_recovery_qualification scripts.ci_serving_retention_qualification scripts.serving_campaign_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/serving-consumer.coverage" --source=scripts.ci_recovery_campaign,scripts.ci_serving_native,scripts.ci_serving_job,scripts.ci_serving_recovery,scripts.ci_serving_retention,scripts.serving_campaign -m unittest scripts.ci_recovery_campaign_qualification scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification scripts.ci_serving_recovery_qualification scripts.ci_serving_retention_qualification scripts.serving_campaign_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/serving-consumer.coverage" -o "$RUNNER_TEMP/serving-consumer-coverage.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ['RUNNER_TEMP']) / 'serving-consumer-coverage.json').read_bytes())['files']
           expected = {
+              'scripts/ci_recovery_campaign.py',
               'scripts/ci_serving_native.py',
               'scripts/ci_serving_job.py',
               'scripts/ci_serving_recovery.py',
@@ -134,10 +135,10 @@ jobs:
         id: stop_producer_cluster
         if: always() && steps.cluster.outcome != 'skipped'
         run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/producer-cluster-outputs.private" uv run --locked python -B -W error -m scripts.ci_producer_cluster cleanup
-      - name: Verify original candidate in a new owned SQL and full M13 M14 M15
+      - name: Verify M16 M17 on the producer and M13 M14 M15 on the same sealed candidate
         id: consumer_native
         if: ${{ success() && steps.evaluated.outcome == 'success' && steps.stop_producer_cluster.outcome == 'success' }}
-        run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/consumer-outputs.private" uv run --locked python -B -W error -m scripts.ci_serving_native
+        run: GITHUB_OUTPUT="$GITHUB_WORKSPACE/.runtime/evidence/consumer-outputs.private" uv run --locked python -B -W error -m scripts.ci_serving_native with-recovery
       - name: Stop and verify owned storage
         id: stop_sql
         if: always() && steps.sql.outcome != 'skipped'
@@ -145,12 +146,12 @@ jobs:
           test -f .runtime/storage.json
           uv run --locked python - <<'PY' > .runtime/evidence/producer-stop-cli.log 2>&1
           from pathlib import Path
-          from scripts.m17_recovery_native import stop_owned
+          from scripts.m17_recovery_native import stop
           from scripts.shared_serving_receipt import offline_pin
           from scripts.ci_consumer_native import private_output
           state = Path('.runtime').resolve()
           with private_output(state, 'producer-stop'):
-              stop_owned(state)
+              stop(state)
               offline_pin(state)
           print('producer_sql=stopped_verified')
           PY

@@ -19,6 +19,54 @@ and M15 (188) on one candidate. The five-module preflight covered 785/785
 statements and 96/96 branches. Check both the main result and the separate
 cleanup result against the [recorded sequence](../evidence/r1-2026-12-24.md).
 
+## Проверка M13-M17 на одной модели
+
+В [совместном задании](../../.github/workflows/serving-consumer.yml) оператор
+использует `with-recovery`. Обычная команда без аргументов сохраняет отдельную
+проверку M13, M14 и M15. Оба варианта требуют одноразовый GitHub-hosted runner.
+Проверка не требует секретов приватного хранилища и не публикует архивы.
+
+1. Убедиться, что прошли проверки исходных данных и оценки, а исходный
+   кластер удалён по подтверждённым идентификаторам. Не запускать второй
+   процесс для уже зарезервированного предложения.
+2. Драйвер закрепляет предложение и формирует закрытые пакеты кандидата,
+   исходных отчётов и проверочной выборки. [Сценарий восстановления](../../scripts/ci_recovery_campaign.py)
+   на этом же источнике выполняет [M16](m18-canary-primary.md) и
+   [M17](m18-recovery-primary.md). Используется одна попытка и один набор
+   контрольных сумм. Если проверка источника или срока не проходит, нельзя
+   создавать заменяющее предложение в этой попытке.
+3. Драйвер проверяет остановку обоих хранилищ перед выдачей порта 15440
+   новому потребителю. После остановки обязательны штатные отчёты M16 и M17
+   и два отдельных архива первичных данных.
+4. В новом хранилище потребитель открывает ранее подготовленные пакеты,
+   проверяет M13, M14 и M15. До каждого этапа требуется запас не менее
+   600 секунд. Весь срок предложения сохраняется равным 1 800 секундам.
+5. После очистки и удаления временной копии проверить все три архива.
+   Общий источник определяется по подписанным материалам архива обслуживания.
+   Оба остальных архива обязаны пройти повторную проверку с этим источником,
+   номером попытки и исходными контрольными суммами. Файл
+   `.runtime/ci-serving-native/recovery-private.json` связывает M02, M03,
+   M07 и M13-M17. Его статус остаётся `inconclusive` до полной приёмки M18.
+
+Команда для подготовленного runner в закрытом контексте задания
+
+```console
+uv run --locked python -B -W error -m scripts.ci_serving_native with-recovery
+```
+
+После успешного запуска проверить `stage=complete`, очистку потребителя
+4/4 и отдельные шаги остановки и повторной проверки. Только первый результат
+основного запуска содержит `recovery.same_candidate=true`,
+`recovery.original_reports=8`, `M16=8`, `M17=10` и `release_ready=false`.
+Нулевые счётчики отдельной команды очистки не заменяют основной результат.
+
+| Этап отказа | Действие оператора |
+| --- | --- |
+| `traffic`, `rollback`, `restore` | Проверить этап исходного сценария M16 или M17. Дождаться остановки хранилищ. Сохранить отказ, без выдачи допуска потребителю. |
+| `restore_cleanup` | По маркерам владельца подтвердить остановку цели и источника. Не останавливать процессы по одному номеру порта. При неясной принадлежности передать инцидент владельцу. |
+| `M13`, `M14`, `M15` | Сверить запас времени и последнюю подтверждённую фазу. При истечении времени не менять часы и срок. Зафиксировать последнюю успешную проверку и результат очистки. |
+| `joint_replay` | Сверить исходную попытку, подписанное предложение и полноту всех трёх архивов. Не заменять отсутствующий файл объектом из другого запуска. Сохранить отказ и идентификатор задания. |
+
 ## Local implementation plan
 
 1. Write orchestration negatives first: authority/pin forwarding, foreign inputs,
@@ -148,7 +196,7 @@ qualification fixtures only, not infrastructure. The combined preflight order is
 
 ```powershell
 uv sync --locked --no-build --python 3.12.15
-uv run --locked python -B -W error -m unittest scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification scripts.ci_serving_recovery_qualification scripts.ci_serving_retention_qualification scripts.serving_campaign_qualification
+uv run --locked python -B -W error -m unittest scripts.ci_recovery_campaign_qualification scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification scripts.ci_serving_recovery_qualification scripts.ci_serving_retention_qualification scripts.serving_campaign_qualification
 ```
 
 The driver suite uses strict boundary fixtures, real file I/O, original driver
