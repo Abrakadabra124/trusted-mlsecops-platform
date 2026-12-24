@@ -73,16 +73,26 @@ jobs:
               Path(".runtime/evidence/M18-index.json").exists()):
               raise SystemExit("An external owner pin is mandatory for index installation")
           print("missing_owner_index=refused")
+          result = subprocess.run([sys.executable, "-B", "-W", "error", "-m", "scripts.m18_owner_draft", "assemble"],
+                                  capture_output=True, check=False)
+          if (result.returncode != 2 or result.stderr or
+              json.loads(result.stdout) != dict(status="inconclusive", reason="missing-input",
+                                                scope="M18-draft-only", release_ready=False,
+                                                production_authorized=False) or
+              Path(".runtime/m18-combined-drafts").exists()):
+              raise SystemExit("A missing join must not create a draft")
+          print("missing_owner_draft=refused")
           PY
       - name: Check frozen evidence and private index preparation in a clean process
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/owner.coverage" --source=mlsecops.final_evidence,scripts.m18_index_inputs,scripts.m18_owner_index -m unittest scripts.final_evidence_qualification scripts.m18_index_inputs_qualification scripts.m18_owner_index_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/owner.coverage" --source=mlsecops.final_evidence,scripts.m18_index_inputs,scripts.m18_owner_index,scripts.m18_join_inputs,scripts.m18_owner_draft -m unittest scripts.final_evidence_qualification scripts.m18_index_inputs_qualification scripts.m18_owner_index_qualification scripts.m18_join_inputs_qualification scripts.m18_owner_draft_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/owner.coverage" -o "$RUNNER_TEMP/owner.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "owner.json").read_bytes())["files"]
-          if set(files) != {"mlsecops/final_evidence.py", "scripts/m18_index_inputs.py", "scripts/m18_owner_index.py"}:
+          if set(files) != {"mlsecops/final_evidence.py", "scripts/m18_index_inputs.py", "scripts/m18_owner_index.py",
+                            "scripts/m18_join_inputs.py", "scripts/m18_owner_draft.py"}:
               raise SystemExit("Unexpected index preparation modules")
           for name, item in files.items():
               stats = item["summary"]

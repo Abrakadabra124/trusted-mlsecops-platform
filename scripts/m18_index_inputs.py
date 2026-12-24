@@ -56,12 +56,10 @@ def _header(state, draft):
     return header
 
 
-def read(state, *, draft_pin, plan_pin):
-    """Project the externally pinned draft without relying on its private receipt."""
+def _draft(store, draft_pin, plan_pin):
     object_id(draft_pin)
     object_id(plan_pin)
-    state = Path(state)
-    raw = final.blob(safe_child(state, DRAFTS), draft_pin, final.LIMIT)
+    raw = final.blob(store, draft_pin, final.LIMIT)
     draft = decode(raw)
     require_fields(
         draft,
@@ -69,19 +67,26 @@ def read(state, *, draft_pin, plan_pin):
     )
     final.need(raw == canonical(draft) + b"\n", "index-draft-format")
     final.subset(draft, dict(schema_version=1, plan=plan_pin, **PRIVATE), "index-draft-header")
-    proposal = object_id(draft["proposal_reference"])
+    object_id(draft["proposal_reference"])
     reports = draft["reports"]
     final.need(isinstance(reports, dict) and reports.keys() <= set(final.CHILDREN), "index-gates")
     for pin in reports.values():
         object_id(pin)
     if len(reports) != len(final.CHILDREN):
         raise final.Missing("index-reports-incomplete")
-    retained = _references(draft["retained"], ("M13", "M15"))
+    _references(draft["retained"], ("M13", "M15"))
+    return draft
+
+
+def read(state, *, draft_pin, plan_pin):
+    """Project the externally pinned draft without relying on its private receipt."""
+    state = Path(state)
+    draft = _draft(safe_child(state, DRAFTS), draft_pin, plan_pin)
     index = dict(
         **_header(state, draft),
         plan=plan_pin,
-        reports=reports,
-        retained=retained,
+        reports=draft["reports"],
+        retained=draft["retained"],
         governance=_governance(state),
     )
-    return index, proposal
+    return index, draft["proposal_reference"]

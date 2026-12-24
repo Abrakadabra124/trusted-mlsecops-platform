@@ -121,7 +121,9 @@ python -B -W error -m scripts.m18_criteria inventory
 сроки, хранение, ограничения и очистку публикуемых данных. Затем подписывает
 [итоговое заключение](final-evidence.md#governance).
 
-Оператор собирает в `.runtime/evidence/` объекты `M18-objects/<sha256>`
+Оператор [собирает полный черновик из раздельных архивов](m18-owner-draft.md)
+и получает от владельца подтверждённый хеш черновика. Отдельно он проверяет
+в `.runtime/evidence/` исходные объекты `M18-objects/<sha256>`
 и [готовит `M18-index.json`](m18-owner-index.md) без самой M18.
 Владелец передаёт [внешние хеши](final-evidence.md#доверие-к-pins)
 `M18_INDEX_SHA256` и `M18_PLAN_SHA256`. Черновик и диагностика по
