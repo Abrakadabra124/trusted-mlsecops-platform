@@ -142,7 +142,7 @@ qualification fixtures only, not infrastructure. The combined preflight order is
 
 ```powershell
 uv sync --locked --no-build --python 3.12.15
-uv run --locked python -B -W error -m unittest scripts.ci_serving_native_qualification scripts.ci_serving_recovery_qualification scripts.ci_serving_retention_qualification scripts.serving_campaign_qualification
+uv run --locked python -B -W error -m unittest scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification scripts.ci_serving_recovery_qualification scripts.ci_serving_retention_qualification scripts.serving_campaign_qualification
 ```
 
 The driver suite uses strict boundary fixtures, real file I/O, original driver
@@ -150,6 +150,28 @@ control flow and real private FD capture. It blocks subprocess/network entry
 points. Existing transfer/SQL-import cryptographic qualifications run separately;
 the combined suite also exercises the real lifecycle and signed retention readers.
 Fixtures patch actual imported helper objects, not only `sys.modules` aliases.
+
+## If the preflight reports low branch coverage
+
+On 24 December 2026 [attempt 51649807015](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/51649807015/job/159652682721)
+finished both suites (131 and 76 tests) and refused to start the runtime.
+The workflow measured the shared driver but omitted the cross-job receiver
+suite. A focused Windows run reproduced 26 of 28 branches for
+`ci_serving_native.py`. It missed the separate cleanup owner check and the
+stopped receiver's SQL observation.
+
+1. Identify the failing module in the preflight log. If the build step was
+   skipped there is no container from this attempt to recover.
+2. Run the combined command above from the exact revision. Include
+   `ci_serving_job_qualification` in the same coverage process as the native
+   driver. Check the five module names and both counts for each module in
+   [the workflow](../../.github/workflows/serving-consumer.yml).
+3. Keep the 95% floor for both lines and branches in every module. A focused
+   run of the two driver suites executed 44 tests and covered 28/28 native
+   branches plus 4/4 receiver branches. The hosted preflight must still pass.
+4. On failure retain the failed attempt ID and stop before provisioning. After
+   provisioning, verify both ownership-based cleanup steps even if a gate
+   fails. Never use a different run's receipts to complete the original run.
 Verified locally with Python 3.12.15: 20 driver tests passed, including 25 injected
 failure boundaries through the same pipeline. The ordered combined preflight
 passed 73 tests in 227.402 seconds. Branch-enabled coverage measured each
