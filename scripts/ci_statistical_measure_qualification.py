@@ -43,6 +43,7 @@ class StatisticalMeasure(unittest.TestCase):
                 side_effect=lambda root, gate: {gate + "-fixture"},
             )
         )
+        self.padding = b""
         self.reports = {}
         self.build_intake()
         self.save = self.enterContext(patch.object(job.producer, "put", wraps=job.producer.put))
@@ -152,6 +153,9 @@ class StatisticalMeasure(unittest.TestCase):
         native = {"campaign_id": digest(gate.encode())[:32]}
         native_path = state / f"evidence/{name}.json"
         write_json(native_path, native)
+        if self.padding:
+            with native_path.open("ab") as output:
+                output.write(self.padding)
         hashes["campaign"] = digest(
             native_path.read_bytes() if gate == "M08" else canonical(native)
         )
@@ -276,6 +280,13 @@ class StatisticalMeasure(unittest.TestCase):
         self.change("M09", lambda r: r.update(status="inconclusive", exit_code=2))
         self.reject(2)
 
+    def test_local_gate_label_survives_rejection_without_archiving_partial_results(self):
+        self.change("M09", lambda report: report.update(status="inconclusive", exit_code=2))
+        with self.assertRaisesRegex(job.GateRejected, "^M09$") as caught:
+            self.measure()
+        self.assertIsInstance(caught.exception.__cause__, job.final.Missing)
+        self.save.assert_not_called()
+
     def test_duplicate_cases_cannot_pass(self):
         self.change("M08", lambda r: r["cases"].extend(r["cases"]))
         self.reject(1)
@@ -304,6 +315,24 @@ class StatisticalMeasure(unittest.TestCase):
         self.change(
             "M09", lambda r: (self.state / "evidence/poisoning-gate.json").write_bytes(b"{}")
         )
+        self.reject(2)
+
+    def test_full_native_packets_use_the_archive_bound_on_every_read(self):
+        self.padding = b" " * job.final.LIMIT
+        self.assertEqual(set(self.measure()), {"M08", "M09"})
+        for filename in ("poisoning.json", "robustness.json"):
+            size = (self.state / "evidence" / filename).stat().st_size
+            self.assertGreater(size, job.final.LIMIT)
+            self.assertLessEqual(size, job.adversarial.BULK_LIMIT)
+
+    def test_oversize_native_fails_on_first_read(self):
+        with patch.object(job.adversarial, "BULK_LIMIT", 16):
+            self.reject(1)
+
+    def test_pair_recheck_rejects_even_whitespace_changes_to_accepted_native(self):
+        self.padding = b" " * job.final.LIMIT
+        previous = self.state / "evidence/poisoning.json"
+        self.change("M09", lambda r: previous.write_bytes(previous.read_bytes() + b" "))
         self.reject(2)
 
     def test_interrupted_pair_cannot_be_repeated(self):

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from mlsecops import final_evidence as final
+from mlsecops.contracts import Rejected, canonical
 from mlsecops.storage import object_id
 from scripts import ci_campaign_producer as producer
 from scripts import ci_decision_campaign as job
@@ -14,7 +15,7 @@ from scripts import ci_repeat_campaign as repeat
 from scripts import ci_security_campaign as security
 from scripts import ci_statistical_campaign as statistical
 from scripts import ci_tracking_cleanup as tracking
-from scripts.ci_consumer_native import private_output
+from scripts.ci_consumer_native import failure_sites, private_output
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = (
@@ -87,6 +88,27 @@ def execute(root, action):
             print("pin=" + pin, file=output)
 
 
+def _statistical_failure(error):
+    gate = "pair"
+    if type(error) is statistical.measurement.GateRejected:
+        for label in ("M08", "M09"):
+            if error.args == (label,):
+                gate = label
+        error = error.__cause__ or error
+    category = "verification"
+    if isinstance(error, final.Missing):
+        category = "unavailable"
+    elif isinstance(error, Rejected):
+        category = "rejected"
+    return dict(
+        scope="statistical-diagnostic",
+        stage=gate,
+        cause=category,
+        failure_sites=failure_sites(error),
+        release_ready=False,
+    )
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1 or args[0] not in ACTIONS:
@@ -94,9 +116,13 @@ def main(argv=None):
     action = args[0]
     try:
         execute(ROOT, action)
-    except Exception:
-        # Credentials, environment values and private paths must never reach the job log.
+    except Exception as error:
+        # Never serialize exception messages, environmental values, or private paths.
         print("decision_" + action + "=failed")
+        if action == "statistical":
+            details = _statistical_failure(error)
+            print(canonical(details).decode())
+            return 2 if details["cause"] == "unavailable" else 1
         return 1
     print("decision_" + action + "=pass")
     return 0

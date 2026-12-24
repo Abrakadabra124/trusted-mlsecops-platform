@@ -1,6 +1,7 @@
 """Exercise only offline GitHub step boundaries, never the backing services."""
 
 import io
+import json
 import os
 import runpy
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from mlsecops import final_evidence as final
 from mlsecops.contracts import Rejected
 from scripts import ci_decision_steps as steps
 
@@ -104,6 +106,48 @@ class Invocation(unittest.TestCase):
         self.assertEqual(self.output.read_text(encoding="utf-8").strip(), "pin=" + "b" * 64)
         self.measure.assert_not_called()
         self.capture.assert_not_called()
+
+    def test_statistical_refusal_reports_only_public_sites_and_fixed_labels(self):
+        def refused(root, **kwargs):
+            try:
+                raise final.Missing("PRIVATE\n::error::leak")
+            except Rejected as error:
+                raise steps.statistical.measurement.GateRejected("M09") from error
+
+        self.stub(steps.statistical, "start").side_effect = refused
+        first, details = self.call("statistical", 2).splitlines()
+        self.assertEqual(first, "decision_statistical=failed")
+        item = json.loads(details)
+        sites = item.pop("failure_sites")
+        self.assertEqual(
+            item,
+            dict(
+                scope="statistical-diagnostic",
+                stage="M09",
+                cause="unavailable",
+                release_ready=False,
+            ),
+        )
+        self.assertTrue(sites)
+        for site in sites:
+            self.assertEqual(set(site), {"source_file", "source_line", "exception"})
+            self.assertEqual(site["source_file"], "scripts/ci_decision_steps_qualification.py")
+            self.assertIs(type(site["source_line"]), int)
+        self.assertFalse(self.output.exists())
+
+    def test_pair_preflight_never_derives_stage_from_exception_message(self):
+        rejected = steps.statistical.measurement.GateRejected
+        for error, gate, cause in (
+            (Rejected("M09"), "pair", "rejected"),
+            (rejected("M08"), "M08", "rejected"),
+            (rejected("PRIVATE"), "pair", "rejected"),
+            (RuntimeError("PRIVATE"), "pair", "verification"),
+        ):
+            with self.subTest(gate=gate):
+                report = steps._statistical_failure(error)
+                self.assertEqual((report["stage"], report["cause"]), (gate, cause))
+                self.assertNotIn("PRIVATE", json.dumps(report))
+                self.assertFalse(report["release_ready"])
 
     def test_inventory_output_only_after_measurement_of_the_original(self):
         call = self.stub(steps.inventory, "start")
