@@ -17,6 +17,72 @@ from mlsecops.contracts import Rejected
 
 
 class Diagnostics(unittest.TestCase):
+    def test_initial_delivery_does_not_poll_journals_during_startup(self):
+        from scripts import security_trust_service_native as native
+
+        pin = "a" * 64
+        marker = dict(state="trust_observer_first_success", config_sha256=pin, release_ready=False)
+        sequence = []
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "child.log"
+
+            def wait_for(ready):
+                log.write_bytes(native.canonical(marker))
+                self.assertFalse(ready())
+                with patch.object(native, "bounded_read", side_effect=Rejected("artifact_changed")):
+                    self.assertFalse(ready())
+                with patch.object(
+                    native, "bounded_read", side_effect=Rejected("artifact_too_large")
+                ):
+                    with self.assertRaisesRegex(Rejected, "^artifact_too_large$"):
+                        ready()
+                for invalid in (
+                    {**marker, "config_sha256": "b" * 64},
+                    {**marker, "release_ready": True},
+                    {**marker, "extra": "PRIVATE"},
+                ):
+                    log.write_bytes(native.canonical(invalid) + b"\n")
+                    self.assertFalse(ready())
+                log.write_bytes(b"trust_observer_check_failed\n" + native.canonical(marker) + b"\n")
+                self.assertTrue(ready())
+                self.assertEqual(sequence, [])
+
+            result = native.initial_delivery(
+                log,
+                pin,
+                wait_for,
+                lambda verb, path: sequence.append((verb, path)) or (200, {"healthy": True}),
+                lambda: sequence.append("receiver") or {"envelope": {"id": 1}},
+                lambda: sequence.append("sender") or {"heartbeat": {"id": 1}},
+            )
+        self.assertEqual(sequence, [("GET", "/health"), "receiver", "sender"])
+        self.assertEqual(result, 200)
+
+    def test_initial_signal_alone_never_proves_delivery_or_health(self):
+        from scripts import security_trust_service_native as native
+
+        for status, body, received, reason in (
+            (503, {"healthy": False}, None, "health"),
+            (200, {"healthy": 1}, None, "health"),
+            (200, {"healthy": True}, None, "heartbeat"),
+            (200, {"healthy": True}, {"envelope": None}, "heartbeat"),
+            (200, {"healthy": True}, {"envelope": {"id": 2}}, "heartbeat"),
+        ):
+            with self.subTest(status=status, received=received):
+                health = Mock(return_value=(status, body))
+                with self.assertRaisesRegex(
+                    Rejected, "^trust_observer_case:initial_" + reason + "$"
+                ):
+                    native.initial_delivery(
+                        None,
+                        "a" * 64,
+                        Mock(),
+                        health,
+                        lambda: received,
+                        lambda: {"heartbeat": {"id": 1}},
+                    )
+                health.assert_called_once_with("GET", "/health")
+
     def test_only_known_failures_map_to_finite_exit_codes(self):
         self.assertTrue(hasattr(source, "diagnostic_code"), "failure classifier is missing")
         for error, code in (

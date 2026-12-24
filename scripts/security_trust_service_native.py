@@ -163,6 +163,31 @@ def failure_state(private_log, outbox, collector):
     return result
 
 
+def initial_delivery(private_log, pin, wait_for, exchange, received, snapshot):
+    # Direct reads take the same exclusive locks as the writers and the collector tick.
+    # Wait for this child's first successful cycle before touching either journal.
+    marker = canonical(
+        dict(state="trust_observer_first_success", config_sha256=pin, release_ready=False)
+    )
+
+    def ready():
+        try:
+            return marker in bounded_read(private_log, 65536).split(b"\n")[:-1]
+        except Rejected as exc:
+            if str(exc) != "artifact_changed":
+                raise
+            return False  # A concurrent append is not evidence. Re-read within the same deadline.
+
+    wait_for(ready)
+    status, report = exchange("GET", "/health")
+    if status != 200 or type(report) is not dict or report.get("healthy") is not True:
+        raise Rejected("trust_observer_case:initial_health")
+    delivery = received()
+    if not delivery or not delivery["envelope"] or delivery["envelope"] != snapshot()["heartbeat"]:
+        raise Rejected("trust_observer_case:initial_heartbeat")
+    return status
+
+
 def qualify():
     if (
         sys.platform != "linux"
@@ -346,17 +371,14 @@ def qualify():
                 )
 
             try:
+                pin = digest(bounded_read(config, 16384))
                 start()
-                wait_for(lambda: heartbeat() is not None)
-                wait_for(lambda: received_heartbeat() is not None)
-                check(
-                    "source-heartbeat-reaches-independent-collector",
-                    received_heartbeat()["envelope"] == snapshot()["heartbeat"]
-                    and fx.exchange("GET", "/health")[0] == 200,
+                observations["initial_health"] = initial_delivery(
+                    private_log, pin, wait_for, fx.exchange, received_heartbeat, snapshot
                 )
-                observations["initial_health"] = 200
-                capture("initial")
                 first = heartbeat()
+                check("source-heartbeat-reaches-independent-collector", first is not None)
+                capture("initial")
                 duplicate = subprocess.run(
                     args,
                     cwd=root,
