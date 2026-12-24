@@ -1,0 +1,58 @@
+name: M18 offline evidence contracts
+on:
+  push:
+    branches: [qualify/r1-m22-retention]
+    paths:
+      - 'scripts/m18*.py'
+      - 'scripts/final_evidence_qualification.py'
+      - 'mlsecops/final_evidence.py'
+      - '.github/workflows/m18-offline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: m18-offline-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: "0.12.23"
+          python-version: "3.12.15"
+          enable-cache: false
+      - name: Check locked environment and the pre-registered case inventory
+        run: |
+          uv sync --locked --no-build --python 3.12.15
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+          uv run --locked python scripts/check_docs.py
+          uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
+          uv run --locked python -B -W error -m scripts.m18_criteria inventory
+      - name: Check frozen evidence in a clean process
+        run: uv run --locked python -B -W error -m unittest scripts.final_evidence_qualification
+      - name: Exercise synthetic archives with no reviewer authority or live infrastructure
+        run: |
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/isolation.coverage" -o "$RUNNER_TEMP/isolation-coverage.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "isolation-coverage.json").read_text())["files"]
+          modules = [f"scripts/m18_{name}_retention.py" for name in ("review", "isolation", "combined", "decision", "intake")]
+          modules.append("scripts/controller_intake.py")
+          if set(files) != set(modules):
+              raise SystemExit("M18 coverage inventory mismatch")
+          for module in modules:
+              summary = files[module]["summary"]
+              for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(module, covered, summary[covered], "/", summary[total])
+                  if summary[total] <= 0 or summary[covered] * 100 < 95 * summary[total]:
+                      raise SystemExit(f"M18 coverage below policy in {module}")
+          PY
+          test -z "$(git status --porcelain)"

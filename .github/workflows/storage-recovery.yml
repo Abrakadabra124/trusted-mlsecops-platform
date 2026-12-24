@@ -105,16 +105,20 @@ jobs:
           uv run --locked ruff check .
           uv run --locked ruff format --check .
           uv run --locked python scripts/check_docs.py
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/isolation.coverage" --source=scripts.m18_review_retention,scripts.m18_isolation_retention,scripts.m18_combined_retention,scripts.m18_decision_retention,scripts.m18_intake_retention,scripts.controller_intake -m unittest scripts.m18_review_retention_qualification scripts.m18_isolation_retention_qualification scripts.m18_combined_retention_qualification scripts.m18_decision_retention_qualification scripts.m18_intake_retention_qualification scripts.serving_workflow_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/isolation.coverage" -o "$RUNNER_TEMP/isolation-coverage.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "isolation-coverage.json").read_text())["files"]
-          modules = [f"scripts/m18_{name}_retention.py" for name in ("isolation", "combined", "decision", "intake")]
-          for module in [*modules, "scripts/controller_intake.py"]:
+          modules = [f"scripts/m18_{name}_retention.py" for name in ("review", "isolation", "combined", "decision", "intake")]
+          modules.append("scripts/controller_intake.py")
+          if set(files) != set(modules):
+              raise SystemExit("M18 coverage inventory mismatch")
+          for module in modules:
               summary = files[module]["summary"]
               for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(module, covered, summary[covered], "/", summary[total])
                   if summary[total] <= 0 or summary[covered] * 100 < 95 * summary[total]:
                       raise SystemExit(f"M18 coverage below policy in {module}")
           PY

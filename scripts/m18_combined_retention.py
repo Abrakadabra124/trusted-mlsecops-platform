@@ -16,6 +16,7 @@ from scripts import m18_intake_retention as intake
 from scripts import m18_inventory_retention as inventory
 from scripts import m18_isolation_retention as isolation
 from scripts import m18_recovery_retention as recovery
+from scripts import m18_review_retention as review
 from scripts import m18_security_retention as security
 from scripts import m18_serving_retention as primary
 from scripts import m18_shared_retention as shared
@@ -210,6 +211,8 @@ def assemble_draft(
     canary_pins=None,
     recovery_archive=None,
     recovery_pins=None,
+    review_archive=None,
+    review_pin=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
     left, right = _owners(serving_owner, shared_owner)
@@ -230,6 +233,7 @@ def assemble_draft(
         ("inventory", inventory_archive, inventory_pins, inventory.FIELDS),
         ("canary", canary_archive, canary_pins, canary.FIELDS),
         ("recovery", recovery_archive, recovery_pins, recovery.FIELDS),
+        ("review", review_archive, None if review_pin is None else {"M22": review_pin}, ("M22",)),
         (
             "promotion",
             promotion_archive,
@@ -251,6 +255,12 @@ def assemble_draft(
         final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
     path = safe_child(runtime, "evidence/M18-plan.json")
     plan = final.pinned(path, plan_pin)
+    criteria = decode(plan)
+    if "review" in groups:
+        final.need(
+            isinstance(criteria, dict) and bool(criteria.get("reviewer_key")),
+            "combined-reviewer-required",
+        )
     first = serving.replay(root, six, index_pin=serving_index_pin, **left)
     second = shared.replay(root, pair, index_pin=shared_index_pin, **right)
     for result, scope in ((first, serving.SCOPE), (second, shared.SCOPE)):
@@ -307,14 +317,27 @@ def assemble_draft(
                 run_owner=left["run_owner"],
             )
         elif name == "security":
-            pins = _security_report(root, archive, pins, values, left, decode(plan)["cases"]["M23"])
+            pins = _security_report(root, archive, pins, values, left, criteria["cases"]["M23"])
+        elif name == "review":
+            # The operator pins the original report and independent reviewer before joining.
+            verified = review.replay(
+                root,
+                archive,
+                pin=pins["M22"],
+                values=values,
+                keys=keys,
+                reviewer=criteria["reviewer_key"],
+                cases=criteria["cases"]["M22"],
+                artifacts=criteria["artifacts"]["M22"],
+            )
+            final.same(verified, pins, "combined-review-receipt")
         elif name in ("repeat", "promotion"):
             ((gate, pin),) = pins.items()
             decisions.replay(archive, gate, pin, values, left["freeze"], keys)
         else:
             for gate, pin in pins.items():
                 adversarial.replay(root, archive, values, gate, pin)
-        _planned_reports(archive, pins, decode(plan))
+        _planned_reports(archive, pins, criteria)
         draft["reports"].update(pins)
         optional.extend(pins)
     require_fields(draft["reports"], (*campaign.GATES, *shared.GATES, *optional))

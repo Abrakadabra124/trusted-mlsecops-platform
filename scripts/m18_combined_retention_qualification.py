@@ -325,6 +325,68 @@ class CombinedTests(unittest.TestCase):
                 self.assemble(security_archive=archive, security_pins=pins)
         self.assertFalse(self.output.exists())
 
+    def test_review_requires_disjoint_complete_pins_and_authenticated_plan(self):
+        archive = self.runtime / "review-disjoint"
+        pin = digest(b"untrusted-report")
+        with self.replay_results() as (left, right):
+            for path, ref in (
+                (archive, None),
+                (None, pin),
+                (self.six, pin),
+                (self.pair, pin),
+                (archive, "not-a-pin"),
+            ):
+                with self.assertRaises(Rejected):
+                    self.assemble(review_archive=path, review_pin=ref)
+            left.assert_not_called()
+            right.assert_not_called()
+            plan = decode(self.plan)
+            plan.pop("reviewer_key", None)
+            write_json(self.plan_path, plan)
+            with self.assertRaises(Rejected):
+                self.assemble(
+                    review_archive=archive,
+                    review_pin=pin,
+                    plan_pin=digest(bounded_read(self.plan_path)),
+                )
+        self.assertFalse(self.output.exists())
+
+    def test_review_uses_original_candidate_reviewer_and_both_criteria(self):
+        # Isolate wiring only. No decision is issued or accepted in this test.
+        archive = self.runtime / "review-original"
+        pin = digest(b"review-archive")
+        plan = decode(self.plan)
+        plan["reviewer_key"] = signing.encode64(bytes(range(32)))
+        write_json(self.plan_path, plan)
+        args = dict(
+            review_archive=archive, review_pin=pin, plan_pin=digest(bounded_read(self.plan_path))
+        )
+        with (
+            self.replay_results(),
+            patch.object(
+                combined.review, "replay", side_effect=Rejected("review-missing")
+            ) as check,
+        ):
+            with self.assertRaisesRegex(Rejected, "review-missing"):
+                self.assemble(**args)
+            self.assertEqual(check.call_args.args, (self.root, archive.resolve()))
+            named = check.call_args.kwargs
+            self.assertEqual(named["reviewer"], plan["reviewer_key"])
+            self.assertEqual(named["pin"], pin)
+            self.assertEqual(named["cases"], plan["cases"]["M22"])
+            self.assertEqual(named["artifacts"], plan["artifacts"]["M22"])
+            self.assertEqual(
+                named["values"]["candidate_reference"],
+                self.args["serving_owner"]["expected"]["candidate_reference"],
+            )
+            self.assertIn("approver", named["keys"])
+            for wrong in ({"M22": digest(b"foreign")}, {"M19": pin}, {}):
+                check.side_effect = None
+                check.return_value = wrong
+                with self.assertRaisesRegex(Rejected, "combined-review-receipt"):
+                    self.assemble(**args)
+        self.assertFalse(self.output.exists())
+
     def test_recovery_requires_an_independent_archive_and_the_frozen_attempt(self):
         archive = self.runtime / "recovery-archive"
         pins = dict.fromkeys(("report", "recovery_packet"), digest(b"recovery"))

@@ -1448,6 +1448,12 @@ class FinalEvidenceContracts(unittest.TestCase):
             with self.subTest(mutate=mutate), self.assertRaises(Rejected):
                 final.checked_at("images", final.images, *args)
 
+    def test_frozen_review_bindings_are_taken_from_the_original_approved_dataset(self):
+        self.build()
+        dataset = decode(bounded_read(self.state / "storage-demo.json"))["dataset"]
+        for name in ("lineage_id", "source_approval_digest"):
+            self.assertEqual(self.values[name], dataset[name])
+
     def test_m22_review_is_candidate_bound_and_requires_two_distinct_challenges(self):
         self.build()
         report = copy.deepcopy(self.reports["M22"])

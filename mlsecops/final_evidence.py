@@ -308,6 +308,8 @@ def frozen(root, state, index, revision, fingerprint):
         candidate_reference=context["candidate_reference"],
         evaluation_reference=context["evaluation_reference"],
         dataset_reference=refs["dataset_manifest"],
+        lineage_id=demo["dataset"]["lineage_id"],
+        source_approval_digest=demo["dataset"]["source_approval_digest"],
         proposal_reference=proposal["proposal_reference"],
         release_subject=subject,
         subject_sha256=subject,
