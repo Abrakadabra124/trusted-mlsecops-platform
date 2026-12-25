@@ -4,6 +4,10 @@ on:
     branches: [qualify/r1-m22-retention, qualify/r1-acceptance]
     paths:
       - 'scripts/m18*.py'
+      - 'scripts/ci_campaign_producer.py'
+      - 'scripts/ci_campaign_producer_qualification.py'
+      - 'scripts/ci_campaign_publish.py'
+      - 'scripts/ci_campaign_publish_qualification.py'
       - 'scripts/ci_isolation*.py'
       - 'scripts/ci_decision*.py'
       - 'scripts/ci_inventory_*.py'
@@ -98,6 +102,7 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.image_node_observation_qualification scripts.image_cilium_agent_inventory_qualification scripts.controller_bootstrap_readback_qualification scripts.promotion_gate_qualification scripts.ci_primary_draft_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_serving_recovery_qualification scripts.r1_walkthrough_qualification scripts.ci_store_access_qualification
           uv run --locked python -B -W error -m unittest scripts.kube_security_outage_operator_qualification scripts.kube_promotion_native_qualification scripts.reproducibility_gate_qualification.HostSourceTests
+          uv run --locked python -B -W error -m unittest scripts.ci_campaign_producer_qualification scripts.ci_campaign_publish_qualification scripts.ci_isolation_publish_qualification
       - name: Refuse missing private owner inputs on a clean checkout
         run: |
           uv run --locked python -B -W error - <<'PY'

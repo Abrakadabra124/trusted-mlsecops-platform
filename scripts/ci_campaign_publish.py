@@ -2,6 +2,7 @@
 
 from mlsecops import storage_bootstrap
 from mlsecops.contracts import Rejected, canonical
+from mlsecops.storage import object_id
 from scripts import ci_campaign_control as control
 from scripts import ci_campaign_guard as guard
 from scripts import ci_campaign_handoff as handoff
@@ -11,15 +12,22 @@ from scripts import ci_producer_cluster as cluster_owner
 from scripts import m17_recovery_native as recovery
 from scripts import shared_serving_receipt as receipt
 
+_UNSET = object()
 
-def publish_original(root, state, *, api, source_api, key, run_owner, source, checkpoint):
+
+def publish_original(
+    root, state, *, api, source_api, key, run_owner, source, checkpoint, isolation_pin=_UNSET
+):
     """Return the verification key and a private cleanup receipt only after readback.
 
+    Only omission of isolation_pin permits a new proposal. An explicit pin requires M05.
     source_api reads public run metadata. Only the private store receives api.
     The caller owns durable private checkpointing and cleanup on every exit.
     """
     if type(key) is not bytes or len(key) != 32 or not callable(checkpoint):
         raise Rejected("campaign_producer_inputs")
+    if isolation_pin is not _UNSET:
+        object_id(isolation_pin)
 
     def authorize():
         guard.authorize(
@@ -29,7 +37,12 @@ def publish_original(root, state, *, api, source_api, key, run_owner, source, ch
     authorize()
     marker = storage_bootstrap.validate(state)
     cluster_owner.cleanup(state)
-    prepared = producer.prepare(root, state, key=key)
+    if isolation_pin is _UNSET:
+        prepared = producer.prepare(root, state, key=key)
+    else:
+        prepared = producer.prepare_from_isolation(
+            root, state, key=key, isolation_pin=isolation_pin
+        )
     owner = prepared["owner"]
     if (
         canonical(owner["run_owner"]) != canonical(run_owner)

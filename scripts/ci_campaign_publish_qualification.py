@@ -10,6 +10,9 @@ from scripts.ci_campaign_guard_qualification import SourceRun
 
 
 class PublishOriginalTests(unittest.TestCase):
+    prepare_name = "prepare"
+    prepare_args = {}
+
     def setUp(self):
         self.events = []
         self.metadata = SourceRun(self)
@@ -31,41 +34,75 @@ class PublishOriginalTests(unittest.TestCase):
         self.prepared = dict(
             owner=dict(run_owner=self.run, expected=self.source), reports={}, sealed=self.packets
         )
-        self.fresh = self.enterContext(patch.object(bridge, "_fresh"))
-        self.fresh.side_effect = lambda *args: (self.values, self.now)
 
-        def observe(module, name, value):
+        def fresh(*args):
+            self.events.append("fresh")
+            return self.values, self.now
+
+        self.fresh = self.enterContext(patch.object(bridge, "_fresh", side_effect=fresh))
+
+        def observe(module, name, value, *, create=False):
             def seen(*args, **kwargs):
                 self.events.append(name)
                 return value
 
-            return self.enterContext(patch.object(module, name, side_effect=seen))
+            return self.enterContext(patch.object(module, name, side_effect=seen, create=create))
 
         self.marker = observe(campaign.storage_bootstrap, "validate", self.origin)
-        observe(campaign.cluster_owner, "cleanup", None)
-        self.prepare = observe(campaign.producer, "prepare", self.prepared)
+        self.cleanup = observe(campaign.cluster_owner, "cleanup", None)
+        original = observe(campaign.producer, "prepare", self.prepared)
+        isolated = observe(campaign.producer, "prepare_from_isolation", self.prepared, create=True)
+        if self.prepare_name == "prepare":
+            self.prepare = original
+            self.addCleanup(isolated.assert_not_called)
+        else:
+            self.prepare = isolated
+            self.addCleanup(original.assert_not_called)
         self.stop = observe(campaign.recovery, "stop_owned", None)
         self.observe = observe(campaign.receipt, "offline_pin", "f" * 64)
         self.publish = observe(campaign.handoff, "publish", ("public", {"private": "receipt"}))
         self.checkpoint = Mock()
 
     def run_campaign(self, **changes):
+        def source_api(method, path):
+            if path == self.metadata.run_path:
+                self.events.append("run_metadata")
+            return self.metadata.api(method, path)
+
         args = dict(
             api=self.writer,
-            source_api=self.metadata.api,
+            source_api=source_api,
             key=self.key,
             run_owner=self.run,
             source=self.source,
             checkpoint=self.checkpoint,
         )
-        return campaign.publish_original("root", "state", **(args | changes))
+        return campaign.publish_original("root", "state", **(args | self.prepare_args | changes))
 
     def test_single_prepare_stop_observation_and_signed_publication(self):
         self.assertEqual(self.run_campaign(), ("public", {"private": "receipt"}))
-        self.assertLess(self.events.index("prepare"), self.events.index("stop_owned"))
-        self.assertLess(self.events.index("stop_owned"), self.events.index("offline_pin"))
-        self.assertLess(self.events.index("offline_pin"), self.events.index("publish"))
-        self.prepare.assert_called_once()
+        self.assertEqual(
+            self.events,
+            [
+                "run_metadata",
+                "validate",
+                "cleanup",
+                self.prepare_name,
+                "stop_owned",
+                "validate",
+                "offline_pin",
+                "run_metadata",
+                "publish",
+                "offline_pin",
+                "run_metadata",
+                "fresh",
+            ],
+        )
+        self.prepare.assert_called_once_with("root", "state", key=self.key, **self.prepare_args)
+        self.publish.assert_called_once()
+        self.assertIs(self.publish.call_args.kwargs["owner"], self.prepared["owner"])
+        self.assertIs(self.publish.call_args.kwargs["packets"], self.packets)
+        self.assertIs(self.publish.call_args.kwargs["reports"], self.prepared["reports"])
         self.assertEqual(
             self.publish.call_args.kwargs["origin"], self.origin | {"offline_pin": "f" * 64}
         )
@@ -73,6 +110,16 @@ class PublishOriginalTests(unittest.TestCase):
         self.assertIs(self.publish.call_args.args[0], self.writer)
         self.assertEqual(self.metadata.requests.count(("GET", self.metadata.run_path)), 3)
         self.fresh.assert_called_once_with("root", "state", self.prepared["owner"])
+
+    def test_only_explicit_argument_selects_the_preparation_and_pin(self):
+        self.metadata.env["M05_ORIGINAL_RECEIPT"] = "e" * 64
+        self.metadata.rows[self.metadata.run_path]["inputs"] = {"isolation_pin": "a" * 64}
+        with (
+            patch("os.environ", self.metadata.env),
+            patch("sys.argv", ["publish", "--isolation-pin", "b" * 64]),
+        ):
+            self.run_campaign()
+        self.prepare.assert_called_once_with("root", "state", key=self.key, **self.prepare_args)
 
     def test_environment_or_caller_mismatch_fails_before_proposal(self):
         for changes in (
@@ -86,6 +133,27 @@ class PublishOriginalTests(unittest.TestCase):
                 self.run_campaign(**changes)
         self.prepare.assert_not_called()
         self.stop.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_unconfirmed_storage_or_failed_cleanup_blocks_preparation(self):
+        self.marker.side_effect = Rejected("storage_identity_changed")
+        with self.assertRaises(Rejected):
+            self.run_campaign()
+        self.marker.side_effect = None
+        self.marker.return_value = self.origin
+        self.cleanup.side_effect = Rejected("cleanup")
+        with self.assertRaises(Rejected):
+            self.run_campaign()
+        self.prepare.assert_not_called()
+        self.stop.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_failed_source_shutdown_never_reaches_store(self):
+        self.stop.side_effect = Rejected("shutdown")
+        with self.assertRaises(Rejected):
+            self.run_campaign()
+        self.prepare.assert_called_once()
+        self.observe.assert_not_called()
         self.publish.assert_not_called()
 
     def test_producer_state_change_or_failed_offline_check_refuses_publication(self):
@@ -112,6 +180,14 @@ class PublishOriginalTests(unittest.TestCase):
                 self.run_campaign()
         self.stop.assert_not_called()
         self.publish.assert_not_called()
+
+    def test_store_refusal_never_retries_preparation_or_upload(self):
+        self.publish.side_effect = Rejected("store")
+        with self.assertRaisesRegex(Rejected, "store"):
+            self.run_campaign()
+        self.prepare.assert_called_once()
+        self.publish.assert_called_once()
+        self.fresh.assert_not_called()
 
     def test_cleanup_receipt_is_checkpointed_but_no_success_output_on_readback_drift(self):
         self.observe.side_effect = ["f" * 64, "0" * 64]
@@ -171,3 +247,31 @@ class PublishOriginalTests(unittest.TestCase):
         self.packets["upstream-serving"]["context"]["expires_at"] += 1
         with self.assertRaises(Rejected):
             self.run_campaign()
+
+
+class PublishFromIsolationTests(PublishOriginalTests):
+    prepare_name = "prepare_from_isolation"
+    prepare_args = {"isolation_pin": "5" * 64}
+
+    def test_explicit_invalid_pin_never_selects_a_producer(self):
+        for pin in (None, False, b"5" * 64, "", "5" * 63, "5" * 65, "A" * 64, "g" * 64):
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.run_campaign(isolation_pin=pin)
+        self.assertEqual(self.events, [])
+        self.prepare.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_missing_or_rejected_m05_never_reissues_or_publishes(self):
+        for error in (FileNotFoundError("M05"), Rejected("isolation-attempt"), OSError("read")):
+            with self.subTest(error=error):
+                self.prepare.reset_mock()
+                self.prepare.side_effect = error
+                with self.assertRaises(type(error)) as caught:
+                    self.run_campaign()
+                self.assertIs(caught.exception, error)
+                self.prepare.assert_called_once_with(
+                    "root", "state", key=self.key, **self.prepare_args
+                )
+        self.stop.assert_not_called()
+        self.publish.assert_not_called()
+        self.checkpoint.assert_not_called()
