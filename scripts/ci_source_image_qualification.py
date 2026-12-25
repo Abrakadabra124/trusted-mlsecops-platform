@@ -447,6 +447,30 @@ class ImageTests(unittest.TestCase):
         self.assertTrue(self.tar.exists())
 
 
+class RecipeTests(unittest.TestCase):
+    def test_working_tree_recipes_match_source_contract(self):
+        recipes = {
+            name: digest((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
+            for name in ("Dockerfile", ".dockerignore")
+        }
+        self.assertEqual(recipes, channel.RECIPES)
+
+        modules = [p.relative_to(ROOT).as_posix() for p in (ROOT / "mlsecops").glob("*.py")]
+        files = sorted([*channel.INPUTS, *modules])
+
+        replies = {"rev-parse": SHA, "status": "", "ls-tree": "\n".join(files)}
+
+        def git(args):
+            self.assertEqual(args[:3], ["git", "-C", str(ROOT)])
+            return replies[args[3]]
+
+        with patch.object(channel, "command", side_effect=git):
+            source = channel.source_contract(ROOT)
+        self.assertEqual(
+            source, dict(revision=SHA, fingerprint=channel.source_fingerprint(ROOT), files=files)
+        )
+
+
 class SourceTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

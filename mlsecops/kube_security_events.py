@@ -62,13 +62,20 @@ def service_address(state, workspace, marker):
     return address
 
 
-def volume(state, document, claim_uid):
-    claim = kube_storage.get(state, document)
+def _volume_request(document, claim, claim_uid):
     kube_storage.verify_resource(document, claim, claim_uid)
     name = claim["spec"].get("volumeName")
     if not name or claim.get("status", {}).get("phase") != "Bound":
         raise Rejected("kube_security_volume_unbound")
-    observed = kube_storage.get(state, {"kind": "PersistentVolume", "metadata": {"name": name}})
+    return {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": name}}
+
+
+def volume(state, document, claim_uid):
+    request = _volume_request(document, kube_storage.get(state, document), claim_uid)
+    return _volume_binding(document, kube_storage.get(state, request), claim_uid)
+
+
+def _volume_binding(document, observed, claim_uid):
     spec = (observed or {}).get("spec", {})
     binding = spec.get("claimRef", {})
     if (
@@ -326,18 +333,26 @@ def validate(state, *, profile=None, environment=None, initial_root=None, author
         )
     if service_address(state, marker["workspace_id"], marker) != marker["address"]:
         raise Rejected("kube_security_service_changed")
-    for role, (namespace, _) in resources.ROLES.items():
-        claim = next(
+    # Keep this second read after the service check. Never reuse the initial inventory.
+    claims = {
+        role: next(
             d
             for d in documents
             if d["kind"] == "PersistentVolumeClaim"
             and d["metadata"]["namespace"] == namespace
             and d["metadata"]["name"] == resources.claim_name(role)
         )
-        if (
-            volume(state, claim, marker["resources"][kube_storage.reference(claim)])
-            != marker["volumes"][role]
-        ):
+        for role, (namespace, _) in resources.ROLES.items()
+    }
+    volumes = []
+    current = kube_resource_readback.read(state, claims.values())
+    for claim, observed in zip(claims.values(), current, strict=True):
+        uid = marker["resources"][kube_storage.reference(claim)]
+        volumes.append(_volume_request(claim, observed, uid))
+    for role, observed in zip(claims, kube_resource_readback.read(state, volumes), strict=True):
+        claim = claims[role]
+        uid = marker["resources"][kube_storage.reference(claim)]
+        if _volume_binding(claim, observed, uid) != marker["volumes"][role]:
             raise Rejected("kube_security_volume_changed")
     for document in documents:
         if document["kind"] == "Deployment":

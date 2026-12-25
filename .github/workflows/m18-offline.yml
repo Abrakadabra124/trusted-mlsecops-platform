@@ -9,6 +9,9 @@ on:
       - 'scripts/ci_inventory_*.py'
       - 'scripts/ci_statistical_*.py'
       - 'scripts/ci_security_*.py'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'scripts/ci_source_image*.py'
       - 'scripts/ci_source_pool_qualification.py'
       - 'scripts/ci_shared_criteria*.py'
       - 'scripts/ci_serving_native*.py'
@@ -16,6 +19,10 @@ on:
       - '.github/workflows/consumer-candidate.yml'
       - 'scripts/security_gate_sources_qualification.py'
       - 'mlsecops/security_gate_sources.py'
+      - 'mlsecops/kube_security_events.py'
+      - 'mlsecops/kube_resource_readback.py'
+      - 'scripts/kube_security_events_qualification.py'
+      - 'scripts/kube_resource_readback_qualification.py'
       - 'scripts/controller_serving_handoff.py'
       - 'scripts/ci_handoff_hooks_qualification.py'
       - 'scripts/ci_host_snapshot_qualification.py'
@@ -52,7 +59,11 @@ jobs:
           enable-cache: false
       - name: Check locked environment and the pre-registered case inventory
         run: |
-          uv sync --locked --no-build --python 3.12.15
+          # Precompile locked dependencies only in this job, before any measurements.
+          SOURCE_DATE_EPOCH=1 uv sync --locked --no-build --python 3.12.15 --compile-bytecode
+          uv run --locked python -B -W error -m scripts.r1_bytecode_qualification
+          uv run --locked python -B -W error -m unittest scripts.kube_security_events_qualification scripts.kube_resource_readback_qualification
+          uv run --locked python -B -W error -m unittest scripts.r1_bytecode_qualification scripts.ci_source_image_qualification scripts.ci_source_image_native_qualification
           uv run --locked ruff check .
           uv run --locked ruff format --check .
           uv run --locked python scripts/check_docs.py

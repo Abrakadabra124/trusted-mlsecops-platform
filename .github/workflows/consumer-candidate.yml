@@ -23,7 +23,9 @@ jobs:
           enable-cache: false
       - name: Verify transfer, consumer ownership and cleanup contracts
         run: |
-          uv sync --locked --no-build --python 3.12.15
+          # Precompile locked dependencies only in this job, before any measurements.
+          SOURCE_DATE_EPOCH=1 uv sync --locked --no-build --python 3.12.15 --compile-bytecode
+          uv run --locked python -B -W error -m scripts.r1_bytecode_qualification
           uv run --locked ruff check .
           uv run --locked ruff format --check .
           uv run --locked python scripts/check_docs.py

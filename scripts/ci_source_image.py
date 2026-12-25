@@ -19,7 +19,7 @@ CONTEXT_LIMIT = 64 * 1024**2
 METADATA_LIMIT = 1024**2
 MEMBER_LIMIT = 1024
 RECIPES = {
-    "Dockerfile": "44dd7a958f02b459ed967ec61aa6c9b88458aef0efadbcc3bbea70b41c10d2f3",
+    "Dockerfile": "d24abf62ccf5abf5f5b54956b29bf710fd4b98998ea8152f0eb4a6656c19e8fb",
     ".dockerignore": "213fe4f2ab6ee3378ca387862cdee1047cc0620042108f56ffc9b590631c4458",
 }
 INPUTS = frozenset(

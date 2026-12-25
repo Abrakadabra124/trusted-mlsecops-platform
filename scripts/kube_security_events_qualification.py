@@ -174,25 +174,31 @@ class AuditBootstrap(unittest.TestCase):
 
     def world(self):
         self.objects, self.creates, self.deletes = {}, [], []
+        self.reads, self.batch_edits = [], {}
         self.profile = {"image": "pinned@sha256:" + "b" * 64, "image_id": "sha256:" + "b" * 64}
         self.root_key = signing.create_key(self.directory / "root.pem")
         self.context = dict(environment="local-cpu", initial_root=self.root_key, policy="c" * 64)
         self.bad_code = self.bad_owner = self.bad_report = self.fail_kind = False
         self.pods_override = None
 
-        def get(state, document):
+        def lookup(document):
             return copy.deepcopy(self.objects.get(kube_storage.reference(document)))
+
+        def get(state, document):
+            if document["kind"] in ("Service", "PersistentVolumeClaim", "PersistentVolume"):
+                self.reads.append(document["kind"])
+            return lookup(document)
 
         def kubectl(state, arguments, document=None, **options):
             if arguments == ["get", "-f", "-", "-o", "json"]:
+                requested = document["items"]
+                self.reads.append({kube_storage.reference(item) for item in requested})
+                items = [lookup(item) for item in reversed(requested)]
+                for kind, edit in self.batch_edits.items():
+                    if all(item["kind"] == kind for item in requested):
+                        edit(items)
                 return SimpleNamespace(
-                    stdout=canonical(
-                        {
-                            "apiVersion": "v1",
-                            "kind": "List",
-                            "items": [get(state, item) for item in document["items"]],
-                        }
-                    )
+                    stdout=canonical({"apiVersion": "v1", "kind": "List", "items": items})
                 )
             operation = arguments[0]
             if operation == "create":
@@ -216,6 +222,8 @@ class AuditBootstrap(unittest.TestCase):
                     observed["spec"]["volumeName"] = name
                     observed["status"] = {"phase": "Bound"}
                     self.objects["PersistentVolume/_/" + name] = {
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolume",
                         "metadata": {"name": name, "uid": name + "-uid"},
                         "spec": {
                             "persistentVolumeReclaimPolicy": "Retain",
@@ -388,6 +396,41 @@ class AuditBootstrap(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.subject.validate(self.directory)
         self.assertEqual(created, self.creates)
+
+    def test_validate_rejects_changes_only_in_fresh_volume_batches(self):
+        self.world()
+        self.bootstrap()
+        pvc, pv = "PersistentVolumeClaim", "PersistentVolume"
+
+        def duplicate_volume(claims):
+            claims[0]["spec"]["volumeName"] = claims[1]["spec"]["volumeName"]
+
+        for kind, error, edit in (
+            (pvc, "resource_identity_changed", lambda xs: xs[0]["metadata"].update(uid="other")),
+            (pvc, "volume_unbound", lambda xs: xs[0]["status"].update(phase="Pending")),
+            (pvc, "readback_duplicate_request", duplicate_volume),
+            (pv, "volume_changed", lambda xs: xs[0]["metadata"].update(uid="other")),
+            (pv, "volume_binding", lambda xs: xs[0]["spec"]["claimRef"].update(uid="other")),
+            (pvc, "readback_inventory", lambda xs: xs.pop()),
+            (pv, "readback_inventory", lambda xs: xs.append(xs[0])),
+        ):
+            self.batch_edits = {kind: edit}
+            with self.subTest(kind=kind, error=error), self.assertRaisesRegex(Rejected, error):
+                self.subject.validate(self.directory)
+
+    def test_validate_rereads_four_claims_then_their_volumes_on_every_call(self):
+        self.world()
+        marker = self.bootstrap()
+        inventory = set(marker["resources"])
+        claims = {key for key in inventory if key.startswith("PersistentVolumeClaim/")}
+        volumes = {
+            "PersistentVolume/_/" + self.objects[key]["spec"]["volumeName"] for key in claims
+        }
+        self.assertEqual((len(claims), len(volumes)), (4, 4))
+        self.reads.clear()
+        for _ in range(2):
+            self.assertEqual(self.subject.validate(self.directory), marker)
+        self.assertEqual(self.reads, [inventory, "Service", claims, volumes] * 2)
 
     def test_same_namespace_serving_and_observer_volumes_cannot_be_swapped_or_recreated(self):
         self.world()
