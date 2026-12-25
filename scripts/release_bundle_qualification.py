@@ -5,10 +5,50 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import psycopg
+
 from mlsecops import release_bundle, serving_runtime, storage
 from mlsecops.contracts import Rejected, canonical, decode, digest
 from mlsecops.signing import sign, verify
 from scripts import material_bundle_qualification as fixtures
+
+
+def memory_release_objects(client, limits):
+    return {ref: storage.get(client, "releases", ref) for ref in limits}
+
+
+class ReleaseObjectReads(unittest.TestCase):
+    def test_missing_extra_duplicate_or_corrupt_result_rejects_whole_read(self):
+        first, second, extra = ((digest(raw), raw) for raw in (b"1", b"2", b"3"))
+        limits = {first[0]: 1, second[0]: 1}
+        with patch.object(storage, "connect") as connect:
+            cursor = connect.return_value.__enter__.return_value.execute.return_value
+            cursor.fetchall.return_value = [second, first]
+            self.assertEqual(storage.get_release_objects("serving", limits), dict([first, second]))
+            for rows, reason in (
+                ([first], "storage_object_missing"),
+                ([first, extra], "storage_object_set_invalid"),
+                ([first, second, extra], "storage_object_set_invalid"),
+                ([first, second, second], "storage_object_set_invalid"),
+                ([first, (second[0], b"3")], "storage_object_integrity_failed"),
+                ([first, (second[0], b"")], "storage_object_integrity_failed"),
+                ([first, (second[0], b"22")], "release_storage_material_size"),
+                ([first, (second[0], None)], "release_storage_material_size"),
+            ):
+                cursor.fetchall.return_value = rows
+                with self.subTest(rows=rows), self.assertRaisesRegex(Rejected, reason):
+                    storage.get_release_objects("serving", limits)
+            cursor.fetchall.side_effect = psycopg.OperationalError("PRIVATE-SQL-DETAIL")
+            with self.assertRaisesRegex(Rejected, "^storage_read_rejected:unavailable$"):
+                storage.get_release_objects("serving", limits)
+
+    def test_invalid_requests_are_rejected_before_connecting(self):
+        ref = digest(b"1")
+        with patch.object(storage, "connect") as connect:
+            for limits in ({}, {"invalid": 1}, {ref: True}, {ref: 0}, {ref: storage.MAX_BYTES + 1}):
+                with self.subTest(limits=limits), self.assertRaises(Rejected):
+                    storage.get_release_objects("serving", limits)
+            connect.assert_not_called()
 
 
 class ReleaseBundleContracts(unittest.TestCase):
@@ -42,6 +82,7 @@ class ReleaseBundleContracts(unittest.TestCase):
             ),
             patch.object(storage, "put", side_effect=put),
             patch.object(storage, "get", side_effect=get),
+            patch.object(storage, "get_release_objects", side_effect=memory_release_objects),
         ):
             yield writes
 
@@ -220,6 +261,42 @@ class ReleaseBundleContracts(unittest.TestCase):
                 self.assertRaisesRegex(Rejected, "material_semantics"),
             ):
                 self.check(altered)
+
+    def test_load_reads_two_indexes_then_one_batch_per_call(self):
+        package = self.create()
+        envelope = canonical(package["envelope"])
+        capsule = canonical(package["capsule"]["envelope"])
+        objects = {
+            digest(raw): raw
+            for raw in (*package["capsule"]["objects"].values(), *package["documents"].values())
+        }
+        self.assertEqual(len(objects), 18)
+        for role in ("ml_promoter", "ml_serving"):
+            with (
+                self.subTest(role=role),
+                patch.object(storage, "connection_parameters", return_value={"user": role}),
+                patch.object(storage, "connect") as connect,
+            ):
+                conn = connect.return_value.__enter__.return_value
+                cursor = conn.execute.return_value
+                cursor.fetchone.side_effect = [(envelope,), (capsule,)]
+                cursor.fetchall.return_value = list(reversed(objects.items()))
+                loaded = release_bundle.load(
+                    role, digest(envelope), publisher_public=self.materials.public
+                )
+                self.assertEqual(loaded, package)
+                self.assertEqual(connect.call_count, 3)
+                self.assertEqual(conn.execute.call_count, 3)
+                self.assertTrue(all(c.args == (role,) for c in connect.call_args_list))
+                ids, sizes = conn.execute.call_args.args[1]
+                self.assertCountEqual(ids, objects.keys())
+                limits = dict(zip(ids, sizes, strict=True))
+                for (_, ref), content in package["capsule"]["objects"].items():
+                    self.assertEqual(limits[ref], len(content))
+                for content in package["documents"].values():
+                    self.assertEqual(
+                        limits[digest(content)], release_bundle.release_policy.MAX_DOCUMENT
+                    )
 
     def test_load_checks_declared_size_before_retaining_all_sql_materials(self):
         package = self.create()

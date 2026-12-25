@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mlsecops import kube_storage
+from mlsecops import kube_resource_readback, kube_storage, kube_trust, storage_pki
 from mlsecops.contracts import Rejected, canonical, digest
 
 
@@ -136,6 +136,19 @@ class ResourceReadback(unittest.TestCase):
                 self.subject.read("state", documents)
             call.assert_not_called()
 
+    def test_duplicate_stops_before_consuming_the_rest_of_the_request(self):
+        def documents():
+            yield self.documents[0]
+            yield self.documents[0]
+            self.fail("continued after duplicate resource address")
+
+        with (
+            patch.object(self.subject, "kubectl") as call,
+            self.assertRaisesRegex(Rejected, "^kube_resource_readback_duplicate_request$"),
+        ):
+            self.subject.read("state", documents())
+        call.assert_not_called()
+
     def test_empty_inventory_needs_no_process(self):
         with patch.object(self.subject, "kubectl") as call:
             self.assertEqual(self.subject.read("state", []), [])
@@ -177,32 +190,98 @@ class StoragePreflight(unittest.TestCase):
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.marker = self.state / "kubernetes-storage" / "resources.json"
         (self.state / "workspace.json").write_bytes(canonical({"workspace_id": "a" * 32}))
-        self.docs = [{"kind": "Secret", "metadata": {"name": str(i)}} for i in range(9)]
+        self.docs = [
+            {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": str(i)}} for i in range(9)
+        ]
         for name in ("validate_cluster", "export_clients"):
             self.enterContext(patch.object(kube_storage, name))
         self.enterContext(patch.object(kube_storage.storage_pki, "initialize"))
         self.enterContext(patch.object(kube_storage, "desired", return_value=self.docs))
         self.cli = self.enterContext(patch.object(kube_storage, "kubectl"))
 
+    def test_four_named_batches_cover_each_storage_profile_exactly_once(self):
+        for build, roles in (
+            (kube_storage.resources, storage_pki.ROLES),
+            (kube_trust.resources, kube_trust.READERS),
+        ):
+            files = {"key": b"private-canary"}
+            documents = build("a" * 32, files, {role: files for role in roles})
+            self.cli.reset_mock()
+            self.cli.return_value = SimpleNamespace(stdout=b"")
+            with (
+                self.subTest(profile=build.__module__),
+                patch.object(kube_resource_readback, "kubectl", self.cli),
+            ):
+                self.assertFalse(kube_storage.any_present(self.state, documents))
+                self.assertEqual(self.cli.call_count, 4)
+                seen = []
+                for call in self.cli.call_args_list:
+                    state, arguments, request = call.args
+                    self.assertEqual(state, self.state)
+                    self.assertEqual(
+                        arguments, ["get", "-f", "-", "-o", "name", "--ignore-not-found"]
+                    )
+                    self.assertEqual(
+                        request, {"kind": "List", "apiVersion": "v1", "items": request["items"]}
+                    )
+                    seen.extend(request["items"])
+                for item in seen:
+                    self.assertEqual(set(item), {"apiVersion", "kind", "metadata"})
+                    self.assertLessEqual(set(item["metadata"]), {"name", "namespace"})
+                self.assertCountEqual(
+                    [kube_resource_readback.identity(d) for d in seen],
+                    [kube_resource_readback.identity(d) for d in documents],
+                )
+
+    def test_only_immutable_addresses_cross_the_worker_boundary(self):
+        submit = kube_storage.ThreadPoolExecutor.submit
+        submitted = []
+
+        def check(pool, operation, state, batch):
+            self.assertIsInstance(state, Path)
+            self.assertIs(type(batch), tuple)
+            for key in batch:
+                self.assertIs(type(key), tuple)
+                self.assertTrue(all(type(field) is str for field in key))
+            submitted.extend(batch)
+            return submit(pool, operation, state, batch)
+
+        with (
+            patch.object(kube_storage.ThreadPoolExecutor, "submit", check),
+            patch.object(
+                kube_resource_readback, "kubectl", return_value=SimpleNamespace(stdout=b"")
+            ),
+        ):
+            self.assertFalse(kube_storage.any_present(self.state, self.docs))
+        self.assertCountEqual(submitted, [kube_resource_readback.identity(d) for d in self.docs])
+
+    def test_inventory_validates_all_names_before_dispatch(self):
+        with patch.object(kube_resource_readback, "kubectl") as batch:
+            self.assertFalse(kube_storage.any_present(self.state, []))
+            for extra in (None, self.docs[0]):
+                with self.subTest(extra=extra), self.assertRaises(Rejected):
+                    kube_storage.any_present(self.state, [*self.docs, extra])
+        batch.assert_not_called()
+        self.cli.assert_not_called()
+
     def test_first_inventory_overlaps_and_last_conflict_prevents_any_create(self):
         barrier = threading.Barrier(4, timeout=5)
         workers = set()
         seen = []
 
-        def inspect(state, doc):
+        def inspect(state, arguments, request):
             self.assertEqual(state, self.state)
             self.assertFalse(self.marker.exists())
             with lock:
                 workers.add(threading.get_ident())
-                seen.append(doc)
-                first = len(seen) <= 4
-            if first:
-                barrier.wait()
-            return {} if doc == self.docs[-1] else None
+                seen.extend(request["items"])
+            barrier.wait()
+            conflict = self.docs[-1] in request["items"]
+            return SimpleNamespace(stdout=b"secret/8\n" if conflict else b"")
 
         lock = threading.Lock()
         with (
-            patch.object(kube_storage, "get", inspect),
+            patch.object(kube_resource_readback, "kubectl", inspect),
             self.assertRaisesRegex(Rejected, "^cluster_storage_unowned_resources$"),
         ):
             kube_storage.bootstrap(self.state)
@@ -212,25 +291,30 @@ class StoragePreflight(unittest.TestCase):
         self.cli.assert_not_called()
 
     def test_inventory_error_and_late_ownership_change_both_prevent_create(self):
-        def failed(state, doc):
-            if doc == self.docs[-1]:
+        def failed(state, arguments, request):
+            if self.docs[-1] in request["items"]:
                 raise Rejected("read_failed")
-            return None
+            return SimpleNamespace(stdout=b"")
 
         with (
-            patch.object(kube_storage, "get", failed),
+            patch.object(kube_resource_readback, "kubectl", failed),
             self.assertRaisesRegex(Rejected, "^read_failed$"),
         ):
             kube_storage.bootstrap(self.state)
         self.assertFalse(self.marker.exists())
+        self.cli.assert_not_called()
         with (
             patch.object(
-                kube_storage, "get", side_effect=lambda *_: {} if self.marker.exists() else None
+                kube_resource_readback, "kubectl", return_value=SimpleNamespace(stdout=b"")
             ),
+            patch.object(
+                kube_storage, "get", side_effect=lambda *_: {} if self.marker.exists() else None
+            ) as fresh,
             self.assertRaisesRegex(Rejected, "^cluster_storage_unowned_resource:"),
         ):
             kube_storage.bootstrap(self.state)
         self.assertTrue(self.marker.exists())
+        fresh.assert_called_once_with(self.state, self.docs[0])
         self.cli.assert_not_called()
 
 

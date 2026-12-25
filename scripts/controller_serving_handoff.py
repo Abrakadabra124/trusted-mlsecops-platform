@@ -3,7 +3,9 @@
 import inspect
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 from mlsecops import (
     cluster,
@@ -31,9 +33,18 @@ from mlsecops.contracts import (
 from mlsecops.inventory import command, source_fingerprint
 from mlsecops.kube_storage_qualification import probe
 from mlsecops.kube_worker import load_image
+from mlsecops.sandbox import resolve_image
 from scripts.candidate_serving_reader import bind_proposal
 from scripts.controller_delivery import reconcile
 from scripts.kube_trust_native import hosted
+
+
+class ObservedCluster(NamedTuple):
+    """In-process identity returned only after recording the new M23 cleanup witness."""
+
+    container: str
+    namespace: str
+    image_id: str
 
 
 def host_snapshot(root, state, demo_pin, proposal_pin, keys_pin):
@@ -114,10 +125,15 @@ def preserved_history(state, owner, original, current):
 
 def owned_node(state):
     marker = cluster.validate_cluster(state)
-    node = storage_bootstrap.inspect("container", cluster.NODE)
+    # Both reads use the fixed node name. Reopen them on every ownership check,
+    # and only query mount users after both identities have been verified.
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        inspection = reader.submit(storage_bootstrap.inspect, "container", cluster.NODE)
+        nodes = command(["kind", "get", "nodes", "--name", cluster.NAME]).splitlines()
+        node = inspection.result()
     labels = node["Config"]["Labels"]
     if (
-        command(["kind", "get", "nodes", "--name", cluster.NAME]).splitlines() != [cluster.NODE]
+        nodes != [cluster.NODE]
         or node["Name"] != "/" + cluster.NODE
         or labels.get("io.x-k8s.kind.cluster") != cluster.NAME
         or labels.get("io.x-k8s.kind.role") != "control-plane"
@@ -149,6 +165,32 @@ def _validate_hooks(delete, bootstrap):
             inspect.signature(hook).bind()
         except (TypeError, ValueError):
             raise Rejected("serving_handoff_hooks") from None
+
+
+def _prepare_cluster(state, bootstrap, old, tag, image):
+    observed = None
+    if bootstrap is None:
+        cluster.bootstrap(state)
+    else:
+        observed = bootstrap()
+    if not isinstance(observed, ObservedCluster):
+        # Native and legacy hooks keep the sequential load after storage readback.
+        kube_storage.bootstrap(state)
+        return None
+    if (
+        observed.container == old["container"]
+        or observed.namespace == old["namespace"]
+        or observed.image_id != image
+    ):
+        raise Rejected("serving_handoff_cluster_binding")
+    # Copy only the pinned maintenance image. No job runs until storage and
+    # the live bindings pass. Join even on failure before cleanup can start.
+    with ThreadPoolExecutor(max_workers=1) as loader:
+        pending = loader.submit(load_image, state, observed.image_id)
+        kube_storage.bootstrap(state)
+        if pending.result() != (tag, image):
+            raise Rejected("serving_handoff_image_changed")
+    return observed
 
 
 def replace(root, state, *, demo_pin, proposal_pin, keys_pin, delete=None, bootstrap=None):
@@ -234,11 +276,7 @@ def replace(root, state, *, demo_pin, proposal_pin, keys_pin, delete=None, boots
         raise Rejected("serving_handoff_training_node_survived")
     for path in markers:
         path.rename(retired / path.name)
-    if bootstrap is None:
-        cluster.bootstrap(state)
-    else:
-        bootstrap()
-    kube_storage.bootstrap(state)
+    observed = _prepare_cluster(state, bootstrap, old, tag, image)
     new = owned_node(state)
     fresh = kube_storage.validate(state)
     empty = kube_storage_migration.ledger(state)
@@ -251,7 +289,14 @@ def replace(root, state, *, demo_pin, proposal_pin, keys_pin, delete=None, boots
         or kube_storage_migration.connection_limit(state) != -1
     ):
         raise Rejected("serving_handoff_private_sql_not_fresh")
-    tag, image = load_image(state, "trusted-mlsecops:dev")
+    if observed is None:
+        tag, image = load_image(state, "trusted-mlsecops:dev")
+    elif (
+        (new["container"], new["namespace"]) != (observed.container, observed.namespace)
+        or cluster.validate_cluster(state)["namespace_uid"] != observed.namespace
+        or resolve_image("trusted-mlsecops:dev") != observed.image_id
+    ):
+        raise Rejected("serving_handoff_preparation_changed")
     access = probe(state, tag, image, "ml-serving", "serving", "sql")
     required = {
         "serving:authenticated-role",

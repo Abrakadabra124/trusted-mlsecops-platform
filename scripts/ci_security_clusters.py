@@ -3,6 +3,7 @@
 from mlsecops import final_evidence as final
 from mlsecops.contracts import atomic_write, bounded_read, safe_child
 from scripts import ci_producer_cluster as producer
+from scripts.controller_serving_handoff import ObservedCluster
 
 STORES = (producer.WITNESS, "security-cluster-witness", "security-transition-witness")
 
@@ -66,9 +67,18 @@ def hooks(root, index):
         witness = producer.recovery.Recovery.begin(destination, producer.driver.run_owner(), source)
         witness.arm_cluster()
         try:
-            producer.cluster.bootstrap(state)
+            report = producer.cluster.bootstrap(state)
         finally:
             witness.observe_cluster(witness.producer)
+        observed = witness.record["cluster"]
+        handles = observed["containers"]
+        final.need(
+            observed["observed"] is True and len(handles) == 1,
+            "security-cluster-unobserved",
+        )
+        (handle,) = handles
+        final.need(handle not in before.record["cluster"]["containers"], "security-cluster-reused")
+        return ObservedCluster(handle, report["namespace_uid"], source["image_id"])
 
     return delete, bootstrap
 

@@ -87,13 +87,17 @@ def get(state, document):
 
 
 def any_present(state, documents):
-    # Only the first, read-only inventory may overlap. Join even on refusal.
-    # Never carry a response into the separate check immediately before create.
-    def present(document):
-        return get(state, document) is not None
-
-    with ThreadPoolExecutor(max_workers=4) as readers:
-        return any(readers.map(present, documents))
+    # Snapshot only addresses. Each worker builds its own request, never a Secret body.
+    # Join before the marker write and keep the fresh, per-object GET before create.
+    keys = tuple(kube_resource_readback.identities(documents))
+    workers = 4
+    with ThreadPoolExecutor(max_workers=workers) as readers:
+        checks = [
+            readers.submit(kube_resource_readback.present, state, keys[start::workers])
+            for start in range(min(workers, len(keys)))
+        ]
+        results = [check.result() for check in checks]
+    return any(results)
 
 
 def verify_resource(document, observed, expected_uid):

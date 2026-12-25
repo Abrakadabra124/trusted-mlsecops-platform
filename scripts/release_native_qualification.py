@@ -91,6 +91,13 @@ class NativeReleaseContracts(unittest.TestCase):
                 patch.object(native.material_bundle.storage, "get", side_effect=self.get)
             )
             stack.enter_context(
+                patch.object(
+                    native.storage,
+                    "get_release_objects",
+                    side_effect=fixtures.memory_release_objects,
+                )
+            )
+            stack.enter_context(
                 patch.object(native.material_bundle.storage, "put", side_effect=self.put)
             )
             stack.enter_context(

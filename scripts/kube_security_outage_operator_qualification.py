@@ -6,8 +6,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 from mlsecops.contracts import Rejected, canonical, read_json, write_json
 from mlsecops.security_event_ledger import Ledger
@@ -201,7 +202,7 @@ class RecoveryRetentionContracts(unittest.TestCase):
         self.op.boundary = self.fx.binding["boundary"]
         self.op.fault = MagicMock()
 
-    def recover(self, *, failure=None, marker=None, records=None, steps=None):
+    def recover(self, *, marker=None, records=None, steps=None, **effects):
         packet = copy.deepcopy(self.fx.binding["recovery"]["signed_evidence"])
         projection = self.fx.binding["recovery"]["original_denial"]
         steps = [] if steps is None else steps
@@ -218,28 +219,100 @@ class RecoveryRetentionContracts(unittest.TestCase):
                 "validate",
                 return_value=self.fx.marker if marker is None else marker,
             ),
-            patch.object(module, "snapshot", return_value={}),
+            patch.object(module, "snapshot", return_value={}, side_effect=effects.get("snapshot")),
             patch.object(
                 module.audit,
                 "job",
+                side_effect=effects.get("job"),
                 return_value={
                     "pin": "2" * 64,
                     "records": [projection] if records is None else records,
                 },
             ),
-            patch.object(module.audit, "collector", return_value={"records": [projection]}),
+            patch.object(
+                module.audit,
+                "collector",
+                return_value={"records": [projection]},
+                side_effect=effects.get("collector"),
+            ),
             patch.object(
                 module.audit,
                 "private_outbox",
                 create=True,
                 return_value=packet["outbox"],
-                side_effect=failure,
+                side_effect=effects.get("private_outbox"),
             ),
             patch.object(
-                module.audit, "private_collector", create=True, return_value=packet["collector"]
+                module.audit,
+                "private_collector",
+                create=True,
+                return_value=packet["collector"],
+                side_effect=effects.get("private_collector"),
             ),
         ):
             return self.op.act("recover", {})
+
+    def test_collector_failure_waits_for_outbox_cleanup_and_stops_recovery(self):
+        paired = Barrier(2, timeout=5)
+        steps = []
+
+        def fail(*args):
+            paired.wait()
+            raise Rejected("collector_failed")
+
+        def outbox(*args):
+            paired.wait()
+            steps.append("cleanup")
+            return DEFAULT
+
+        with self.assertRaisesRegex(Rejected, "collector_failed"):
+            self.recover(
+                job=outbox,
+                collector=fail,
+                snapshot=AssertionError("unverified delivery"),
+                private_outbox=AssertionError("premature private read"),
+                private_collector=AssertionError("premature private read"),
+            )
+        self.assertEqual(steps, ["cleanup"])
+        self.assertIsNone(self.op.recovery)
+        self.assertFalse((self.op.destination / "recovery.json").exists())
+
+    def test_recovery_joins_each_read_pair_before_advancing(self):
+        steps = []
+        paired = Barrier(2, timeout=5)
+
+        def observe(name):
+            def read(*args):
+                steps.append(name)
+                if name != "snapshot":
+                    paired.wait()
+                return DEFAULT
+
+            return read
+
+        calls = ("job", "collector", "snapshot", "private_outbox", "private_collector")
+        self.recover(steps=steps, **{name: observe(name) for name in calls})
+        self.assertEqual(steps[:2], ["timestamp", "health"])
+        self.assertCountEqual(steps[2:4], calls[:2])
+        self.assertEqual(steps[4], "snapshot")
+        self.assertCountEqual(steps[5:], calls[3:])
+        self.assertEqual(read_json(self.op.destination / "recovery.json"), self.op.recovery)
+
+    def test_failed_private_collector_cannot_publish_recovery(self):
+        with self.assertRaisesRegex(Rejected, "private_collector_failed"):
+            self.recover(private_collector=Rejected("private_collector_failed"))
+        self.assertIsNone(self.op.recovery)
+        self.assertFalse((self.op.destination / "recovery.json").exists())
+
+    def test_replay_decodes_one_fresh_packet_per_readback(self):
+        self.complete()
+        content = (self.op.destination / "packet.json").read_bytes()
+        with patch.object(module, "decode", wraps=module.decode) as decode:
+            self.assertEqual(self.op.reverify(), self.fx.summary)
+            self.op.timeline["finish"]["started_at_ms"] = 1
+            with self.assertRaisesRegex(Rejected, "operator_clock"):
+                self.op.reverify()
+        self.assertEqual(sum(call.args[0] == content for call in decode.call_args_list), 2)
 
     def test_recover_retains_full_signed_packet_before_worker_cleanup(self):
         self.recover()
@@ -270,7 +343,7 @@ class RecoveryRetentionContracts(unittest.TestCase):
 
     def test_failed_private_readback_cannot_fall_back_to_hash_only_success(self):
         with self.assertRaises(Rejected):
-            self.recover(failure=Rejected("private_read_failed"))
+            self.recover(private_outbox=Rejected("private_read_failed"))
         self.assertIsNone(self.op.recovery)
         self.assertIsNone(self.op.fault)
 

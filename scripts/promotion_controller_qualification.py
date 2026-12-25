@@ -16,6 +16,7 @@ from mlsecops import process_privacy, release_bundle, signing, storage, trust
 from mlsecops import promotion_controller as controller
 from mlsecops.contracts import Rejected, canonical, digest, write_json
 from scripts import promotion_qualification as fixtures
+from scripts.release_bundle_qualification import memory_release_objects
 
 
 class SubmissionContracts(unittest.TestCase):
@@ -78,6 +79,9 @@ class SubmissionContracts(unittest.TestCase):
         )
         self.enterContext(patch.object(storage, "connect", return_value=f.connection))
         self.enterContext(patch.object(storage, "get", side_effect=self.get))
+        self.enterContext(
+            patch.object(storage, "get_release_objects", side_effect=memory_release_objects)
+        )
         self.enterContext(patch.object(storage, "put", side_effect=self.put))
         self.enterContext(
             patch.object(

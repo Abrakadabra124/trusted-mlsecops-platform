@@ -22,7 +22,8 @@ from scripts import consumer_candidate_state
 from scripts import consumer_candidate_storage as importer
 
 ORDINARY_STORAGE = {
-    name: getattr(storage, name) for name in ("connect", "put", "get", "connection_parameters")
+    name: getattr(storage, name)
+    for name in ("connect", "put", "get", "get_release_objects", "connection_parameters")
 }
 
 
@@ -37,6 +38,7 @@ class Database:
         self.rows = {}
         self.writes = 0
         self.connections = 0
+        self.batch_roles = []
         self.fail_at = None
         self.after_write = lambda: None
         self.read_change = lambda key, raw: raw
@@ -80,6 +82,20 @@ class Connection:
             self.result = (
                 [] if key not in self.rows else [(self.database.read_change(key, self.rows[key]),)]
             )
+        elif (
+            query == "SELECT r.sha256, CASE WHEN octet_length(r.payload) <= wanted.max_bytes "
+            "THEN r.payload END FROM ml.releases AS r "
+            "JOIN unnest(%s::text[], %s::integer[]) AS wanted(sha256, max_bytes) "
+            "ON r.sha256 = wanted.sha256"
+        ):
+            if self.role not in ("ml_promoter", "ml_serving"):
+                raise AssertionError("unauthorized reader")
+            self.database.batch_roles.append(self.role)
+            self.result = [
+                (key, self.database.read_change(key, raw) if len(raw) <= limit else None)
+                for key, limit in zip(*parameters, strict=True)
+                if (raw := self.rows.get(key)) is not None
+            ]
         elif (
             query
             == 'INSERT INTO "ml"."releases" (sha256, payload) VALUES (%s, %s) ON CONFLICT DO NOTHING'
@@ -256,6 +272,8 @@ class ConsumerStorageTests(unittest.TestCase):
         self.assertEqual(first["storage_pin"], self.storage_pin)
         self.assertFalse(first["release_ready"])
         self.assertEqual(self.db.rows, self.expected_rows())
+        self.assertEqual(self.db.batch_roles, ["ml_promoter", "ml_serving", "ml_serving"])
+        before = self.db.connections
         self.assertEqual(
             release_bundle.load(
                 self.state / "storage-clients/serving",
@@ -264,6 +282,7 @@ class ConsumerStorageTests(unittest.TestCase):
             ),
             self.package,
         )
+        self.assertEqual(self.db.connections - before, 3)
         for phase in ("pre", "post"):
             raw = bounded_read(self.state / first[phase + "_receipt"])
             self.assertEqual(digest(raw), first[phase + "_sha256"])

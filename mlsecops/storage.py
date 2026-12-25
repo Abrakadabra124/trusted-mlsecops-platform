@@ -163,3 +163,37 @@ def get(directory, table, identifier):
     if not 1 <= len(content) <= MAX_BYTES or digest(content) != identifier:
         raise Rejected("storage_object_integrity_failed")
     return content
+
+
+def get_release_objects(directory, limits):
+    """Read the bounded objects of one verified release and capsule index pair."""
+    if not limits:
+        raise Rejected("storage_object_set_invalid")
+    for identifier, limit in limits.items():
+        object_id(identifier)
+        if type(limit) is not int or not 1 <= limit <= MAX_BYTES:
+            raise Rejected("storage_object_size_invalid")
+    # Bound each payload before the driver buffers the result. Never rely on row order.
+    try:
+        with connect(directory) as connection:
+            rows = connection.execute(
+                "SELECT r.sha256, CASE WHEN octet_length(r.payload) <= wanted.max_bytes "
+                "THEN r.payload END FROM ml.releases AS r "
+                "JOIN unnest(%s::text[], %s::integer[]) AS wanted(sha256, max_bytes) "
+                "ON r.sha256 = wanted.sha256",
+                (list(limits), list(limits.values())),
+            ).fetchall()
+    except psycopg.Error as error:
+        raise Rejected(f"storage_read_rejected:{error.sqlstate or 'unavailable'}") from error
+    objects = {}
+    for identifier, content in rows:
+        if identifier not in limits or identifier in objects:
+            raise Rejected("storage_object_set_invalid")
+        if content is None or len(content) > limits[identifier]:
+            raise Rejected("release_storage_material_size")
+        if not content or digest(content) != identifier:
+            raise Rejected("storage_object_integrity_failed")
+        objects[identifier] = content
+    if objects.keys() != limits.keys():
+        raise Rejected("storage_object_missing")
+    return objects

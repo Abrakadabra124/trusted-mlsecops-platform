@@ -105,6 +105,40 @@ def initialize_campaign(root, state, image):
     return key, public
 
 
+# A reply uses at most 83 bytes including LF (two eight-digit fields and SHA-256).
+# Stay below kube_storage.admin's 65536-byte output limit even for repeated objects.
+_STAGE_BATCH_ROWS = 256
+_STAGE_BATCH_BYTES = 4 * 1024 * 1024  # Raw payload before hex encoding.
+
+
+def _stage_batch(state, batch):
+    inserts, readbacks, expected = [], [], []
+    for position, value in batch:
+        reference = digest(value)
+        inserts.append(f"('{reference}',decode('{bytes.hex(value)}','hex'))")
+        readbacks.append(
+            f"SELECT '{position}:' || encode(sha256(payload),'hex') || ':' || octet_length(payload) "
+            f"FROM ml.releases WHERE sha256='{reference}';"
+        )
+        expected.append(f"{position}:{reference}:{len(value)}")
+
+    # admin runs psql with ON_ERROR_STOP. Commit before reading so a truncated
+    # stdin cannot acknowledge uncommitted writes. Conflicts need the same SELECT.
+    sql = "\n".join(
+        (
+            "BEGIN;",
+            "INSERT INTO ml.releases (sha256,payload) VALUES",
+            ",\n".join(inserts),
+            "ON CONFLICT DO NOTHING;",
+            "COMMIT;",
+            *readbacks,
+        )
+    )
+    del inserts  # Drop the extra hex copy before admin encodes a large singleton.
+    if kube_storage.admin(state, sql) != "\n".join(expected):
+        raise Rejected("kube_promotion_stage_readback")
+
+
 def stage(state, package, policy, assurance=None, approval=None, reports=None):
     values = [
         *package["capsule"]["objects"].values(),
@@ -120,14 +154,17 @@ def stage(state, package, policy, assurance=None, approval=None, reports=None):
         or sum(map(len, values)) > 64 * 1024 * 1024
     ):
         raise Rejected("kube_promotion_stage_limit")
-    for value in values:
-        reference = digest(value)
-        observed = kube_storage.admin(
-            state,
-            f"INSERT INTO ml.releases (sha256,payload) VALUES ('{reference}',decode('{value.hex()}','hex')) ON CONFLICT DO NOTHING; SELECT encode(sha256(payload),'hex') || ':' || octet_length(payload) FROM ml.releases WHERE sha256='{reference}';",
-        )
-        if observed != f"{reference}:{len(value)}":
-            raise Rejected("kube_promotion_stage_readback")
+    # Each batch is atomic. On failure earlier immutable objects are safe to
+    # retry, but no promotion request is returned until every readback matches.
+    batch, size = [], 0
+    for position, value in enumerate(values, 1):
+        if batch and (len(batch) == _STAGE_BATCH_ROWS or size + len(value) > _STAGE_BATCH_BYTES):
+            _stage_batch(state, batch)
+            batch, size = [], 0
+        # A valid object larger than the regular byte budget travels alone.
+        batch.append((position, value))
+        size += len(value)
+    _stage_batch(state, batch)
     return {
         "schema_version": 1,
         "proposal_reference": digest(canonical(package["envelope"])),

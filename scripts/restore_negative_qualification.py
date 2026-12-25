@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from mlsecops.contracts import Rejected, digest
 from scripts import restore_negative_native as native
+from scripts.release_bundle_qualification import memory_release_objects
 
 
 class ArchiveFaults(unittest.TestCase):
@@ -295,6 +296,7 @@ class SharedSnapshot(unittest.TestCase):
                 side_effect=lambda p: {"user": "ml_promoter" if p == "promoter" else "ml_serving"},
             )
             stub(native.storage, "get", side_effect=get)
+            stub(native.storage, "get_release_objects", side_effect=memory_release_objects)
             stub(native.storage, "put", side_effect=put)
             stub(native.promoter, "controlled", side_effect=controlled)
             stub(native.serving_native, "site", side_effect=site)

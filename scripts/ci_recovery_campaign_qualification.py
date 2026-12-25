@@ -3,7 +3,9 @@
 import os
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
+from threading import Barrier, Event, current_thread
 from unittest.mock import patch
 
 from mlsecops import final_evidence as final
@@ -60,7 +62,9 @@ class Campaign(unittest.TestCase):
         )
         self.enterContext(patch.object(joint.acceptance, "report", side_effect=self.report))
         for gate, reader in joint.READERS.items():
-            self.enterContext(patch.object(reader, "capture", side_effect=self.retain))
+            self.enterContext(
+                patch.object(reader, "capture", side_effect=partial(self.retain, gate))
+            )
             self.enterContext(patch.object(reader, "replay", side_effect=self.replay))
 
     def step(self, key):
@@ -100,9 +104,11 @@ class Campaign(unittest.TestCase):
             metrics={"checks": count},
         )
 
-    def retain(self, root, state, *, pins, values, freeze, run_owner):
+    def retain(self, gate, root, state, *, pins, values, freeze, run_owner):
+        self.assertEqual(self.progress["stage"], gate)
+        if gate == "M16":
+            self.assertFalse((state / joint.recovery.REPORT).exists())
         self.assertEqual((values, freeze, run_owner), (SOURCE, self.freeze, OWNER))
-        gate = self.events[-1]
         reader = joint.READERS[gate]
         self.assertEqual(set(pins), set(reader.FIELDS))
         raw = bounded_read(state / reader.REPORT)
@@ -196,6 +202,66 @@ class Campaign(unittest.TestCase):
         )
         self.assertEqual(receipt["canary_pins"], pins["M16"])
         self.assertEqual(receipt["recovery_pins"], pins["M17"])
+
+    def test_archive_failure_drains_read_only_recovery_before_unpinning(self):
+        together = Barrier(2, timeout=5)
+        workers = []
+        failure = Rejected("canary-archive")
+
+        def report(gate, *args, **kwargs):
+            result = self.report(gate, *args, **kwargs)
+            if gate == "M17":
+                self.assertEqual(self.progress["stage"], "M16")
+                self.assertTrue((self.state / joint.canary.REPORT).is_file())
+                workers.append(current_thread())
+                together.wait()
+                raise Rejected("recovery-read")
+            return result
+
+        def archive(*args, **kwargs):
+            together.wait()
+            raise failure
+
+        with (
+            patch.object(joint.acceptance, "report", side_effect=report),
+            patch.object(joint.canary, "capture", side_effect=archive),
+            self.assertRaises(Rejected) as caught,
+        ):
+            self.capture()
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(len(workers), 1)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual(self.progress["stage"], "M16")
+        self.assertFalse((self.state / joint.recovery.REPORT).exists())
+        joint.recovery.capture.assert_not_called()
+
+    def test_recovery_failure_waits_for_canary_archive_and_never_writes_m17(self):
+        together = Barrier(2, timeout=5)
+        ready = Event()
+
+        def report(gate, *args, **kwargs):
+            result = self.report(gate, *args, **kwargs)
+            if gate == "M17":
+                together.wait()
+                ready.set()
+                raise Rejected("recovery-read")
+            return result
+
+        def archive(*args, **kwargs):
+            together.wait()
+            self.assertTrue(ready.wait(timeout=5))
+            self.assertEqual(self.progress["stage"], "M16")
+            return self.retain("M16", *args, **kwargs)
+
+        with (
+            patch.object(joint.acceptance, "report", side_effect=report),
+            patch.object(joint.canary, "capture", side_effect=archive),
+            self.assertRaisesRegex(Rejected, "recovery-read"),
+        ):
+            self.capture()
+        self.assertEqual(self.progress["stage"], "M17")
+        self.assertFalse((self.state / joint.recovery.REPORT).exists())
+        joint.recovery.capture.assert_not_called()
 
     def test_abort_at_capture_or_stop_blocks_the_live_reports(self):
         for step in ("traffic", "rollback", "restore", "stop"):
@@ -299,6 +365,13 @@ class Campaign(unittest.TestCase):
             self.capture()
         self.assertNotIn("M17", self.events)
         self.assertFalse((self.state / joint.RECEIPT).exists())
+
+        self.fault = "M17"
+        with self.assertRaisesRegex(Rejected, "recovery-gate"):
+            self.capture()
+        self.assertEqual(self.progress["stage"], "M17")
+        self.assertFalse((self.state / joint.recovery.REPORT).exists())
+        joint.recovery.capture.assert_not_called()
 
     def test_reject_mixed_or_partial_archives_and_failed_post_cleanup_replay(self):
         pins = self.capture()

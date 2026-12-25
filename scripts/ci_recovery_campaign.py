@@ -1,6 +1,7 @@
 """Run the original M16/M17 before producer shutdown, then reopen all three private archives."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import combinations
 
@@ -74,17 +75,18 @@ def capture(root, state, owner, progress):
             M16=dict(traffic_packet=traffic, rollback_packet=rollback),
             M17=dict(recovery_packet=primary),
         )
-        for gate, reader in READERS.items():
-            progress["stage"] = gate
-            result = acceptance.report(gate, "local-cpu", root, state=state)
+
+        def publish(gate, result):
             final.subset(
                 result,
                 dict(gate=gate, status="pass", exit_code=0, release_ready=False),
                 "recovery-gate",
             )
-            pin = producer.put(state, reader.REPORT, result)
-            pins[gate]["report"] = pin
-            verified = reader.capture(
+            pins[gate]["report"] = producer.put(state, READERS[gate].REPORT, result)
+
+        def retain(gate):
+            pin = pins[gate]["report"]
+            verified = READERS[gate].capture(
                 root,
                 state,
                 pins=pins[gate],
@@ -93,6 +95,20 @@ def capture(root, state, owner, progress):
                 run_owner=owner["run_owner"],
             )
             final.same(verified, {gate: pin}, "recovery-retention")
+
+        progress["stage"] = "M16"
+        publish("M16", acceptance.report("M16", "local-cpu", root, state=state))
+        # M17 only reads the stopped stores' evidence and its own backup. Keep all
+        # writes on the caller and finish the reader before restoring the pinned environment.
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            recovery_report = reader.submit(
+                acceptance.report, "M17", "local-cpu", root, state=state
+            )
+            retain("M16")
+            progress["stage"] = "M17"
+            result = recovery_report.result()
+        publish("M17", result)
+        retain("M17")
     return pins
 
 

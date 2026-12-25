@@ -3,11 +3,12 @@ import io
 import os
 import subprocess
 import tempfile
+import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from mlsecops import acceptance, reproducibility_gate
+from mlsecops import acceptance, contracts, reproducibility_gate
 from mlsecops.bootstrap import initialize
 from mlsecops.contracts import Rejected, canonical, digest, read_json, write_json
 from mlsecops.datasets import generate, prepare, publish_records, verify_dataset
@@ -15,6 +16,94 @@ from mlsecops.inventory import command, source_fingerprint
 from scripts import reproducibility_native
 from scripts.reproducibility import compare
 from scripts.reproducibility_native import projection, record_from
+
+
+class HostSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = self.root / "scripts"
+        self.folder.mkdir()
+
+    def test_rejects_oversized_or_unavailable_script(self):
+        path = self.folder / "bad.py"
+        with path.open("wb") as stream:
+            stream.truncate(16 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(Rejected, "artifact_too_large"):
+            reproducibility_gate.host_source(self.root)
+        path.unlink()
+        path.mkdir()
+        with self.assertRaisesRegex(Rejected, "artifact_file_type|artifact_unavailable"):
+            reproducibility_gate.host_source(self.root)
+
+    def test_rejects_change_during_read(self):
+        path = self.folder / "one.py"
+        path.write_bytes(b"one")
+        other = self.folder / "other.txt"
+        other.write_bytes(b"two")
+        original = os.fstat
+        first = True
+
+        def changed(fd):
+            nonlocal first
+            metadata = original(fd)
+            if os.path.samestat(metadata, path.stat()):
+                if not first:
+                    return other.stat()
+                first = False
+            return metadata
+
+        with patch.object(os, "fstat", side_effect=changed):
+            with self.assertRaisesRegex(Rejected, "artifact_changed"):
+                reproducibility_gate.host_source(self.root)
+
+    def test_rejects_links_and_stale_parent_without_dir_fd(self):
+        path = self.folder / "one.py"
+        path.write_bytes(b"one")
+        stamp = contracts._stamp(self.folder.lstat())
+        for method in ("is_symlink", "is_junction"):
+            with patch.object(Path, method, return_value=True):
+                with self.assertRaisesRegex(Rejected, "symlink_rejected"):
+                    reproducibility_gate._script_digest(path, {}, stamp)
+        with self.assertRaisesRegex(Rejected, "artifact_changed"):
+            reproducibility_gate._script_digest(path, {}, contracts._stamp(self.root.lstat()))
+
+    def test_rejects_directory_replacement_before_returning(self):
+        path = self.folder / "one.py"
+        path.write_bytes(b"one")
+        read = reproducibility_gate._script_digest
+
+        def replace(*args):
+            result = read(*args)
+            self.folder.rename(self.root / "original")
+            self.folder.mkdir()
+            path.write_bytes(b"two")
+            return result
+
+        with patch.object(reproducibility_gate, "_script_digest", side_effect=replace):
+            with self.assertRaisesRegex(Rejected, "artifact_changed"):
+                reproducibility_gate.host_source(self.root)
+
+    def test_bounded_parent_walks_and_fresh_content_per_call(self):
+        self.assertEqual(reproducibility_gate.host_source(self.root), digest(canonical({})))
+        files = {f"{i}.py": bytes([i]) for i in range(6)}
+        for name, data in files.items():
+            (self.folder / name).write_bytes(data)
+        (self.folder / "extra.txt").write_bytes(b"ignored")
+        path = self.folder / "2.py"
+        stamp = path.stat()
+        for value in (b"X", b"Y"):
+            files[path.name] = value
+            path.write_bytes(value)
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            with (
+                patch.object(contracts, "_parent", wraps=contracts._parent) as walks,
+                patch.object(os, "open", wraps=os.open) as opened,
+            ):
+                result = reproducibility_gate.host_source(self.root)
+            names = [Path(call.args[0]).name for call in opened.call_args_list]
+            self.assertCountEqual([n for n in names if n.endswith(".py")], files)
+            self.assertEqual(result, digest(canonical({k: digest(v) for k, v in files.items()})))
+            self.assertLessEqual(walks.call_count, 2)
 
 
 def fixture(root, state):
@@ -383,4 +472,6 @@ def qualify():
 
 
 if __name__ == "__main__":
+    if not unittest.main(argv=[__name__], exit=False).result.wasSuccessful():
+        raise SystemExit(1)
     print(canonical(qualify()).decode())

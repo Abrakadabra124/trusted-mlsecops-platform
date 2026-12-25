@@ -32,12 +32,16 @@ on:
       - 'scripts/kube_trust_probe_qualification.py'
       - 'scripts/security_event_provision_qualification.py'
       - 'scripts/kube_security_events_qualification.py'
+      - 'scripts/kube_security_outage_operator.py'
+      - 'scripts/kube_security_outage_operator_qualification.py'
       - 'scripts/kube_resource_readback_qualification.py'
       - 'scripts/image_node_observation_qualification.py'
       - 'scripts/image_cilium_agent_inventory_qualification.py'
       - 'scripts/controller_bootstrap_readback_qualification.py'
       - 'mlsecops/controller_bootstrap.py'
       - 'scripts/promotion_gate_qualification.py'
+      - 'scripts/kube_promotion_native.py'
+      - 'scripts/kube_promotion_native_qualification.py'
       - 'scripts/ci_primary_draft.py'
       - 'scripts/ci_primary_draft_qualification.py'
       - 'scripts/controller_serving_handoff.py'
@@ -53,6 +57,8 @@ on:
       - 'scripts/r1_walkthrough.py'
       - 'scripts/r1_*_qualification.py'
       - 'mlsecops/reproducibility_offline.py'
+      - 'mlsecops/reproducibility_gate.py'
+      - 'scripts/reproducibility_gate_qualification.py'
       - 'scripts/final_evidence_qualification.py'
       - 'mlsecops/final_evidence.py'
       - '.github/workflows/m18-offline.yml'
@@ -91,6 +97,7 @@ jobs:
         run: |
           uv run --locked python -B -W error -m unittest scripts.image_node_observation_qualification scripts.image_cilium_agent_inventory_qualification scripts.controller_bootstrap_readback_qualification scripts.promotion_gate_qualification scripts.ci_primary_draft_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_serving_recovery_qualification scripts.r1_walkthrough_qualification scripts.ci_store_access_qualification
+          uv run --locked python -B -W error -m unittest scripts.kube_security_outage_operator_qualification scripts.kube_promotion_native_qualification scripts.reproducibility_gate_qualification.HostSourceTests
       - name: Refuse missing private owner inputs on a clean checkout
         run: |
           uv run --locked python -B -W error - <<'PY'

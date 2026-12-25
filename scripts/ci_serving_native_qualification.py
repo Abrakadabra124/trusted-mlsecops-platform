@@ -8,7 +8,8 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,6 +39,34 @@ PIN_NAMES = (
     "M15_KEYS_SHA256",
     "M15_TRUST_SHA256",
     "SERVING_RETENTION",
+)
+TO_MATERIALIZE = (
+    "producer_cleanup",
+    "isolation_resume",
+    "seal",
+    "recovery",
+    "traffic",
+    "rollback",
+    "restore",
+    "restore_cleanup",
+    "restore_recheck",
+    "M16_report_capture",
+    "M17_report_capture",
+    "producer_offline",
+    "materialize",
+)
+TO_M13 = (
+    *TO_MATERIALIZE,
+    "upstream",
+    "consumer_tls",
+    "consumer_sql",
+    "candidate_import",
+    "validation_import",
+    "retention_start",
+    "consumer_cluster",
+    "M13_check",
+    "M13_fresh",
+    "M13_report_start",
 )
 
 
@@ -436,6 +465,90 @@ class DriverTests(unittest.TestCase):
         ]
         self.assertIn(statement, locations)
 
+    def timed_interruption(self, fault, stage, phases):
+        campaign = self.m.recovery_campaign
+        self.faults[fault] = KeyboardInterrupt("PRIVATE-interrupted")
+
+        def report(gate, profile, root, *, state):
+            if gate in campaign.READERS:
+                return dict(gate=gate, status="pass", exit_code=0, release_ready=False)
+            return self.gate(gate, profile, root, state=state)
+
+        for gate, reader in campaign.READERS.items():
+            self.mock(reader, "capture", lambda *a, pins, g=gate, **kw: {g: pins["report"]})
+        with (
+            patch.dict(os.environ, M05_ORIGINAL_RECEIPT="4" * 64),
+            patch.object(self.m.isolation_campaign, "resume", return_value=self.owner),
+            patch.object(campaign.restore, "hosted"),
+            patch.object(campaign.producer, "run_owner", return_value=OWNER),
+            patch.object(campaign.rollout, "traffic", return_value={}),
+            patch.object(campaign.rollout, "controlled_rollback", return_value={}),
+            patch.object(campaign.restore, "capture", return_value={}),
+            patch.object(campaign.restore, "stop"),
+            patch.object(self.m.acceptance, "report", report),
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            patch.object(self.m, "monotonic_ns", side_effect=count(98765432101234, 10**9)),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(self.m.main(["with-recovery", "with-isolation"]), 1)
+        result = decode(out.getvalue().encode())
+        self.check_public(result)
+        self.assertEqual((result["status"], result["stage"]), ("fail", stage))
+        self.assertIn(fault, self.events)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        row = decode(err.getvalue().encode())
+        offsets = (*phases, "failure", "total")
+        self.assertEqual(
+            row,
+            dict(
+                scope="serving-timing-only",
+                elapsed_seconds={name: i for i, name in enumerate(offsets, 1)},
+                release_ready=False,
+            ),
+        )
+        self.assertIs(row["release_ready"], False)
+        self.assertTrue(all(type(s) is int for s in row["elapsed_seconds"].values()))
+        return result
+
+    def test_timing_interrupted_before_import(self):
+        result = self.timed_interruption("materialize", "materialize", TO_MATERIALIZE)
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.assertNotIn("import_candidate", self.events)
+        self.assertFalse(self.gates_done)
+
+    def test_timing_interrupted_after_import_during_m13(self):
+        result = self.timed_interruption("M13", "M13", TO_M13)
+        self.assertIn("import_validation", self.events)
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.gates_done)
+
+    def test_timing_interrupted_after_m13(self):
+        result = self.timed_interruption(
+            "transition_M13", "transition_M13", (*TO_M13, "M13_report_end", "transition_M13")
+        )
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
+        self.assertEqual(self.gates_done, ["M13"])
+        self.assertNotIn("preflight_M14", self.events)
+
+    def test_timing_is_bounded_and_local_to_one_run(self):
+        start = 12345678901234
+        with (
+            patch.object(
+                self.m,
+                "monotonic_ns",
+                side_effect=[start, start - 1, start + 1999999999, start + 9999 * 10**9],
+            ),
+            self.m.timing() as offsets,
+        ):
+            self.m._mark("PRIVATE-stage")
+            self.m._mark(["PRIVATE"])
+            self.m._mark("seal")
+            self.m._mark("recovery")
+        self.m._mark("materialize")
+        self.assertEqual(offsets, dict(seal=0, recovery=1, total=5400))
+
     def test_recovery_mode_pins_before_consumer_and_joins_after_export_replay(self):
         proof = {"M16": {"report": "6" * 64}, "M17": {"report": "7" * 64}}
 
@@ -461,8 +574,10 @@ class DriverTests(unittest.TestCase):
             patch.object(self.m.recovery_campaign, "join", join),
             patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
             redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
         ):
             self.assertEqual(self.m.main(["with-recovery"]), 0)
+        self.assertEqual(err.getvalue(), "")
         result = decode(out.getvalue().encode())
         self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 1))
         self.assertEqual(
@@ -487,8 +602,12 @@ class DriverTests(unittest.TestCase):
             patch.object(self.m.recovery_campaign, "capture", side_effect=Rejected("private")),
             patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
             redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
         ):
             self.assertEqual(self.m.main(["with-recovery", "with-isolation"]), 1)
+        offsets = decode(err.getvalue().encode())["elapsed_seconds"]
+        self.assertEqual(set(offsets), {*TO_MATERIALIZE[:4], "failure", "total"})
+        self.check_public(decode(out.getvalue().encode()))
         self.assertEqual(self.events.count("resume"), 1)
         self.assertNotIn("proposal", self.events)
         self.assertIn("seal_validation", self.events)
@@ -651,8 +770,10 @@ class DriverTests(unittest.TestCase):
             patch.object(self.m.lifecycle.Lifecycle, "load", self.native_load),
             patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
             redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
         ):
             self.assertEqual(self.m.main([]), 1)
+        self.assertEqual(err.getvalue(), "")
         result = decode(out.getvalue().encode())
         self.check_public(result)
         self.assertEqual((result["status"], result["stage"]), ("fail", "materialize"))
@@ -808,8 +929,9 @@ class DriverTests(unittest.TestCase):
 
     def test_cli_arguments_closed_and_stdout_contains_only_projection(self):
         out = io.StringIO()
-        with redirect_stdout(out):
+        with redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
             code = self.m.main(["PRIVATE-invalid"])
+        self.assertEqual(err.getvalue(), "")
         self.assertEqual(code, 1)
         result = decode(out.getvalue().encode())
         self.assertEqual(result["stage"], "arguments")
@@ -819,10 +941,14 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.execute()["status"], "pass")
         self.assertFalse(self.state.exists())
         before = self.events.count("proposal")
-        with patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")):
-            out = io.StringIO()
-            with redirect_stdout(out), patch.object(sys, "argv", ["ci_serving_native", "cleanup"]):
-                code = self.m.main()
+        with (
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            patch.object(sys, "argv", ["ci_serving_native", "cleanup"]),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            code = self.m.main()
+        self.assertEqual(err.getvalue(), "")
         self.assertEqual(code, 0)
         self.assertEqual(decode(out.getvalue().encode())["cleanup_counts"]["verified"], 4)
         self.assertEqual(before, self.events.count("proposal"))
@@ -900,13 +1026,32 @@ class DriverTests(unittest.TestCase):
         self.m.exporter.replay.assert_not_called()
 
     def test_actual_fractional_boundary_after_bootstrap_blocks_m13_without_renewal(self):
-        result = self.execute_with_reserve(after_start=599.99)
+        with self.m.timing() as offsets:
+            result = self.execute_with_reserve(after_start=599.99)
+        self.assertIn("M13_check", offsets)
+        self.assertIn("M13_fresh", offsets)
+        self.assertNotIn("M13_report_start", offsets)
         self.assert_reserve_refusal(result, "M13")
         self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 0))
         self.assertFalse(self.gates_done)
 
     def test_599_seconds_before_m14_preserves_only_m13_without_renewal(self):
-        result = self.execute_with_reserve(after_start=600, after_m13=599)
+        with self.m.timing() as offsets:
+            result = self.execute_with_reserve(after_start=600, after_m13=599)
+        self.assertEqual(
+            list(offsets)[-9:],
+            [
+                "M13_check",
+                "M13_fresh",
+                "M13_report_start",
+                "M13_report_end",
+                "transition_M13",
+                "M14_check",
+                "M14_fresh",
+                "failure",
+                "total",
+            ],
+        )
         self.assert_reserve_refusal(result, "M14")
         self.assertEqual(result["gate_counts"], dict(M13=1, M14=0, M15=0))
         self.assertEqual(self.gates_done, ["M13"])
@@ -919,7 +1064,13 @@ class DriverTests(unittest.TestCase):
         )
 
     def test_exactly_600_seconds_before_m14_allows_remaining_gates(self):
-        result = self.execute_with_reserve(after_start=601, after_m13=600)
+        with self.m.timing() as offsets:
+            result = self.execute_with_reserve(after_start=601, after_m13=600)
+        self.assertEqual(
+            list(offsets)[-5:],
+            ["M14_check", "M14_fresh", "M14_report_start", "M14_report_end", "total"],
+        )
+        self.assertNotIn("failure", offsets)
         self.assertEqual((result["status"], result["stage"]), ("pass", "complete"))
         self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 1))
         self.assertEqual(self.gates_done, list(GATES))

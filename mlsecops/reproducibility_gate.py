@@ -4,6 +4,7 @@ import re
 import uuid
 from pathlib import Path
 
+from mlsecops import contracts
 from mlsecops.contracts import (
     Rejected,
     bounded_read,
@@ -21,12 +22,49 @@ from mlsecops.pipeline import load_candidate
 NAMES = ("repeat-1", "repeat-2", "repeat-3", "seed", "data", "environment")
 
 
+def _script_digest(path, options, directory_stamp):
+    # Use the same file checks as bounded_read inside one shared parent walk.
+    if not options:
+        if path.is_symlink() or path.is_junction():
+            raise Rejected("symlink_rejected")
+        if contracts._stamp(path.parent.lstat()) != directory_stamp:
+            raise Rejected("artifact_changed")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path.name if options else path, flags | getattr(os, "O_BINARY", 0), **options)
+    try:
+        before = os.fstat(fd)
+        contracts._regular(before)
+        limit = 16 * 1024 * 1024
+        if before.st_size > limit:
+            raise Rejected("artifact_too_large")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            content = source.read(before.st_size + 1)
+        after = os.fstat(fd)
+        contracts._regular(after)
+        if len(content) > limit:
+            raise Rejected("artifact_too_large")
+        if len(content) != before.st_size or contracts._stamp(before) != contracts._stamp(after):
+            raise Rejected("artifact_changed")
+        return digest(content)
+    finally:
+        os.close(fd)
+
+
 def host_source(root):
-    return digest(
-        canonical(
-            {path.name: digest(bounded_read(path)) for path in (root / "scripts").glob("*.py")}
-        )
-    )
+    folder = (root / "scripts").absolute()
+    paths = list(folder.glob("*.py"))
+    if not paths:
+        return digest(canonical({}))
+    # Pin the scripts directory only for this scan. Recheck its binding before returning.
+    with contracts._parent(paths[0]) as (_, options):
+        directory = os.fstat(options["dir_fd"]) if options else folder.lstat()
+        stamp = contracts._stamp(directory)
+        hashes = {path.name: _script_digest(path, options, stamp) for path in paths}
+        with contracts._parent(paths[0]) as (_, current):
+            end = os.fstat(current["dir_fd"]) if current else folder.lstat()
+            if contracts._stamp(end) != stamp:
+                raise Rejected("artifact_changed")
+    return digest(canonical(hashes))
 
 
 def reconcile(root, state, evidence, reader):

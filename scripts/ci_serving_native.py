@@ -4,8 +4,10 @@ import os
 import secrets
 import sys
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from pathlib import Path
+from time import monotonic_ns
 
 from mlsecops import acceptance, storage, storage_bootstrap, storage_pki
 from mlsecops.contracts import (
@@ -87,6 +89,79 @@ STAGES = (
     "complete",
 )
 
+_TIMING = ContextVar("serving_timing", default=None)
+_PHASES = (
+    "producer_cleanup",
+    "isolation_resume",
+    "seal",
+    "recovery",
+    "traffic",
+    "rollback",
+    "restore",
+    "restore_cleanup",
+    "restore_recheck",
+    "M16_report_capture",
+    "M17_report_capture",
+    "producer_offline",
+    "materialize",
+    "upstream",
+    "consumer_tls",
+    "consumer_sql",
+    "candidate_import",
+    "validation_import",
+    "retention_start",
+    "consumer_cluster",
+    "M13_check",
+    "M13_fresh",
+    "M13_report_start",
+    "M13_report_end",
+    "transition_M13",
+    "M14_check",
+    "M14_fresh",
+    "M14_report_start",
+    "M14_report_end",
+    "failure",
+    "total",
+)
+
+
+def _mark(phase):
+    """Keep the first offset only, including the first failure before cleanup retries."""
+    active = _TIMING.get()
+    if active is not None and type(phase) is str and phase in _PHASES:
+        started, elapsed = active
+        if phase not in elapsed:
+            elapsed[phase] = min(5400, max(0, (monotonic_ns() - started) // 1_000_000_000))
+
+
+@contextmanager
+def timing():
+    elapsed = {}
+    token = _TIMING.set((monotonic_ns(), elapsed))
+    try:
+        yield elapsed
+    finally:
+        try:
+            _mark("total")
+        finally:
+            _TIMING.reset(token)
+
+
+class _Progress(dict):
+    """Observe existing stage writes, including those inside recovery_campaign.capture."""
+
+    def __setitem__(self, key, value):
+        if key == "stage" and type(value) is str:
+            if value == "restore" and self.get("stage") == "restore_cleanup":
+                _mark("restore_recheck")
+            elif value in ("M16", "M17"):
+                _mark(value + "_report_capture")
+            elif value in ("M13", "M14"):
+                _mark(value + "_check")
+            else:
+                _mark(value)
+        super().__setitem__(key, value)
+
 
 def need(value):
     if not value:
@@ -137,6 +212,7 @@ def cleanup_on_error(producer, original, run_owner, progress):
     try:
         yield
     except BaseException as primary:
+        _mark("failure")
         try:
             recover(producer, original, run_owner, progress)
         except BaseException:
@@ -224,11 +300,14 @@ def consumer(
         pins(owner["freeze"])
         os.environ["SERVING_RETENTION"] = retention_pin
         need(driver.source(root, driver.IMAGE) == original)
+        _mark(gate + "_fresh")
         values, current = bridge._fresh(root, state, owner)
         for packet in sealed.values():
             bridge._window(packet["context"], values, current)
         serving_retention.preflight(root, state, retention_pin, original["source_revision"], gate)
+        _mark(gate + "_report_start")
         report = acceptance.report(gate, "local-cpu", root, state=state)
+        _mark(gate + "_report_end")
         reports[gate] = driver.put(state, "evidence/" + gate + ".json", report)
         driver.put(producer, DIRECTORY + "/" + gate + ".json", report)
         need(
@@ -298,6 +377,7 @@ def run(root, producer, progress, *, with_recovery=False, with_isolation=False):
         progress["stage"] = "seal"
         reports, sealed = campaign.seal_serving(root, producer, owner, key)
         if with_recovery:
+            _mark("recovery")
             recovery_pins = recovery_campaign.capture(root, producer, owner, progress)
         progress["stage"] = "producer_offline"
         m17_recovery_native.stop_owned(producer)
@@ -359,6 +439,7 @@ def run(root, producer, progress, *, with_recovery=False, with_isolation=False):
         need(driver.source(root, driver.IMAGE) == original)
         need(shared_serving_receipt.offline_pin(producer) == offline)
     except BaseException as primary:
+        _mark("failure")
         # Also covers failure before begin and after either owning context exited.
         # A missing witness is refusal, not permission to adopt or delete by name.
         try:
@@ -401,7 +482,8 @@ def projection(progress, passed):
 
 def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
     producer = root / ".runtime"
-    progress = dict(stage="preflight", gate_counts={}, cleanup={})
+    progress_type = _Progress if _TIMING.get() is not None else dict
+    progress = progress_type(stage="preflight", gate_counts={}, cleanup={})
     try:
         with (
             driver.private_output(producer, "serving-cleanup" if cleanup else "serving-run"),
@@ -428,6 +510,7 @@ def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
                 raise
         progress["stage"] = "complete"
     except BaseException as error:
+        _mark("failure")
         result = projection(progress, False)
         if result["stage"] in (*GATES, "restore", "restore_cleanup", "materialize", "cleanup"):
             sites = driver.failure_sites(error)
@@ -454,12 +537,17 @@ def main(argv=None):
     if not isolated and args not in ([], ["cleanup"], ["with-recovery"]):
         result = projection(dict(stage="arguments", gate_counts={}, cleanup={}), False)
     else:
-        result = execute(
-            Path(__file__).resolve().parents[1],
-            cleanup=args == ["cleanup"],
-            with_recovery=isolated or args == ["with-recovery"],
-            with_isolation=isolated,
-        )
+        with timing() if isolated else nullcontext() as elapsed:
+            result = execute(
+                Path(__file__).resolve().parents[1],
+                cleanup=args == ["cleanup"],
+                with_recovery=isolated or args == ["with-recovery"],
+                with_isolation=isolated,
+            )
+        if elapsed is not None:
+            row = dict(scope="serving-timing-only", elapsed_seconds=elapsed, release_ready=False)
+            with suppress(OSError, ValueError):
+                print(canonical(row).decode(), file=sys.stderr)
     print(canonical(result).decode())
     return int(result["status"] != "pass")
 

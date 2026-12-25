@@ -151,6 +151,13 @@ class KubernetesTrustContracts(unittest.TestCase):
             return copy.deepcopy(self.objects.get(kube_storage.reference(document)))
 
         def kubectl(state, arguments, document=None, **kwargs):
+            if arguments == ["get", "-f", "-", "-o", "name", "--ignore-not-found"]:
+                names = [
+                    f"{item['kind']}/{item['metadata']['name']}\n"
+                    for item in document["items"]
+                    if kube_storage.reference(item) in self.objects
+                ]
+                return SimpleNamespace(stdout="".join(names).encode())
             if arguments == ["get", "-f", "-", "-o", "json"]:
                 return SimpleNamespace(
                     stdout=canonical(

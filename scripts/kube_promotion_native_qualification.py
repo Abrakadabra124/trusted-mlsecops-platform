@@ -210,20 +210,31 @@ class KubernetesPromotionNativeContracts(unittest.TestCase):
             "envelope": {"release": 1},
         }
 
-    def test_staging_retains_exact_references_and_requires_readback(self):
-        values = [
+    @staticmethod
+    def stage_values():
+        return [
             b"model",
             canonical({"capsule": 1}),
             b"description",
             canonical({"release": 1}),
             canonical({"policy": 1}),
+        ]
+
+    @staticmethod
+    def replies(values, start=1):
+        return [f"{i}:{digest(value)}:{len(value)}" for i, value in enumerate(values, start)]
+
+    def test_staging_retains_exact_references_and_requires_readback(self):
+        values = self.stage_values() + [
             canonical({"assurance": 1}),
             canonical({"approval": 1}),
             b"report",
         ]
+        # Exercise admin and its psql flags, stopping before any process or database.
+        output = "\n".join(self.replies(values)) + "\n"
         with patch.object(
-            target.kube_storage, "admin", side_effect=[f"{digest(v)}:{len(v)}" for v in values]
-        ) as execute:
+            target.kube_storage, "binary_command", return_value=output.encode()
+        ) as run:
             request = target.stage(
                 "state",
                 self.package(),
@@ -232,22 +243,153 @@ class KubernetesPromotionNativeContracts(unittest.TestCase):
                 {"approval": 1},
                 {"M01": b"report"},
             )
-            self.assertEqual(request["proposal_reference"], digest(canonical({"release": 1})))
-            self.assertEqual(request["approval_reference"], digest(canonical({"approval": 1})))
-            self.assertEqual(execute.call_count, len(values))
-            self.assertTrue(
-                all("ON CONFLICT DO NOTHING" in call.args[1] for call in execute.call_args_list)
-            )
+        self.assertEqual(
+            request,
+            {
+                "schema_version": 1,
+                "proposal_reference": digest(values[3]),
+                "policy_reference": digest(values[4]),
+                "assurance_reference": digest(values[5]),
+                "approval_reference": digest(values[6]),
+            },
+        )
+        run.assert_called_once()
+        (args,) = run.call_args.args
+        self.assertIn("ON_ERROR_STOP=1", args)
+        self.assertIn("-qAt", args)
+        self.assertIn("-i", args)
+        self.assertNotIn("INSERT", " ".join(args))
+        self.assertEqual(run.call_args.kwargs["output_limit"], 65536)
+        sql = run.call_args.kwargs["content"].decode("ascii")
+        insert, reads = sql.split("ON CONFLICT DO NOTHING;\nCOMMIT;\n")
+        self.assertTrue(
+            insert.startswith("BEGIN;\nINSERT INTO ml.releases (sha256,payload) VALUES\n")
+        )
+        self.assertEqual(
+            insert.split("VALUES\n")[1].strip().split(",\n"),
+            [f"('{digest(v)}',decode('{v.hex()}','hex'))" for v in values],
+        )
+        self.assertEqual(
+            reads.splitlines(),
+            [
+                f"SELECT '{i}:' || encode(sha256(payload),'hex') || ':' || octet_length(payload) "
+                f"FROM ml.releases WHERE sha256='{digest(value)}';"
+                for i, value in enumerate(values, 1)
+            ],
+        )
+
         with patch.object(
-            target.kube_storage, "admin", side_effect=[f"{digest(v)}:{len(v)}" for v in values[:5]]
+            target.kube_storage, "admin", return_value="\n".join(self.replies(values[:5]))
         ):
             request = target.stage("state", self.package(), {"policy": 1})
             self.assertIsNone(request["assurance_reference"])
+            self.assertIsNone(request["approval_reference"])
+
+    def test_staging_preserves_repeats_and_readback_on_conflict(self):
+        repeated = b"'\x00\n\\;"
+        reports = dict.fromkeys(range(100), repeated)
+        values = self.stage_values() + list(reports.values())
+        with patch.object(
+            target.kube_storage, "admin", return_value="\n".join(self.replies(values))
+        ) as admin:
+            first = target.stage("state", self.package(), {"policy": 1}, reports=reports)
+            retry = target.stage("state", self.package(), {"policy": 1}, reports=reports)
+        self.assertEqual(retry, first)
+        self.assertEqual(admin.call_count, 2)
+        self.assertEqual(admin.call_args_list[0], admin.call_args_list[1])
+        state, sql = admin.call_args.args
+        self.assertEqual(state, "state")
+        self.assertEqual(sql.count("ON CONFLICT DO NOTHING;"), 1)
+        self.assertNotIn("RETURNING", sql)
+        self.assertEqual(sql.count(f"decode('{repeated.hex()}','hex')"), 100)
+        self.assertEqual(sql.count(f"WHERE sha256='{digest(repeated)}'"), 100)
+
+    def test_every_staged_row_must_match_including_repeated_positions(self):
+        reports = {"a": b"same", "b": b"same"}
+        replies = self.replies(self.stage_values() + list(reports.values()))
+        for i, row in enumerate(replies):
+            before, after = replies[:i], replies[i + 1 :]
+            position, sha, size = row.split(":")
+            for replacement in (
+                [],
+                [row, row],
+                [""],
+                ["changed"],
+                [f"{position}:{sha}:0"],
+                [f"{position}:{digest(b'wrong')}:{size}"],
+                [replies[i - 1]],
+            ):
+                reply = "\n".join(before + replacement + after)
+                with (
+                    self.subTest(index=i, replacement=replacement),
+                    patch.object(target.kube_storage, "admin", return_value=reply),
+                    self.assertRaisesRegex(Rejected, "stage_readback"),
+                ):
+                    target.stage("state", self.package(), {"policy": 1}, reports=reports)
+        for i in (0, len(replies) - 2):
+            swapped = replies.copy()
+            swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+            with (
+                patch.object(target.kube_storage, "admin", return_value="\n".join(swapped)),
+                self.assertRaisesRegex(Rejected, "stage_readback"),
+            ):
+                target.stage("state", self.package(), {"policy": 1}, reports=reports)
+
+    def test_row_bound_keeps_output_below_transport_limit_and_sequence_across_batches(self):
+        limit = target._STAGE_BATCH_ROWS
+        # 8 decimal digits each for position and byte count, two colons, SHA-256 and LF.
+        self.assertLessEqual(limit * (8 + 8 + 2 + 64 + 1), 65536)
+        base = self.stage_values()
+        reports = dict.fromkeys(range(limit + 1 - len(base)), b"same")
+        replies = self.replies(base + list(reports.values()))
+        with patch.object(
+            target.kube_storage, "admin", side_effect=["\n".join(replies[:-1]), replies[-1]]
+        ) as admin:
+            target.stage("state", self.package(), {"policy": 1}, reports=reports)
+        self.assertEqual([c.args[1].count("SELECT ") for c in admin.call_args_list], [limit, 1])
+        self.assertIn(f"SELECT '{limit + 1}:'", admin.call_args.args[1])
+
+    def test_byte_boundary_and_single_large_object(self):
+        base = self.stage_values()
+        limit = sum(map(len, base))
+        large = b"x" * (limit + 1)
+        extra = [large, b"y", b"z" * (limit - 1)]
+        lines = self.replies(base + extra)
         with (
-            patch.object(target.kube_storage, "admin", return_value="changed"),
-            self.assertRaisesRegex(Rejected, "stage_readback"),
+            patch.object(target, "_STAGE_BATCH_BYTES", limit),
+            patch.object(target, "MAX_BYTES", len(large)),
+            patch.object(
+                target.kube_storage,
+                "admin",
+                side_effect=["\n".join(lines[:-3]), lines[-3], "\n".join(lines[-2:])],
+            ) as admin,
         ):
-            target.stage("state", self.package(), {"policy": 1})
+            target.stage("state", self.package(), {"policy": 1}, reports=dict(enumerate(extra)))
+        self.assertEqual([c.args[1].count("SELECT ") for c in admin.call_args_list], [5, 1, 2])
+        self.assertIn(large.hex(), admin.call_args_list[1].args[1])
+
+    def test_failed_batch_does_not_continue_or_return_a_request(self):
+        first = "\n".join(self.replies(self.stage_values()[:2]))
+        for failure in (Rejected("backup_process_failed_or_warned"), "truncated", first):
+            with (
+                self.subTest(failure=failure),
+                patch.object(target, "_STAGE_BATCH_ROWS", 2),
+                patch.object(target.kube_storage, "admin", side_effect=[first, failure]) as admin,
+                self.assertRaises(Rejected),
+            ):
+                target.stage("state", self.package(), {"policy": 1})
+            self.assertEqual(admin.call_count, 2)
+
+    def test_invalid_tail_or_aggregate_over_limit_rejects_before_first_batch(self):
+        chunk = b"a" * (1024 * 1024)
+        for reports in (dict.fromkeys(range(64), chunk), {0: chunk, 1: b""}):
+            with (
+                patch.object(target, "_STAGE_BATCH_ROWS", 1),
+                patch.object(target.kube_storage, "admin") as admin,
+                self.assertRaisesRegex(Rejected, "stage_limit"),
+            ):
+                target.stage("state", self.package(), {"policy": 1}, reports=reports)
+            admin.assert_not_called()
 
     def test_oversized_or_invalid_content_never_starts_sql_writes(self):
         for content in (b"", "not-bytes"):

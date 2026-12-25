@@ -2,6 +2,7 @@
 
 import dataclasses
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from mlsecops import security_events as events
 from mlsecops import security_outage_exchange as exchange
@@ -225,6 +226,21 @@ def verify_recovery(boundary, recovery, authority, *, timeline):
         raise Rejected("security_outage_signed_evidence_invalid") from None
 
 
+def _read_journals(state, profile, marker, *, private):
+    # Recovery health has already drained the promoter and confirmed admission.
+    # The collector has its own volume. Keep the temporary promoter Job and its
+    # cleanup on the caller, and join the collector even if that Job fails.
+    collect = audit.private_collector if private else audit.collector
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        inbox = reader.submit(collect, state, marker)
+        outbox = (
+            audit.private_outbox(state, profile)
+            if private
+            else audit.job(state, profile, audit.PROMOTER)
+        )
+        return outbox, inbox.result()
+
+
 class Coordinator:
     def __init__(self, state, profile, campaign, reference, context, golden):
         exchange.identity(campaign, 32)
@@ -332,8 +348,7 @@ class Coordinator:
             marker = audit.kube_security_events.validate(self.state, profile=self.profile)
             if marker != self.marker:
                 raise Rejected("security_outage_collector_identity_changed")
-            outbox = audit.job(self.state, self.profile, audit.PROMOTER)
-            inbox = audit.collector(self.state, marker)
+            outbox, inbox = _read_journals(self.state, self.profile, marker, private=False)
             pending = self.boundary["pending"]
             sent = [r for r in outbox["records"] if r["id"] == pending["event_id"]]
             received = [r for r in inbox["records"] if r["id"] == pending["event_id"]]
@@ -354,13 +369,16 @@ class Coordinator:
                 "fault_removed_at_ms": fault_removed_at_ms,
             }
             authority = owner_authority(self.state, marker=marker)
+            private_outbox, private_inbox = _read_journals(
+                self.state, self.profile, marker, private=True
+            )
             recovery = {
                 **recovery,
                 "signed_evidence": {
                     "schema_version": 1,
                     **{k: authority[k] for k in ("registry", "registry_root", "registry_sha256")},
-                    "outbox": audit.private_outbox(self.state, self.profile),
-                    "collector": audit.private_collector(self.state, marker),
+                    "outbox": private_outbox,
+                    "collector": private_inbox,
                 },
             }
             verify_recovery(self.boundary, recovery, authority, timeline=None)
@@ -512,8 +530,9 @@ class Coordinator:
         content = bounded_read(self.destination / "packet.json", exchange.MAX_PACKET)
         if digest(content) != self.packet_hash:
             raise Rejected("security_outage_packet_changed")
+        packet = decode(content, exchange.MAX_PACKET)
         result = security_outage_packet.verify(
-            decode(content, exchange.MAX_PACKET),
+            packet,
             reference=self.reference,
             context=self.context,
             golden=self.golden,
@@ -521,7 +540,7 @@ class Coordinator:
         )
         if result != self.summary:
             raise Rejected("security_outage_summary_changed")
-        security_outage_packet.verify_timeline(decode(content, exchange.MAX_PACKET), self.timeline)
+        security_outage_packet.verify_timeline(packet, self.timeline)
         recovery = decode(
             bounded_read(self.destination / "recovery.json", MAX_RECOVERY), MAX_RECOVERY
         )

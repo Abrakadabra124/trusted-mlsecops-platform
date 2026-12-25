@@ -309,9 +309,14 @@ def load(client, reference, *, publisher_public):
         material_bundle.MAX_ENVELOPE_BYTES,
     )
     capsule_index = material_bundle._index(capsule_envelope, publisher_public)
+    limits = {payload["materials"][name]: release_policy.MAX_DOCUMENT for name in DOCUMENTS}
+    for item in capsule_index["objects"]:
+        ref = item["sha256"]
+        limits[ref] = min(limits.get(ref, item["bytes"]), item["bytes"])
+    materials = storage.get_release_objects(client, limits)
     objects = {}
     for item in capsule_index["objects"]:
-        content = storage.get(client, "releases", item["sha256"])
+        content = materials[item["sha256"]]
         if len(content) != item["bytes"]:
             raise Rejected("release_storage_material_size")
         objects[(item["namespace"], item["sha256"])] = content
@@ -321,7 +326,7 @@ def load(client, reference, *, publisher_public):
     }
     values = {}
     for name in DOCUMENTS:
-        content = storage.get(client, "releases", payload["materials"][name])
+        content = materials[payload["materials"][name]]
         if not 0 < len(content) <= release_policy.MAX_DOCUMENT:
             raise Rejected("release_storage_material_size")
         values[name] = content

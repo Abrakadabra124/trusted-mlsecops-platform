@@ -17,26 +17,38 @@ def identity(document):
     return fields[0], fields[1], namespace, fields[2]
 
 
-def read(state, documents):
+def identities(documents):
+    # Preserve request order and support exact membership checks with one index.
     expected = {}
     for document in documents:
         key = identity(document)
         if key in expected:
             raise Rejected("kube_resource_readback_duplicate_request")
-        api_version, kind, namespace, name = key
+        expected[key] = None
+    return expected.keys()
+
+
+def _request(keys):
+    items = []
+    for api_version, kind, namespace, name in keys:
         metadata = {"name": name}
         if namespace:
             metadata["namespace"] = namespace
-        expected[key] = {"apiVersion": api_version, "kind": kind, "metadata": metadata}
+        items.append({"apiVersion": api_version, "kind": kind, "metadata": metadata})
+    return {"apiVersion": "v1", "kind": "List", "items": items}
+
+
+def present(state, keys):
+    # Only a successful name query with empty output establishes absence.
+    arguments = ["get", "-f", "-", "-o", "name", "--ignore-not-found"]
+    return kubectl(state, arguments, _request(keys)).stdout != b""
+
+
+def read(state, documents):
+    expected = identities(documents)
     if not expected:
         return []
-    response = decode(
-        kubectl(
-            state,
-            ["get", "-f", "-", "-o", "json"],
-            {"apiVersion": "v1", "kind": "List", "items": list(expected.values())},
-        ).stdout
-    )
+    response = decode(kubectl(state, ["get", "-f", "-", "-o", "json"], _request(expected)).stdout)
     if isinstance(response, dict) and response.get("kind") == "List":
         if response.get("apiVersion") != "v1" or not isinstance(response.get("items"), list):
             raise Rejected("kube_resource_readback_list")
@@ -49,6 +61,6 @@ def read(state, documents):
         if key not in expected or key in observed:
             raise Rejected("kube_resource_readback_inventory")
         observed[key] = item
-    if observed.keys() != expected.keys():
+    if observed.keys() != expected:
         raise Rejected("kube_resource_readback_inventory")
     return [observed[key] for key in expected]
