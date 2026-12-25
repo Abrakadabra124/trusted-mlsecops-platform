@@ -5,11 +5,12 @@ import sys
 import time
 from pathlib import Path
 
-from mlsecops import kube_storage
+from mlsecops import kube_resource_readback, kube_storage
 from mlsecops.cluster import NODE, kubectl
 from mlsecops.contracts import Rejected, canonical, decode, digest, now, read_json, write_json
 from mlsecops.controller_resources import resources
 from mlsecops.inventory import command, source_fingerprint
+from mlsecops.kube_storage_resources import WORKSPACE
 from mlsecops.kube_worker import image_config, image_document, load_image
 from mlsecops.storage_pki import workspace_id
 
@@ -84,20 +85,66 @@ def body(document):
     return {key: value for key, value in document.items() if key not in {"metadata", "status"}}
 
 
-def verify_saved(state, marker):
-    if marker["workspace_id"] != workspace_id(state):
-        raise Rejected("controller_workspace_mismatch")
-    for recorded in marker["resources"].values():
-        observed = kube_storage.get(state, recorded["document"])
-        if (
-            not observed
-            or observed["metadata"]["uid"] != recorded["uid"]
-            or observed["metadata"].get("deletionTimestamp")
-            or observed["metadata"].get("labels", {}).get("trusted-mlsecops/workspace")
-            != marker["workspace_id"]
-            or body(observed) != body(recorded["document"])
+def _verify_metadata(metadata, uid, owner):
+    labels = metadata.get("labels")
+    if (
+        not isinstance(uid, str)
+        or not uid
+        or metadata.get("uid") != uid
+        or metadata.get("deletionTimestamp") is not None
+        or not isinstance(labels, dict)
+        or labels.get(WORKSPACE) != owner
+    ):
+        raise Rejected("controller_resource_identity_or_spec_changed")
+
+
+def _saved_documents(marker, profiles):
+    saved = marker.get("resources")
+    if not isinstance(saved, dict) or type(marker.get("ready")) is not bool:
+        raise Rejected("controller_resource_inventory_invalid")
+    # Derive addresses independently of the saved body and image. Interrupted
+    # bootstrap may have recorded only a subset, even none before first create.
+    for serving in profiles:
+        allowed = {
+            kube_storage.reference(doc): kube_resource_readback.identity(doc)
+            for doc in resources(marker["workspace_id"], "", serving=serving)
+        }
+        if saved.keys() == allowed.keys() or (
+            not marker["ready"] and saved.keys() < allowed.keys()
         ):
+            break
+    else:
+        raise Rejected("controller_resource_inventory_invalid")
+
+    documents = []
+    for key, record in saved.items():
+        if not isinstance(record, dict):
+            raise Rejected("controller_resource_inventory_invalid")
+        doc = record.get("document")
+        if kube_resource_readback.identity(doc) != allowed[key]:
             raise Rejected("controller_resource_identity_or_spec_changed")
+        _verify_metadata(doc["metadata"], record.get("uid"), marker["workspace_id"])
+        documents.append(doc)
+    return documents
+
+
+def _verify_recorded(document, observed, owner):
+    if kube_resource_readback.identity(observed) != kube_resource_readback.identity(document):
+        raise Rejected("controller_resource_identity_or_spec_changed")
+    _verify_metadata(observed["metadata"], document["metadata"]["uid"], owner)
+    if canonical(body(observed)) != canonical(body(document)):
+        raise Rejected("controller_resource_identity_or_spec_changed")
+
+
+def verify_saved(state, marker, *, serving=None):
+    if not isinstance(marker, dict) or marker.get("workspace_id") != workspace_id(state):
+        raise Rejected("controller_workspace_mismatch")
+    # Bootstrap knows the profile from the marker path. Standalone checks
+    # accept either inventory, never a mixture of the two.
+    documents = _saved_documents(marker, (False, True) if serving is None else (serving,))
+    current = kube_resource_readback.read(state, documents)
+    for document, observed in zip(documents, current, strict=True):
+        _verify_recorded(document, observed, marker["workspace_id"])
     return marker
 
 
@@ -139,7 +186,7 @@ def bootstrap(root, state, image, replace=False, *, serving=False):
     fingerprint = digest(canonical(documents))
     path = state / ("serving/resources.json" if serving else "controllers/resources.json")
     if path.exists():
-        marker = verify_saved(state, read_json(path))
+        marker = verify_saved(state, read_json(path), serving=serving)
         if marker["spec_digest"] != fingerprint:
             if not replace:
                 raise Rejected("controller_profile_change_requires_replace")
@@ -163,29 +210,39 @@ def bootstrap(root, state, image, replace=False, *, serving=False):
     write_json(path, marker)
     for document in documents:
         key = kube_storage.reference(document)
+        recorded = marker["resources"].get(key)
         observed = kube_storage.get(state, document)
-        if key not in marker["resources"]:
+        # A name can be reused after the batch read. Check the saved object
+        # before accepting a no-op or replacing it with the desired profile.
+        if recorded is not None:
+            _verify_recorded(recorded["document"], observed, marker["workspace_id"])
+        if recorded is None:
             if observed is not None:
                 raise Rejected("controller_unowned_resource")
             observed = decode(kubectl(state, ["create", "-f", "-", "-o", "json"], document).stdout)
         elif not kube_storage.matches(document, observed):
             if not replace:
                 raise Rejected("controller_resource_update_not_authorized")
+            version = observed["metadata"].get("resourceVersion")
+            if not isinstance(version, str) or not version:
+                raise Rejected("controller_resource_identity_or_spec_changed")
             updated = copy.deepcopy(document)
-            updated["metadata"].update(
-                uid=observed["metadata"]["uid"],
-                resourceVersion=observed["metadata"]["resourceVersion"],
-            )
+            updated["metadata"].update(uid=recorded["uid"], resourceVersion=version)
             observed = decode(kubectl(state, ["replace", "-f", "-", "-o", "json"], updated).stdout)
-        if not kube_storage.matches(document, observed):
+        if not kube_storage.matches(document, observed) or (
+            kube_resource_readback.identity(observed) != kube_resource_readback.identity(document)
+        ):
             raise Rejected("controller_applied_resource_mismatch")
-        marker["resources"][key] = {"uid": observed["metadata"]["uid"], "document": observed}
+        uid = recorded["uid"] if recorded is not None else observed["metadata"].get("uid")
+        _verify_metadata(observed["metadata"], uid, marker["workspace_id"])
+        marker["resources"][key] = {"uid": uid, "document": observed}
         write_json(path, marker)
         if document["kind"] == "ValidatingAdmissionPolicy":
             check_policy(state, document)
-    marker.update(spec_digest=fingerprint, profile=profile, ready=True, observed_at=now())
-    write_json(path, marker)
-    verify_saved(state, marker)
+    # Keep the durable checkpoint incomplete until every final read succeeds.
+    verify_saved(state, marker, serving=serving)
+    ready = dict(marker, spec_digest=fingerprint, profile=profile, ready=True, observed_at=now())
+    write_json(path, ready)
     return {
         "status": "ready",
         "scope": "controller-api-bootstrap-not-M04-M20",

@@ -8,19 +8,68 @@
 
 ## Входные условия
 
-1. Пройти [приём и воспроизведение](../reviewer/intake-replay.md) для того же
-   кандидата. Нужны 36 обучений с изменениями, шесть контролей и два
-   независимых испытания, всего 44 успешных результата. Предварительный
-   отчёт с 43 строками и ожиданием проверяющего непригоден для архива M18.
-2. До испытаний зафиксировать открытый ключ проверяющего и критерии плана.
-   Публичный `scripts.m18_criteria inventory` даёт только инвентарь.
-   Для M18 нужен отдельно утверждённый план с хешем и `reviewer_key`.
-   После исполнения владелец отдельно фиксирует SHA-256 исходных байтов
-   `evidence/M22.json`. Значения из проверяемого архива не являются эталоном.
-3. На разрешённом временном стенде до очистки убедиться, что каталог исходных
-   материалов принадлежит этому запуску. Архив создаётся отдельно под
-   `.runtime`, вне каталогов данных, ключей, результатов и других архивов.
-   Не добавлять его в Git и не выгружать в публичные артефакты Actions.
+1. До испытаний владелец подтверждает независимость проверяющего, его
+   идентификатор и открытый ключ Ed25519 по отдельному каналу. Ключ должен
+   отличаться от ключей стенда. В [плане M18](final-evidence.md) заранее
+   закрепляют `reviewer_key` и [критерии M22](../../scripts/m18_delivery_plan.py)
+   для 44 случаев и шести имён артефактов. Команда инвентаризации ниже
+   выдаёт хеш критериев. Для проверки плана нужен внешний `M18_PLAN_SHA256`.
+   Доверенные хеши и ключи получают отдельно от проверяемого архива.
+2. На разрешённом стенде сохранить рабочий каталог с оценённым кандидатом
+   до окончания всех фаз. Связать в приватном журнале владельца репозиторий,
+   `run_id`, `run_attempt`, `freeze_pin` и `proposal_reference` с `campaign_id`
+   из `evidence/absolute-poisoning-gate.json`. Квитанция M22 содержит
+   `campaign_id`, но не номер попытки Actions. Принадлежность к попытке
+   подтверждает владелец. Совпадение коммита и модели для этого недостаточно.
+
+## Передача и возврат в одной попытке
+
+Порядок команд и точные форматы приведены в [процедуре приёма](../reviewer/intake-replay.md).
+До передачи сверить 36 обучений с изменениями и шесть контролей. При
+`component_status=pass` и ожидании проверяющего предварительный отчёт имеет
+43 строки, общий статус `inconclusive` и код 2. До приёма первого конверта
+повторный запуск M22 создаёт новую матрицу. Для получения манифеста
+использовать `python -m mlsecops.m22_review manifest CAMPAIGN_ID` в том же
+рабочем каталоге. Это команда оператора действующего стенда.
+
+1. Оператор передаёт [пакет проверяющего](../reviewer/README.md), архив
+   отслеживаемых исходников согласованной ревизии, его SHA-256 и текущий
+   манифест. Сверить кандидата, оценку, модель, образ, политику, происхождение
+   данных и резервирование контрольной выборки. Исторический манифест
+   годится только для справки. Закрытые ключи и рабочий каталог не передавать.
+2. Проверяющий сначала возвращает только подписанный `freeze.dsse.json`
+   с хешами двух спецификаций и двух деклараций. Оператор принимает его
+   один раз и возвращает `m22-review/receipt.json` с подписью роли `approver`.
+   Проверяющий сверяет подпись по заранее подтверждённому открытому ключу
+   `approver`, вложенный конверт, `campaign_id`, свой ключ, идентификатор
+   владельца и хеш файла с выводом `intake`. Только затем он раскрывает
+   `label-flip.md`, `label-flip.json`, `backdoor.md`, `backdoor.json`
+   и передаёт подписанный `methods.dsse.json` после проверки реализации.
+   Поле `intake_sha256` связывает подтверждение с исходными байтами квитанции.
+3. После исполнения оператор предоставляет подписанные наблюдения
+   `m22-review/run/observations.json` и доступ к первичным материалам.
+   Проверяющий возвращает `label-flip-result.md`, `backdoor-result.md` и одно
+   подписанное `decision.json` по обоим случаям. Поле `observations_sha256`
+   содержит SHA-256 канонического содержимого проверенных наблюдений.
+   Ссылка `review_observations` в отчёте хеширует весь файл с подписью.
+4. После `record-decision` проверить наличие `m22-review/decision/owner.json`
+   и повторить штатную проверку в той же сессии. Для стандартного каталога
+   состояния команда оператора на стенде выглядит так.
+
+   ```sh
+   python -m mlsecops.acceptance --gate M22 --output .runtime/evidence/M22.json
+   ```
+
+   Для архива нужны `pass`, код 0, все 44 успешных исхода и
+   `metrics.independent_challenges=2`. Проверить, что `campaign_id` в
+   `evidence/absolute-poisoning-gate.json` остался прежним.
+   При потере состояния сохранить следы отказа и начать новую кампанию
+   с новой фиксацией методов. Не переносить решения между попытками.
+
+До очистки владелец отдельно фиксирует SHA-256 исходных байтов итогового
+`evidence/M22.json` как `review_pin` для этой попытки. Архив создать отдельно
+под `.runtime`, вне каталогов данных, ключей, результатов и других архивов.
+Не добавлять его в Git и не выгружать в публичные артефакты Actions.
 
 ## Плейбук оператора
 
@@ -57,9 +106,13 @@ if review.replay(root, archive, **expected) != saved:
 
 Для [сборки черновика](../../scripts/m18_combined_retention.py) передать в
 `assemble_draft` одновременно `review_archive=archive` и `review_pin=pin`
-вместе с обязательными параметрами. Сборщик заново читает снимок и план,
-проверяет каждое хранилище отдельно. Только после успешной проверки в
-`reports` появляется исходная ссылка M22. Черновик не разрешает выпуск.
+вместе с обязательными параметрами. Для [команды владельца](../../scripts/m18_owner_draft.py)
+архив располагается в `.runtime/m18-join-inputs/review`. Поле `review_pin`
+в [evidence/M18-join.json](../../scripts/m18_join_inputs.py) связывает отчёт
+с `serving_owner` и `shared_owner` этой попытки. Владелец отдельно подтверждает
+`M18_JOIN_SHA256` и `M18_PLAN_SHA256`. Сборщик заново читает снимок, проверяет
+план, оба описания попытки и каждый архив. После проверки сверить
+`reports.M22` с `review_pin`. Черновик сохраняет `release_ready=false`.
 
 ## Диагностика и восстановление
 
@@ -83,16 +136,42 @@ if review.replay(root, archive, **expected) != saved:
 
 ## Проверка без инфраструктуры
 
-Из чистой копии с Python 3.12.15 и зависимостями из `uv.lock` выполнить
-в Bash следующие команды. Для PowerShell перед последней командой задать
-`$env:GITHUB_SHA = (git rev-parse HEAD)` и пропустить строку `export`.
+Выполнить из корня чистой копии с Python 3.12.15 и уже установленными
+зависимостями из `uv.lock`. В PowerShell указать путь к интерпретатору
+этого окружения. В Windows выбрать короткий путь к временному каталогу
+или использовать поддержку длинных имён.
+
+```powershell
+$python = './.venv/Scripts/python.exe'
+$env:GIT_CONFIG_COUNT = '0'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+$env:UV_OFFLINE = '1'
+$env:GITHUB_SHA = git rev-parse HEAD
+if ($LASTEXITCODE) { throw 'Cannot read revision' }
+& $python -B -W error -m scripts.m18_criteria inventory
+if ($LASTEXITCODE) { throw 'M18 inventory failed' }
+& $python -B -W error -m unittest scripts.m22_review_qualification `
+    scripts.m18_delivery_plan_qualification scripts.m18_review_retention_qualification `
+    scripts.m18_combined_retention_qualification
+if ($LASTEXITCODE) { throw 'M22 offline checks failed' }
+```
+
+В Bash с активным окружением выполнить те же проверки в отдельной сессии.
 
 ```sh
-uv sync --locked --no-build --python 3.12.15
-uv run --locked python -B -W error -m unittest scripts.m18_review_retention_qualification scripts.m18_combined_retention_qualification
-export GITHUB_SHA="$(git rev-parse HEAD)"
-uv run --locked python -B -W error -m scripts.m18_criteria inventory
+set -e
+GITHUB_SHA="$(git rev-parse HEAD)"
+export GITHUB_SHA
+python -B -W error -m scripts.m18_criteria inventory
+python -B -W error -m unittest scripts.m22_review_qualification \
+    scripts.m18_delivery_plan_qualification scripts.m18_review_retention_qualification \
+    scripts.m18_combined_retention_qualification
 ```
+
+Ожидаются `planned=22`, `checked={}`, `release_ready=false` и
+`OK` без пропусков. Тесты проверяют приём, совпадение с планом и отказ
+до записи архива при смешении кампаний, чужой квитанции, неверном хеше
+наблюдений или решении `fail` либо `inconclusive` по одному из двух случаев.
 
 [Проверка в CI](../../.github/workflows/m18-offline.yml) использует тестовые
 подписи и искусственные байты. Она проверяет в том числе недоступность

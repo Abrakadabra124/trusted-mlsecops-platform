@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from mlsecops import ci_transfer, controller_intake
+from mlsecops import security_gate_sources as gate
 from mlsecops.contracts import Rejected, canonical, digest, now, read_json, write_json
 from scripts import ci_intake_campaign as intake
 from scripts import ci_security_measure as job
@@ -253,10 +254,75 @@ class SecurityMeasure(unittest.TestCase):
                 path.unlink()
 
     def test_expired_original_stops_before_measurement_and_between_stages(self):
+        scheduler = self.mock(gate, "parallel_observers", wraps=gate.parallel_observers)
         self.fresh.side_effect = Rejected("expired")
         self.reject()
+        scheduler.assert_not_called()
         self.fresh.side_effect = [self.fresh.return_value, Rejected("expired")]
         self.reject(["sources"])
+        # A later successful freshness check cannot reopen a consumed attempt.
+        self.fresh.side_effect = None
+        with self.assertRaisesRegex(Rejected, "^security-repeat$"):
+            self.measure()
+        scheduler.assert_called_once()
+        self.live.assert_called_once()
+
+    def watch_serving_preparation(self):
+        parallel = gate.parallel_observers
+
+        def after_claim(*args, **kwargs):
+            self.fresh.assert_called_with(self.root, self.state, self.owner)
+            self.assertTrue((self.state / job.CLAIM).is_dir())
+            self.assertIs(gate._PREPARE_SERVING.get(), False)
+            return parallel(*args, **kwargs)
+
+        def fresh(root, state, owner):
+            self.assertEqual(owner, self.owner)
+            if self.live.called:
+                self.assertIs(gate._PREPARE_SERVING.get(), False)
+            return self.fresh.return_value
+
+        self.fresh.side_effect = fresh
+        return self.mock(gate, "parallel_observers", side_effect=after_claim)
+
+    def test_serving_preparation_only_during_sources_capture(self):
+        scheduler = self.watch_serving_preparation()
+        check = self.check_call
+
+        def check_mode(root, state, name, env):
+            self.assertIs(gate._PREPARE_SERVING.get(), name == "sources", name)
+            check(root, state, name, env)
+
+        self.mock(self, "check_call", side_effect=check_mode)
+        self.measure()
+        self.assertIs(gate._PREPARE_SERVING.get(), False)
+        self.assertEqual(self.calls, ["sources", "inventory", "outage", "transition"])
+        scheduler.assert_called_once()
+
+    def test_serving_preparation_rejection_resets_mode_and_consumes_claim(self):
+        scheduler = self.watch_serving_preparation()
+        with patch.dict(self.owner["run_owner"], run_attempt=4):
+            self.reject()
+        scheduler.assert_not_called()
+        self.live.assert_not_called()
+        self.assertFalse((self.state / job.CLAIM).exists())
+
+        def refuse(root, state, stage, env):
+            self.assertEqual(stage, "sources")
+            self.assertIs(gate._PREPARE_SERVING.get(), True)
+            raise Rejected("sources-refused")
+
+        self.live.side_effect = refuse
+        with self.assertRaisesRegex(Rejected, "^sources-refused$"):
+            self.measure()
+        self.assertIs(gate._PREPARE_SERVING.get(), False)
+        self.assertTrue((self.state / job.CLAIM).is_dir())
+        with self.assertRaisesRegex(Rejected, "^security-repeat$"):
+            self.measure()
+        self.assertIs(gate._PREPARE_SERVING.get(), False)
+        scheduler.assert_called_once()
+        self.live.assert_called_once()
+        self.switch.assert_not_called()
 
     def test_interruption_is_quiet_and_no_second_attempt_is_allowed(self):
         def interrupted(*args):

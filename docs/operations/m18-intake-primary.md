@@ -82,3 +82,40 @@ python -m coverage report -m
 ```
 
 [Тесты](../../scripts/m18_intake_retention_qualification.py) проверяют общий пример из 16 отчётов, отсутствие рабочих файлов, отказ при изменении попытки и хешей, подмену оценок и чтение после удаления отдельного объекта. Контролируемые данные M21 созданы для тестов. Результат не подтверждает работу в настоящем кластере и не заменяет [приёмку всех 22 отчётов](final-evidence.md).
+
+### Длинный временный путь в Windows
+
+Если `IntakeArchives` выдаёт `artifact_unavailable` в `setUpClass`, проверьте
+путь к временным файлам. В локальной проверке сбой возник при создании
+файла с полным путём в 281 символ. Для повторного запуска из корня доверенной
+копии на локальном диске используйте префикс `\\?\` только для временной
+папки. Изменять реестр не требуется.
+
+В PowerShell 7.6 укажите в `$python` путь к готовому окружению Python 3.12.
+Пример рассчитан на копию в `.runtime/checkouts/<имя>`.
+
+```powershell
+$python = '../../../.venv/Scripts/python.exe'
+$old = $env:TMP, $env:TEMP, $env:TMPDIR, $env:GIT_CONFIG_COUNT
+$dir = New-Item -ItemType Directory -Path "tmp-$([guid]::NewGuid())" -ErrorAction Stop
+try {
+    $env:TMP = $env:TEMP = $env:TMPDIR = '\\?\' + $dir.FullName
+    $env:GIT_CONFIG_COUNT = '0'
+    & $python -B -W error -m unittest scripts.m18_intake_retention_qualification.IntakeArchives
+    if ($LASTEXITCODE) { throw 'IntakeArchives failed' }
+} finally {
+    $env:TMP, $env:TEMP, $env:TMPDIR, $env:GIT_CONFIG_COUNT = $old
+    $now = $env:TMP, $env:TEMP, $env:TMPDIR, $env:GIT_CONFIG_COUNT
+    [IO.Directory]::Delete($dir.FullName)
+    if (Test-Path -LiteralPath $dir.FullName) { throw 'Temporary directory still exists' }
+    foreach ($i in 0..3) {
+        if (![object]::Equals($old[$i], $now[$i])) { throw 'Environment not restored' }
+    }
+}
+```
+
+Ожидаются 7 тестов, `OK` и завершение без ошибок. Даже при отказе тестов
+`finally` возвращает четыре переменные процесса, включая отсутствующие,
+удаляет только пустую папку этого запуска и проверяет оба результата.
+Если остались файлы, проверьте их владельца перед очисткой. При повторном
+отказе проверьте [доступ и свободное место](artifact-files.md).

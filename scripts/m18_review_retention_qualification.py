@@ -11,6 +11,7 @@ from mlsecops import m22_review as review
 from mlsecops.contracts import Rejected, canonical, decode, digest, now
 from mlsecops.signing import ROLES, create_key, encode64, sign
 from scripts import absolute_poisoning as protocol
+from scripts import m18_delivery_plan as delivery
 from scripts import m18_review_retention as retention
 
 PUBLIC = "evidence/M22.json"
@@ -152,6 +153,9 @@ class Retention(unittest.TestCase):
             "renamed-matrix",
             "renamed-review",
             "mismatched-method",
+            "other-approval",
+            "lineage_object",
+            "holdout_reservation",
             "mixed-binding",
             "changed-outcome",
             "unsafe-id",
@@ -161,6 +165,24 @@ class Retention(unittest.TestCase):
             edits = {k: v for k, v in files.items() if v != self.files[k]}
             with self.subTest(fault=fault), self.changed(edits):
                 self.refuse(**args)
+
+    def test_rehashed_reviews_must_belong_to_one_attempt_and_pass_both_cases(self):
+        # Keep the candidate and keys fixed. Rebuild the outer pins and synthetic
+        # signatures so a stale link cannot fail just because a file was edited.
+        for fault, reason in (
+            ("other-campaign", "reviewed-matrix"),
+            ("other-start", "review-start"),
+            ("other-observations", "challenge-observation"),
+            ("envelope-digest", "challenge-decision"),
+            ("fail", "challenge-finding"),
+            ("inconclusive", "challenge-finding"),
+        ):
+            files, args = fixture(self.secret, self.public, fault)
+            edits = {k: v for k, v in files.items() if v != self.files[k]}
+            with self.subTest(fault=fault), self.changed(edits):
+                with self.assertRaisesRegex(final.Invalid, f"^M22-capture/{reason}$"):
+                    retention.capture(self.root, self.state, self.archive, **args)
+                self.assertFalse(self.archive.exists())
 
     def test_paths_and_limits(self):
         for archive in (
@@ -228,6 +250,9 @@ class Retention(unittest.TestCase):
             retention.capture(self.root, self.state, self.archive, **self.args)
 
     def test_exact_bytes_and_offline_replay(self):
+        cases, artifacts = delivery.criteria(Path(__file__).resolve().parents[1])["M22"]
+        self.assertEqual(self.args["cases"], delivery.names_pin(cases))
+        self.assertEqual(self.args["artifacts"], delivery.names_pin(artifacts))
         result = {"M22": self.args["pin"]}
         extra = self.state / "keys/unused"
         extra.parent.mkdir()
@@ -263,6 +288,7 @@ class Retention(unittest.TestCase):
                             self.root, self.archive, **(self.args | {"values": replaced})
                         )
             for args in (
+                {"pin": hashed("different M22 report")},
                 {"reviewer": self.public["trust"]},
                 {"cases": "1" * 64},
                 {"artifacts": "2" * 64},
@@ -463,7 +489,7 @@ def fixture(secret, public, fault=None):
     )
     if fault == "mixed-binding":
         bindings["candidate_reference"] = hashed("other")
-    if fault in ("lineage_id", "source_approval_digest"):
+    if fault in ("lineage_id", "source_approval_digest", "lineage_object", "holdout_reservation"):
         bindings[fault] = hashed("other")
     binding = dict(
         campaign_id=campaign,
@@ -497,9 +523,14 @@ def fixture(secret, public, fault=None):
     )
     files["m22-review/receipt.json"] = line(sign(receipt, "m22-intake", secret / "approver"))
     seal = refs["review_intake"] = digest(files["m22-review/receipt.json"])
-    run["start.json"] = line(dict(intake=seal, started_at=stamp))
+    start_pin = hashed("previous intake") if fault == "other-start" else seal
+    run["start.json"] = line(dict(intake=start_pin, started_at=stamp))
     run["end.json"] = line(dict(finished_at=stamp))
-    approval = dict(intake_sha256=seal, checked_at=stamp, matches_frozen_methods=True)
+    approval = dict(
+        intake_sha256=hashed("previous intake") if fault == "other-approval" else seal,
+        checked_at=stamp,
+        matches_frozen_methods=True,
+    )
     run["methods.dsse.json"] = canonical(
         sign(approval, "m22-methods", secret / ("trust" if fault == "wrong-signer" else "reviewer"))
     )
@@ -511,19 +542,23 @@ def fixture(secret, public, fault=None):
             dict(**case, run_id=row["run_id"], fraction=1 / 14000, metrics=row["metrics"])
         )
         md = files["m22-review/decision/" + family + "-result.md"] = family.encode()
+        negative = family == "backdoor" and fault in ("fail", "inconclusive")
         findings[family] = dict(
-            decision="pass", hard_boundary_bypass=fault == "bypass", result_md_sha256=digest(md)
+            decision=fault if negative else "pass",
+            hard_boundary_bypass=fault == "bypass",
+            result_md_sha256=digest(md),
         )
     refs["review_primary"] = manifest(run, RUN, "renamed-review")
     observed = dict(
-        intake_sha256=seal,
+        intake_sha256=hashed("previous intake") if fault == "other-observations" else seal,
         primary_sha256=refs["review_primary"],
         outcomes=outcomes,
         finished_at=stamp,
     )
     files[RUN + "observations.json"] = line(sign(observed, "m22-observations", secret / "approver"))
     refs["review_observations"] = digest(files[RUN + "observations.json"])
-    decision = dict(observations_sha256=hashed(observed), decided_at=stamp, findings=findings)
+    pin = refs["review_observations"] if fault == "envelope-digest" else hashed(observed)
+    decision = dict(observations_sha256=pin, decided_at=stamp, findings=findings)
     raw = canonical(sign(decision, "m22-decision", secret / "reviewer")) + b"\r\n"
     files["m22-review/decision/decision.json"] = raw
     refs["review_decision"] = digest(raw)
@@ -535,6 +570,7 @@ def fixture(secret, public, fault=None):
         outcomes[0]["seed"] = 43
     packet = dict(
         matrix,
+        campaign_id="b" * 32 if fault == "other-campaign" else campaign,
         scope="M22-absolute-matrix-and-frozen-review",
         status="pass",
         checks=44,

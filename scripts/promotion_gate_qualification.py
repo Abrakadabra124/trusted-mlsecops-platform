@@ -23,7 +23,7 @@ from scripts import promotion_gate_native as gate
 from scripts import security_events_qualification
 
 
-def journal(head=None):
+def journal(head=None, *, clock=123):
     return dict(
         head=dict(
             environment="local-cpu",
@@ -39,7 +39,7 @@ def journal(head=None):
                 sequence=1,
                 request_sha256=head,
                 previous_sha256=None,
-                epoch="123",
+                epoch=str(clock),
             )
         ],
         objects=[],
@@ -123,7 +123,7 @@ class MatrixContracts(unittest.TestCase):
         fx.config["storage_client"] = str(models / "storage-clients/promoter")
 
         def observe(_models):
-            result = journal(fx.fixture.head)
+            result = journal(fx.fixture.head, clock=fx.fixture.clock)
             result["objects"] = sorted(fx.values)
             return result
 
@@ -182,6 +182,42 @@ class MatrixContracts(unittest.TestCase):
                         )
                     )
                 )
+
+    def test_control_event_must_be_inside_signed_approval_window(self):
+        from scripts import m18_promotion_replay
+
+        control = self.controlled_matrix()
+        issued = control["selection"]["issued_at"]
+        expires = control["selection"]["expires_at"]
+        m18_promotion_replay.verify_control(control)
+
+        def replay(epoch):
+            for snapshot in ("committed", "repeated"):
+                control[snapshot]["events"][0]["epoch"] = epoch
+            m18_promotion_replay.verify_control(control)
+
+        for epoch in (
+            f"{issued - 1}.999999",
+            str(expires),
+            f"{expires}.000000",
+            f"{expires}.000001",
+            f"{issued}.1",
+            f"{issued}.0000001",
+            f"{issued}e0",
+            "NaN",
+            None,
+            True,
+            issued,
+            issued + 0.5,
+        ):
+            with (
+                self.subTest(epoch=epoch),
+                self.assertRaisesRegex(Rejected, "^controlled-event-time$"),
+            ):
+                replay(epoch)
+        for epoch in (str(issued), f"{issued}.000000", f"{issued}.000001", f"{expires - 1}.999999"):
+            with self.subTest(epoch=epoch):
+                replay(epoch)
 
     def promotion_evidence(self, values, keys, freeze, proposal, policy):
         control = self.controlled_matrix()

@@ -202,20 +202,67 @@ class OperatorCommand(unittest.TestCase):
 
 
 class RetainedIndex(unittest.TestCase):
-    def test_existing_missing_index_cannot_be_repaired_by_a_new_download(self):
+    def setUp(self):
         from scripts import ci_primary_carrier_qualification as carrier
         from scripts import ci_primary_draft as draft
 
-        fx = carrier.CarrierTests()
+        self.draft = draft
+        fx = self.fx = carrier.CarrierTests()
         self.addCleanup(fx.doCleanups)
         fx.setUp()
-        pin, _ = fx.archive()
-        view = dict(archive=fx.source, index_pin=pin, owner=fx.authority("shared"))
-        target = draft._archive(fx.root, "shared", view)
-        index = target / carrier.transfer.CAS / pin
+        self.attempt = fx.runtime / draft.STORE / "1-1"
+        self.views = {}
+        for role in draft.receivers.ROLES:
+            pin, _ = fx.archive(role)
+            self.views[role] = dict(archive=fx.source, index_pin=pin, owner=fx.authority(role))
+        result = dict(status="inconclusive", release_ready=False)
+        self.assemble = self.enterContext(
+            patch.object(draft.combined, "assemble_draft", return_value=result)
+        )
+
+    def join(self):
+        return self.draft._join(self.fx.root, self.views, self.fx.one)
+
+    def refuse_without_repair(self):
+        self.assemble.reset_mock()
+        with patch.object(self.draft.carrier, "pack") as pack, self.assertRaises(Rejected):
+            self.join()
+        pack.assert_not_called()
+        self.assemble.assert_not_called()
+
+    def test_missing_role_cannot_be_recreated_from_another_import(self):
+        self.join()
+        for role in self.views:
+            with self.subTest(role=role):
+                lost = self.attempt / role
+                saved = self.fx.runtime / role
+                lost.rename(saved)
+                self.refuse_without_repair()
+                self.assertFalse(lost.exists())
+                saved.rename(lost)
+
+    def test_interrupted_first_import_blocks_retry_in_place(self):
+        with patch.dict(self.views["serving"], index_pin=self.fx.one):
+            with self.assertRaises(Rejected):
+                self.join()
+        self.assemble.assert_not_called()
+        self.assertTrue((self.attempt / "shared").is_dir())
+        self.refuse_without_repair()
+        self.assertFalse((self.attempt / "serving").exists())
+
+    def test_different_attempts_refused_before_export(self):
+        self.views["serving"]["owner"]["run_owner"]["run_attempt"] += 1
+        self.refuse_without_repair()
+        self.assertFalse(self.attempt.parent.exists())
+
+    def test_existing_missing_index_cannot_be_repaired_by_a_new_download(self):
+        from scripts import frozen_candidate_transfer as transfer
+
+        self.join()
+        pin = self.views["shared"]["index_pin"]
+        index = self.attempt / "shared" / transfer.CAS / pin
         index.unlink()
-        with self.assertRaises(Rejected):
-            draft._archive(fx.root, "shared", view)
+        self.refuse_without_repair()
         self.assertFalse(index.exists())
 
 
@@ -428,6 +475,8 @@ class EncryptedPair(unittest.TestCase):
         )
 
         def assemble():
+            self.assertFalse(fx.pair.exists())
+            self.assertFalse(fx.six.exists())
             return draft.assemble(
                 root,
                 reader_api=reader,
@@ -438,6 +487,13 @@ class EncryptedPair(unittest.TestCase):
             )
 
         with redirect_stdout(io.StringIO()) as output:
+            pair = fx.runtime / draft.STORE / "123456-1"
+            # A lone ciphertext must not create even the first retained role.
+            with patch.object(api, "rows", api.rows[:1]), self.assertRaises(Rejected):
+                assemble()
+            self.assertFalse(pair.exists())
+            self.assertFalse(fx.output.exists())
+            self.assertFalse(list(fx.runtime.glob("primary-restore-*")))
             result = assemble()
             self.assertEqual((result["status"], result["release_ready"]), ("inconclusive", False))
             self.assertEqual(assemble(), result)
@@ -448,19 +504,21 @@ class EncryptedPair(unittest.TestCase):
             )
             for name, pin in index["reports"].items():
                 role = "shared" if name in ("M11", "M12") else "serving"
-                archive = fx.runtime / draft.STORE / "123456-1" / role
+                archive = pair / role
                 report = decode(joint.final.blob(archive, pin))
                 self.assertEqual(report["gate"], name)
                 for ref in report["artifact_hashes"].values():
                     joint.final.blob(archive, ref)
-            damaged = (
-                fx.runtime
-                / draft.STORE
-                / "123456-1"
-                / "shared"
-                / joint.transfer.CAS
-                / index["reports"]["M11"]
-            )
+            # Neither a previous draft nor a complete remote pair can fill a local gap.
+            missing = pair / "serving"
+            saved = fx.runtime / "saved-serving"
+            missing.rename(saved)
+            with self.assertRaises(Rejected):
+                assemble()
+            self.assertFalse(missing.exists())
+            self.assertFalse(list(fx.runtime.glob("primary-restore-*")))
+            saved.rename(missing)
+            damaged = pair / "shared" / joint.transfer.CAS / index["reports"]["M11"]
             damaged.unlink()
             with self.assertRaises(Rejected):
                 assemble()

@@ -34,9 +34,10 @@ def _owners(serving_owner, shared_owner):
     )
     require_fields(right, (*COMMON, "report_pins", "actual_pin", "native_pin"))
     final.same({k: left[k] for k in COMMON}, {k: right[k] for k in COMMON}, "combined-owner")
-    require_fields(left["report_pins"], campaign.GATES)
-    require_fields(right["report_pins"], shared.GATES)
-    return left, right
+    # Reject identical but invalid inputs before opening the plan. A null freeze
+    # would let the delivery reader consult the current job's environment.
+    require_fields(left["freeze"], transfer.delivery.FILES)
+    return serving.authority(**left), shared.authority(**right)
 
 
 def _serving_inputs(archive, result, owner):

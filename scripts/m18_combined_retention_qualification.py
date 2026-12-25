@@ -209,6 +209,43 @@ class CombinedTests(unittest.TestCase):
             right.assert_not_called()
         self.assertFalse(self.output.exists())
 
+    def test_matching_invalid_owners_are_refused_before_plan_or_environment(self):
+        left, right = self.args["serving_owner"], self.args["shared_owner"]
+        run = left["run_owner"]
+        with (
+            patch.object(transfer.delivery, "os", None),
+            patch.object(final, "pinned", side_effect=AssertionError("unexpected read")),
+        ):
+            for field, value in (
+                ("freeze", None),
+                ("run_owner", dict(run, run_attempt=True)),
+                ("run_owner", dict(run, run_id=0)),
+            ):
+                with self.subTest(field=field, value=value), self.assertRaises(Rejected):
+                    self.assemble(
+                        serving_owner=left | {field: value}, shared_owner=right | {field: value}
+                    )
+        self.assertFalse(self.output.exists())
+
+    def test_repinned_indexes_cannot_move_original_shared_observations_to_another_attempt(self):
+        # Both external owners and both indexes agree. The original M11/M12 runner does not.
+        args = copy.deepcopy(self.args)
+        with TemporaryDirectory(dir=self.runtime) as tmp:
+            for role, source in (("serving", self.six), ("shared", self.pair)):
+                archive = shutil.copytree(source, Path(tmp) / role)
+                args[role + "_archive"] = archive
+                owner = args[role + "_owner"]
+                owner["run_owner"]["run_attempt"] += 1
+                key = role + "_index_pin"
+                index = decode(final.blob(archive, args[key]))
+                record = index["authority"] if role == "serving" else index
+                record["run_owner"] = owner["run_owner"]
+                (archive / transfer.CAS / args[key]).unlink()
+                args[key] = final.retain(archive, canonical(index) + b"\n")
+            with self.assertRaisesRegex(Rejected, "^shared-run-attempt$"):
+                combined.assemble_draft(self.root, **args)
+        self.assertFalse(self.output.exists())
+
     def test_original_indexes_and_external_owners_are_mandatory(self):
         for role, field in (("shared", "native_pin"), ("serving", "consumer_storage_pin")):
             key = role + "_owner"

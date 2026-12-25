@@ -71,18 +71,21 @@ def _trust_files(state):
 
 
 _PARALLEL = ContextVar("m23_parallel_sources", default=False)
+_PREPARE_SERVING = ContextVar("m23_prepare_serving", default=False)
 _OBSERVERS = dict(
     intake=intake_native, identity=identity_native, trust=trust_native, sequence=sequence
 )
 
 
 @contextmanager
-def parallel_observers():
+def parallel_observers(*, prepare_serving=False):
     """Scope concurrency to one existing capture. Nothing can skip verification."""
     token = _PARALLEL.set(True)
+    setup = _PREPARE_SERVING.set(prepare_serving is True)
     try:
         yield
     finally:
+        _PREPARE_SERVING.reset(setup)
         _PARALLEL.reset(token)
 
 
@@ -110,6 +113,10 @@ def _capacity():
     return count
 
 
+def _worker(stack):
+    return stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")))
+
+
 def _collect():
     from scripts.ci_campaign_guard import isolated_environment
 
@@ -122,12 +129,27 @@ def _collect():
             os.environ[key] = "1"
         for batch in batched(_OBSERVERS, _capacity()):
             with ExitStack() as stack:
-                jobs = {}
-                for role in batch:
-                    worker = stack.enter_context(
-                        ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+                # The first observer must exit before its slot can be reused.
+                with ExitStack() as first:
+                    jobs = {
+                        role: _worker(first if role == batch[0] else stack).submit(
+                            _observation, role
+                        )
+                        for role in batch
+                    }
+                    reports[batch[0]] = decode(jobs.pop(batch[0]).result())
+                if _PREPARE_SERVING.get() and len(batch) == len(_OBSERVERS):
+                    from scripts.ci_security_measure import _prepare_serving, mark
+
+                    intake = reports["intake"]
+                    _require(
+                        type(intake) is dict
+                        and intake.get("status") == "pass"
+                        and intake.get("release_ready") is False
                     )
-                    jobs[role] = worker.submit(_observation, role)
+                    mark("setup_start")
+                    _require(_worker(stack).submit(_prepare_serving).result() is True)
+                    mark("setup_ready")
                 # Join every submitted observer on success or failure. No retries.
                 reports.update({role: decode(job.result()) for role, job in jobs.items()})
     return reports

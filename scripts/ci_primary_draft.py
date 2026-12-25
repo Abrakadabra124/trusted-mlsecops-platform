@@ -28,29 +28,29 @@ def _need(condition):
         raise Rejected("parallel_draft_unconfirmed")
 
 
-def _archive(root, role, view):
-    """Keep separate, checked CAS inventories after both ephemeral imports close."""
-    source, pin = view["archive"], view["index_pin"]
-    run = view["owner"]["run_owner"]
-    attempt = f"{run['run_id']}-{run['run_attempt']}"
-    target = combined.serving.location(root, root / ".runtime" / STORE / attempt / role)
-    if not target.exists():
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        frame = carrier.pack(root, source, role=role, index_pin=pin)
-        carrier.unpack(root, target, frame, role=role, index_pin=pin)
-    # Never fill a gap in an earlier export. Both ordinary semantic readers
-    # require the complete exact file set, including all preimages.
-    final.blob(target, pin, final.LIMIT)
-    return target
-
-
 def _join(root, views, plan_pin):
     require_fields(views, receivers.ROLES)
+    run = views["shared"]["owner"]["run_owner"]
+    final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
+    attempt = f"{run['run_id']}-{run['run_attempt']}"
+    pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
+    # Claim the attempt once. Even an interrupted first import must never be
+    # completed with a role from a later download.
+    create = not pair.exists()
+    if create:
+        pair.mkdir(mode=0o700, parents=True)
     options = {}
     for role, view in views.items():
+        target = combined.serving.location(root, pair / role)
+        pin = view["index_pin"]
+        if create:
+            frame = carrier.pack(root, view["archive"], role=role, index_pin=pin)
+            carrier.unpack(root, target, frame, role=role, index_pin=pin)
+            del frame
+        final.blob(target, pin, final.LIMIT)
         options[role + "_owner"] = view["owner"]
-        options[role + "_index_pin"] = view["index_pin"]
-        options[role + "_archive"] = _archive(root, role, view)
+        options[role + "_index_pin"] = pin
+        options[role + "_archive"] = target
     # The ordinary assembler repeats both semantic checks against the durable copies.
     result = combined.assemble_draft(root, plan_pin=plan_pin, **options)
     final.subset(result, dict(status="inconclusive", release_ready=False), "parallel-draft-status")

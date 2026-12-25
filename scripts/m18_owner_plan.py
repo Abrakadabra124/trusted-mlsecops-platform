@@ -3,6 +3,7 @@
 import os
 import re
 import secrets
+import stat
 import sys
 from pathlib import Path
 
@@ -49,8 +50,26 @@ def _scope(root, scope):
         )
 
 
+def _private_path(root, name):
+    # Check from the checkout down before resolving a possible Windows junction.
+    state = root / ".runtime"
+    path = state / name
+    for part in (state, path.parent, path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            break
+        flags = getattr(info, "st_file_attributes", 0)
+        final.need(not flags & stat.FILE_ATTRIBUTE_REPARSE_POINT, "plan-reparse")
+        if part == path:
+            final.need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "plan-file")
+        else:
+            final.need(stat.S_ISDIR(info.st_mode), "plan-directory")
+    return safe_child(root, ".runtime/" + name)
+
+
 def compose(root):
-    path = safe_child(root / ".runtime", INPUT)
+    path = _private_path(root, INPUT)
     path.lstat()
     scope = decode(bounded_read(path, final.LIMIT))
     _scope(root, scope)
@@ -93,7 +112,7 @@ def check(root, mode):
         if not approved:
             raise final.Missing("owner-pin")
         final.same(pin, object_id(approved), "owner-pin")
-        path = safe_child(root / ".runtime", OUTPUT)
+        path = _private_path(root, OUTPUT)
         if mode == "install":
             _install(path, raw)
         final.need(

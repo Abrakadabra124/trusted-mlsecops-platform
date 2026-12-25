@@ -38,7 +38,7 @@ def verify_refusal(record, proposal):
 
 
 def verify_control(control):
-    """Check the separate signed control against its own request and approval deadline."""
+    """Check the separate signed control against its own request and approval window."""
     request, selection, proof = (control[k] for k in ("request", "selection", "proof"))
     evidence.same(
         digest(canonical(control["proposal"])), request["proposal_reference"], "controlled-proposal"
@@ -66,15 +66,16 @@ def verify_control(control):
         ),
         "controlled-selection",
     )
-    expires = release_policy.integer(approval["expires_at"])
+    issued, expires = release_policy.window(approval, selection["issued_at"], maximum=3600)
     evidence.same(proof["decision"]["expires_at"], expires, "controlled-deadline")
     # check_transition has already established a single identical committed/retried event.
-    # SQL exports microseconds. The in-memory journal uses whole seconds.
+    # Compare the recorded SQL microseconds directly against the integer bounds.
+    # This matches the server's whole-second check without rounding to a float.
     epoch = control["committed"]["events"][0].get("epoch")
     evidence.need(
         isinstance(epoch, str)
         and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{6})?", epoch) is not None
-        and 0 < Decimal(epoch) < expires,
+        and issued <= Decimal(epoch) < expires,
         "controlled-event-time",
     )
 

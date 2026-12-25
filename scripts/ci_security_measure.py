@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic_ns
 
 from mlsecops import final_evidence as final
-from mlsecops.contracts import Rejected, canonical, decode, require_fields, safe_child
+from mlsecops.contracts import Rejected, canonical, decode, read_json, require_fields, safe_child
 from scripts import ci_campaign_producer as producer
 from scripts import ci_candidate_transfer as bridge
 from scripts import ci_inventory_measure as inventory
@@ -15,13 +15,23 @@ from scripts import ci_security_clusters as clusters
 from scripts import m23_delivery as delivery
 from scripts.ci_campaign_guard import isolated_environment
 
+CHECKOUT = Path(__file__).resolve().parents[1]
 PROPOSAL = producer.transfer.delivery.PROPOSAL
 CLAIM = "ci-security-measure-claim"
 TRANSITION = "evidence/M23-delivery-transition.json"
 
 
 _TIMING = ContextVar("security_timing", default=None)
-_PHASES = ("handoff", "sources", "inventory", "outage", "transition", "total")
+_PHASES = (
+    "handoff",
+    "sources",
+    "setup_start",
+    "setup_ready",
+    "inventory",
+    "outage",
+    "transition",
+    "total",
+)
 
 
 def mark(phase):
@@ -88,6 +98,49 @@ def _original(state, owner, values):
     return pins, env, original
 
 
+def _prepare_serving():
+    """Hosted, single-use infrastructure preparation. No admission or proposal authority."""
+    from mlsecops import controller_bootstrap, kube_trust
+    from scripts.controller_serving_handoff import owned_node
+
+    try:
+        with (
+            open(os.devnull, "w", encoding="utf-8") as sink,
+            redirect_stdout(sink),
+            redirect_stderr(sink),
+        ):
+            producer.hosted()
+            root = CHECKOUT
+            state = safe_child(root, ".runtime")
+            final.need(Path(os.environ["GITHUB_WORKSPACE"]).resolve() == root, "security-root")
+            final.need(not any(k.startswith("M23_") for k in os.environ), "security-inherited")
+            final.need(safe_child(state, CLAIM).is_dir(), "security-claim")
+            for path in ("kubernetes-trust/resources.json", "serving/resources.json"):
+                final.need(not safe_child(state, path).exists(), "security-repeat")
+            source = producer.source(root, producer.IMAGE)
+            final.same(source["source_revision"], os.environ["GITHUB_SHA"], "security-revision")
+            witness = clusters._read(state, 1).record
+            final.same(witness["source"], source, "security-cluster-source")
+            node = owned_node(state)
+            cluster = witness["cluster"]
+            final.need(cluster["observed"] is True, "security-unobserved")
+            final.same(list(cluster["containers"]), [node["container"]], "security-node")
+            handoff = read_json(safe_child(state, "evidence/controller-serving-handoff.json"))
+            ready = dict(status="ready", release_ready=False)
+            final.subset(
+                handoff,
+                dict(status="pass", release_ready=False, new_cluster=node),
+                "security-handoff",
+            )
+            final.subset(kube_trust.bootstrap(state), ready, "security-trust")
+            controller = controller_bootstrap.bootstrap(root, state, producer.IMAGE, serving=True)
+            final.subset(controller, ready, "security-serving")
+            final.subset(controller["profile"], source, "security-profile")
+            return True
+    except Exception:
+        raise Rejected("M23_preparation_failed") from None
+
+
 def measure(root, *, owner):
     """Capture on live source SQL, then retire M23 authorities via the existing transition."""
     producer.hosted()
@@ -122,7 +175,7 @@ def measure(root, *, owner):
 
         for count, stage in enumerate(delivery.STAGES, 1):
             mark(stage)
-            with parallel_observers() if stage == "sources" else nullcontext():
+            with parallel_observers(prepare_serving=True) if stage == "sources" else nullcontext():
                 result = delivery.capture(root, state, stage, os.environ)
             require_fields(result, ("sha256", "delivery"))
             for name, field in ((stage, "sha256"), (stage + "_delivery", "delivery")):

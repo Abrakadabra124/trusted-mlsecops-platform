@@ -3,11 +3,13 @@
 import io
 import os
 import runpy
+import stat
 import sys
 import tempfile
 import unittest
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mlsecops import final_evidence as final
@@ -33,6 +35,7 @@ class OwnerPlan(unittest.TestCase):
             artifacts={g: "4" * 64 for g in final.CHILDREN},
             rejections={"M02": {}, "M03": {}},
         )
+        self.build = plan.criteria.build
         self.builder = self.enterContext(
             patch.object(plan.criteria, "build", return_value=self.criteria)
         )
@@ -80,6 +83,61 @@ class OwnerPlan(unittest.TestCase):
         self.scope.unlink()
         self.assertEqual(self.call("preview")["status"], "inconclusive")
         self.assertFalse(self.destination.exists())
+
+    def test_wrong_checkout_stops_all_modes_before_inventory(self):
+        os.environ["M18_PLAN_SHA256"] = self.pin
+        self.builder.side_effect = self.build
+        with (
+            patch.object(plan.criteria, "source_fingerprint", return_value="2" * 64),
+            patch.object(final, "command", return_value="5" * 40) as git,
+            patch.object(plan.criteria, "merge", side_effect=AssertionError),
+        ):
+            for mode in ("preview", "install", "verify"):
+                with self.subTest(mode=mode):
+                    self.assertEqual(self.call(mode)["status"], "fail")
+                    git.assert_called_once_with(["git", "-C", str(self.root), "rev-parse", "HEAD"])
+                    git.reset_mock()
+                    self.assertFalse(self.destination.exists())
+
+    def test_reparse_points_are_refused_before_read_or_install(self):
+        os.environ["M18_PLAN_SHA256"] = self.pin
+        self.destination.write_bytes(self.raw)
+        original = Path.lstat
+
+        def reparse(path):
+            info = original(path)
+            if path != selected:
+                return info
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_nlink=1,
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+
+        for selected in (self.state, self.scope.parent, self.scope, self.destination):
+            with (
+                self.subTest(path=selected.name),
+                patch.object(Path, "lstat", reparse),
+                patch.object(plan, "bounded_read", wraps=bounded_read) as read,
+                patch.object(plan, "_install", side_effect=AssertionError),
+                patch.object(final, "pinned", side_effect=AssertionError),
+            ):
+                self.assertEqual(self.call("install")["status"], "fail")
+                if selected != self.destination:
+                    read.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), self.raw)
+
+    def test_second_name_for_private_input_or_output_is_refused(self):
+        os.environ["M18_PLAN_SHA256"] = self.pin
+        alias = self.root / "alias"
+        os.link(self.scope, alias)
+        self.assertEqual(self.call("install")["status"], "fail")
+        self.assertFalse(self.destination.exists())
+        alias.unlink()
+        self.destination.write_bytes(self.raw)
+        os.link(self.destination, alias)
+        with patch.object(final, "pinned", side_effect=AssertionError):
+            self.assertEqual(self.call("verify")["status"], "fail")
 
     def test_cli_rejects_unknown_action_without_echo(self):
         buf = io.StringIO()

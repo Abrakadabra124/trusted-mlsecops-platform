@@ -29,6 +29,13 @@ on:
       - 'scripts/security_event_provision_qualification.py'
       - 'scripts/kube_security_events_qualification.py'
       - 'scripts/kube_resource_readback_qualification.py'
+      - 'scripts/image_node_observation_qualification.py'
+      - 'scripts/image_cilium_agent_inventory_qualification.py'
+      - 'scripts/controller_bootstrap_readback_qualification.py'
+      - 'mlsecops/controller_bootstrap.py'
+      - 'scripts/promotion_gate_qualification.py'
+      - 'scripts/ci_primary_draft.py'
+      - 'scripts/ci_primary_draft_qualification.py'
       - 'scripts/controller_serving_handoff.py'
       - 'scripts/ci_handoff_hooks_qualification.py'
       - 'scripts/ci_host_snapshot_qualification.py'
@@ -75,6 +82,9 @@ jobs:
           uv run --locked python scripts/check_docs.py
           uv run --locked python -B -W error -m unittest scripts.m18_criteria_qualification scripts.m18_delivery_plan_qualification scripts.m18_isolation_plan_qualification scripts.m18_serving_plan_qualification scripts.m18_foundation_plan_qualification
           uv run --locked python -B -W error -m scripts.m18_criteria inventory
+      - name: Offline checks for images, bootstrap, promotion and interrupted imports
+        run: |
+          uv run --locked python -B -W error -m unittest scripts.image_node_observation_qualification scripts.image_cilium_agent_inventory_qualification scripts.controller_bootstrap_readback_qualification scripts.promotion_gate_qualification scripts.ci_primary_draft_qualification.RetainedIndex
       - name: Refuse missing private owner inputs on a clean checkout
         run: |
           uv run --locked python -B -W error - <<'PY'
