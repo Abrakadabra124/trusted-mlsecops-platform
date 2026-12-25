@@ -10,6 +10,9 @@ on:
       - 'scripts/ci_statistical_*.py'
       - 'scripts/ci_security_*.py'
       - 'scripts/ci_source_pool_qualification.py'
+      - 'scripts/ci_shared_criteria*.py'
+      - 'scripts/ci_shared_archive_qualification.py'
+      - '.github/workflows/consumer-candidate.yml'
       - 'scripts/security_gate_sources_qualification.py'
       - 'mlsecops/security_gate_sources.py'
       - 'scripts/controller_serving_handoff.py'
@@ -134,22 +137,22 @@ jobs:
                   if stats[total] <= 0 or stats[covered] * 100 < stats[total] * 95:
                       raise SystemExit("Isolation coverage below policy")
           PY
-      - name: Check isolated M23 observers on synthetic inputs
+      - name: Check M23 observers and M11 M12 archive replay on synthetic inputs
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/sources.coverage" --source=mlsecops.security_gate_sources -m unittest scripts.security_gate_sources_qualification scripts.ci_source_pool_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/sources.coverage" --source=mlsecops.security_gate_sources,scripts.ci_shared_criteria -m unittest scripts.security_gate_sources_qualification scripts.ci_source_pool_qualification scripts.ci_shared_criteria_qualification scripts.ci_shared_archive_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/sources.coverage" -o "$RUNNER_TEMP/sources.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "sources.json").read_bytes())["files"]
-          if set(files) != {"mlsecops/security_gate_sources.py"}:
-              raise SystemExit("Unexpected M23 observer inventory")
+          if set(files) != {"mlsecops/security_gate_sources.py", "scripts/ci_shared_criteria.py"}:
+              raise SystemExit("Unexpected observer or shared reader inventory")
           for name, result in files.items():
               stats = result["summary"]
               for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
                   print(name, covered, stats[covered], "/", stats[total])
                   if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
-                      raise SystemExit("M23 observer coverage below policy")
+                      raise SystemExit("Observer or shared reader coverage below policy")
           PY
       - name: Recheck M06 M08 M09 M10 M19 M23 and interrupted tracking startup with synthetic inputs
         run: |
