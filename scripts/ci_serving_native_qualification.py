@@ -403,8 +403,19 @@ class DriverTests(unittest.TestCase):
     def execute(self, **kw):
         result = self.m.execute(self.root, **kw)
         self.assertEqual(dict(os.environ), self.before_env)
-        self.assertEqual(set(result), {"status", "stage", "gate_counts", "cleanup_counts"})
-        self.assertNotIn("PRIVATE", canonical(result).decode())
+        fields = {"status", "stage", "gate_counts", "cleanup_counts"}
+        if result["status"] == "fail" and result["stage"] in GATES:
+            fields.add("failure_sites")
+            sites = result["failure_sites"]
+            self.assertIsInstance(sites, list)
+            self.assertLessEqual(len(sites), 12)
+            for site in sites:
+                self.assertEqual(set(site), {"source_file", "source_line", "exception"})
+                self.assertIsNotNone(self.m.driver.validated(site))
+        self.assertEqual(set(result), fields)
+        public = canonical(result).decode()
+        self.assertNotIn("PRIVATE", public)
+        self.assertNotIn(self.root.as_posix(), public)
         self.assertFalse((self.root / "public-output").exists())
         return result
 
@@ -557,9 +568,22 @@ class DriverTests(unittest.TestCase):
                 )
                 case.setUp()
                 try:
-                    case.faults[stage] = Rejected("PRIVATE-" + stage)
-                    result = case.execute()
+                    error = Rejected(f"PRIVATE-{stage} {case.root.as_posix()}")
+                    error.add_note("PRIVATE-note")
+                    case.faults[stage] = error
+                    with patch.object(
+                        case.m.driver, "failure_sites", wraps=case.m.driver.failure_sites
+                    ) as sites:
+                        result = case.execute()
                     self.assertEqual(result["status"], "fail")
+                    if stage in GATES:
+                        sites.assert_called_once_with(error)
+                        self.assertEqual(result["stage"], stage)
+                        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
+                        self.assertIn(
+                            "scripts/ci_serving_native.py",
+                            {site["source_file"] for site in result["failure_sites"]},
+                        )
                     self.assertIn("load", case.events)
                     self.assertIn("producer_stop", case.events)
                     if case.created:
@@ -567,6 +591,52 @@ class DriverTests(unittest.TestCase):
                     self.assertEqual(case.events.count("proposal"), 1)
                 finally:
                     case.doCleanups()
+
+    def test_gate_cli_limits_sites_and_preserves_partial_cleanup(self):
+        frames = [
+            dict(source_file="scripts/ci_serving_native.py", source_line=n, exception="other")
+            for n in range(1, 17)
+        ]
+        error = Rejected(f"PRIVATE-message {self.root.as_posix()}")
+        error.add_note("PRIVATE-note")
+        self.faults["M15"] = error
+        self.cleanup_result["SQL"] = False
+        with (
+            patch.object(self.m.driver.shared, "failure_report", return_value={"callers": frames}),
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(self.m.main([]), 1)
+        public = out.getvalue()
+        self.assertNotIn("PRIVATE", public)
+        self.assertNotIn(self.root.as_posix(), public)
+        result = decode(public.encode())
+        self.assertEqual((result["status"], result["stage"]), ("fail", "M15"))
+        self.assertEqual(result["failure_sites"], frames[-12:])
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=3))
+        self.assertEqual(result["gate_counts"], dict(M13=1, M14=1, M15=0))
+        self.assertNotIn("export", self.events)
+
+    def test_untrusted_location_cannot_replace_gate_failure_or_cleanup(self):
+        self.faults["M13"] = Rejected("PRIVATE-error")
+        invalid = dict(source_file=self.root.as_posix(), source_line=1, exception="other")
+        with patch.object(
+            self.m.driver.shared, "failure_report", return_value={"callers": [invalid]}
+        ):
+            result = self.execute()
+        self.assertEqual((result["status"], result["stage"]), ("fail", "M13"))
+        self.assertEqual(result["failure_sites"], [])
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
+
+    def test_unknown_failure_stage_keeps_the_original_public_schema(self):
+        def fail(root, producer, progress, **kwargs):
+            progress["stage"] = "PRIVATE-stage"
+            raise Rejected("PRIVATE-error")
+
+        with patch.object(self.m, "run", fail):
+            result = self.execute()
+        self.assertEqual((result["status"], result["stage"]), ("fail", "preflight"))
+        self.assertNotIn("failure_sites", result)
 
     def test_partial_cleanup_blocks_export_even_with_all_gates_pass(self):
         self.cleanup_result["M14"] = False
@@ -704,6 +774,13 @@ class DriverTests(unittest.TestCase):
             with patch.object(self.m.serving_retention.time, "time", side_effect=lambda: moment[0]):
                 result = self.execute()
         self.assertEqual((result["status"], result["stage"]), ("fail", "M13"))
+        lines = Path(self.m.serving_retention.__file__).read_text(encoding="utf-8").splitlines()
+        locations = [
+            lines[site["source_line"] - 1].strip()
+            for site in result["failure_sites"]
+            if site["source_file"] == "scripts/serving_retention.py"
+        ]
+        self.assertIn("delivery.require(expires - current >= minimum)", locations)
         self.assertFalse(self.gates_done)
         self.assertEqual(self.events.count("proposal"), 1)
         self.assertTrue(self.cleaned)

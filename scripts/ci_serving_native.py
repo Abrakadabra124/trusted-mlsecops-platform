@@ -402,7 +402,6 @@ def projection(progress, passed):
 def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
     producer = root / ".runtime"
     progress = dict(stage="preflight", gate_counts={}, cleanup={})
-    passed = False
     try:
         with (
             driver.private_output(producer, "serving-cleanup" if cleanup else "serving-run"),
@@ -428,10 +427,14 @@ def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
                 traceback.print_exc()
                 raise
         progress["stage"] = "complete"
-        passed = True
-    except BaseException:
-        pass
-    return projection(progress, passed)
+    except BaseException as error:
+        result = projection(progress, False)
+        if not cleanup and result["stage"] in GATES:
+            # The private traceback stays in the owned workspace. Expose only
+            # validated source locations from this exception, never from progress.
+            result["failure_sites"] = driver.failure_sites(error)
+        return result
+    return projection(progress, True)
 
 
 def main(argv=None):
