@@ -114,8 +114,13 @@ def main(argv=None):
     if len(args) != 1 or args[0] not in ACTIONS:
         return 1
     action = args[0]
+    elapsed = {}
     try:
-        execute(ROOT, action)
+        if action == "security":
+            with security.measurement.timing() as elapsed:
+                execute(ROOT, action)
+        else:
+            execute(ROOT, action)
     except Exception as error:
         # Never serialize exception messages, environmental values, or private paths.
         print("decision_" + action + "=failed")
@@ -130,8 +135,13 @@ def main(argv=None):
                 failure_sites=failure_sites(error),
                 release_ready=False,
             )
+            if action == "security":
+                details["elapsed_seconds"] = elapsed
             print(canonical(details).decode())
         return 1
+    if action == "security":
+        row = dict(scope="security-timing-only", elapsed_seconds=elapsed, release_ready=False)
+        print(canonical(row).decode())
     print("decision_" + action + "=pass")
     return 0
 

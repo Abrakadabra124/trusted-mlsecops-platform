@@ -1,8 +1,10 @@
 """Collect the original M23 stages after the coordinator's serving handoff."""
 
 import os
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from pathlib import Path
+from time import monotonic_ns
 
 from mlsecops import final_evidence as final
 from mlsecops.contracts import Rejected, canonical, decode, require_fields, safe_child
@@ -16,6 +18,31 @@ from scripts.ci_campaign_guard import isolated_environment
 PROPOSAL = producer.transfer.delivery.PROPOSAL
 CLAIM = "ci-security-measure-claim"
 TRANSITION = "evidence/M23-delivery-transition.json"
+
+
+_TIMING = ContextVar("security_timing", default=None)
+_PHASES = ("handoff", "sources", "inventory", "outage", "transition", "total")
+
+
+def mark(phase):
+    """Record only a known phase's offset, with no authority over any deadline."""
+    active = _TIMING.get()
+    if active is not None and type(phase) is str and phase in _PHASES:
+        started, elapsed = active
+        elapsed[phase] = min(5400, max(0, (monotonic_ns() - started) // 1_000_000_000))
+
+
+@contextmanager
+def timing():
+    elapsed = {}
+    token = _TIMING.set((monotonic_ns(), elapsed))
+    try:
+        yield elapsed
+    finally:
+        try:
+            mark("total")
+        finally:
+            _TIMING.reset(token)
 
 
 def _claim(state):
@@ -91,6 +118,7 @@ def measure(root, *, owner):
             delivery.chain(root, state, os.environ, count)
 
         for count, stage in enumerate(delivery.STAGES, 1):
+            mark(stage)
             result = delivery.capture(root, state, stage, os.environ)
             require_fields(result, ("sha256", "delivery"))
             for name, field in ((stage, "sha256"), (stage + "_delivery", "delivery")):
@@ -106,6 +134,7 @@ def measure(root, *, owner):
             owner["freeze"][PROPOSAL],
             "security-outage-proposal",
         )
+        mark("transition")
         delete, bootstrap = clusters.hooks(root, 2)
         result = delivery.transition(root, state, os.environ, delete=delete, bootstrap=bootstrap)
         require_fields(result, ("sha256",))

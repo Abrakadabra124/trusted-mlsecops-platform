@@ -40,6 +40,7 @@ def start(root, *, isolation_pin):
         freeze[isolation.PROPOSAL],
         digest(canonical(keys)),
     )
+    measurement.mark("handoff")
     delete, bootstrap = clusters.hooks(root, 1)
     report = handoff.replace(
         root,

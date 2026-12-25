@@ -356,6 +356,37 @@ class SecurityMeasure(unittest.TestCase):
         self.switch.side_effect = lambda *args: self.transition(*args) | {"sha256": "0" * 64}
         self.reject([*job.delivery.STAGES, "transition"])
 
+    def check_timing(self, offsets):
+        self.assertEqual(list(offsets), ["sources", "inventory", "outage", "transition", "total"])
+        self.assertEqual(self.calls, list(offsets)[:-1])
+        previous = 0
+        for value in offsets.values():
+            self.assertIs(type(value), int)
+            self.assertLessEqual(previous, value)
+            self.assertLessEqual(value, 5400)
+            previous = value
+
+    def test_timing_rejects_expiry_during_transition(self):
+        def expired(*args):
+            result = self.transition(*args)
+            self.fresh.side_effect = Rejected("expired")
+            return result
+
+        self.switch.side_effect = expired
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(Rejected) as caught:
+                with job.timing() as offsets:
+                    self.measure()
+        self.assertIs(type(caught.exception), Rejected)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+        self.check_timing(offsets)
+
+    def test_timing_success(self):
+        with job.timing() as offsets:
+            pins = self.measure()
+        self.check_timing(offsets)
+        self.assertEqual(set(pins), set(self.paths))
+
     def test_success_returns_only_nine_private_raw_pins_in_one_attempt(self):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             pins = self.measure()

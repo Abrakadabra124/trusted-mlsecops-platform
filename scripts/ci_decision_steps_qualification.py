@@ -139,6 +139,8 @@ class Invocation(unittest.TestCase):
                 self.assertEqual(first, "decision_" + action + "=failed")
                 data = json.loads(second)
                 sites = data.pop("failure_sites")
+                if action == "security":
+                    self.assertEqual(list(data.pop("elapsed_seconds")), ["total"])
                 self.assertEqual(
                     data,
                     dict(scope="decision-diagnostic", stage=action, release_ready=False),
@@ -164,6 +166,29 @@ class Invocation(unittest.TestCase):
             locations.append(site["source_line"])
         self.assertEqual(len(set(locations)), 3)
         self.assertFalse(self.output.exists())
+
+    def test_security_timing_is_bounded_private_and_reset_after_failure(self):
+        measurement = steps.security.measurement
+        start = self.stub(steps.security, "start")
+
+        def refuse(*args, **kwargs):
+            measurement.mark("handoff")
+            measurement.mark("PRIVATE")
+            raise Rejected("PRIVATE")
+
+        start.side_effect = refuse
+        with patch.object(measurement, "monotonic_ns") as clock:
+            clock.side_effect = [0, 3_900_000_000, 6_000_000_000_000]
+            _, row = self.call("security", 1).splitlines()
+        self.assertEqual(json.loads(row)["elapsed_seconds"], {"handoff": 3, "total": 5400})
+        self.assertFalse(self.output.exists())
+        start.side_effect = None
+        start.return_value = "c" * 64
+        result = self.call("security", 0)
+        row = next(json.loads(line) for line in result.splitlines() if line.startswith("{"))
+        self.assertEqual(row["scope"], "security-timing-only")
+        self.assertFalse(row["release_ready"])
+        self.assertEqual(list(row["elapsed_seconds"]), ["total"])
 
     def test_security_measurement_exports_only_its_masked_receipt(self):
         run = self.stub(steps.security, "start")
