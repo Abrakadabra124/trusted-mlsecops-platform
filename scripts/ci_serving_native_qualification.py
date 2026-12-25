@@ -20,6 +20,7 @@ from scripts import m18_delivery_freeze, release_native
 from scripts.ci_producer_cluster_qualification import OWNER, SOURCE
 
 GATES = ("M13", "M14", "M15")
+DIAGNOSTIC_STAGES = (*GATES, "restore", "restore_cleanup", "cleanup")
 ADMISSIONS = {
     "M13": "evidence/privacy-gate-private.json",
     "M14": "evidence/M14-frozen-private.json",
@@ -145,6 +146,7 @@ class DriverTests(unittest.TestCase):
         self.mock(self.m.upstream, "materialize", self.attach)
         self.mock(self.m.storage_pki, "initialize", lambda state: self.event("tls"))
         self.mock(self.m.lifecycle.Lifecycle, "begin", self.begin)
+        self.native_load = self.m.lifecycle.Lifecycle.load
         self.mock(self.m.lifecycle.Lifecycle, "load", self.load)
         self.mock(self.m.candidate_storage, "import_candidate", self.import_candidate)
         self.mock(self.m.validation_storage, "import_validation", self.import_validation)
@@ -402,22 +404,36 @@ class DriverTests(unittest.TestCase):
 
     def execute(self, **kw):
         result = self.m.execute(self.root, **kw)
+        self.check_public(result)
+        return result
+
+    def check_public(self, result):
         self.assertEqual(dict(os.environ), self.before_env)
         fields = {"status", "stage", "gate_counts", "cleanup_counts"}
-        if result["status"] == "fail" and result["stage"] in GATES:
+        if result["status"] == "fail" and result["stage"] in DIAGNOSTIC_STAGES:
             fields.add("failure_sites")
+        self.assertEqual(set(result), fields)
+        if "failure_sites" in result:
             sites = result["failure_sites"]
             self.assertIsInstance(sites, list)
             self.assertLessEqual(len(sites), 12)
             for site in sites:
                 self.assertEqual(set(site), {"source_file", "source_line", "exception"})
                 self.assertIsNotNone(self.m.driver.validated(site))
-        self.assertEqual(set(result), fields)
         public = canonical(result).decode()
         self.assertNotIn("PRIVATE", public)
         self.assertNotIn(self.root.as_posix(), public)
         self.assertFalse((self.root / "public-output").exists())
-        return result
+
+    def assert_location(self, result, module, statement):
+        path = Path(module.__file__)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        locations = [
+            lines[site["source_line"] - 1].strip()
+            for site in result["failure_sites"]
+            if site["source_file"] == "scripts/" + path.name
+        ]
+        self.assertIn(statement, locations)
 
     def test_recovery_mode_pins_before_consumer_and_joins_after_export_replay(self):
         proof = {"M16": {"report": "6" * 64}, "M17": {"report": "7" * 64}}
@@ -481,25 +497,58 @@ class DriverTests(unittest.TestCase):
     def test_missing_isolation_pin_never_issues_another_proposal(self):
         with patch.dict(os.environ):
             os.environ.pop("M05_ORIGINAL_RECEIPT", None)
-            result = self.m.execute(self.root, with_recovery=True, with_isolation=True)
+            result = self.execute(with_recovery=True, with_isolation=True)
         self.assertEqual((result["status"], result["stage"]), ("fail", "isolation_resume"))
         self.assertNotIn("proposal", self.events)
         self.assertNotIn("materialize", self.events)
 
     def test_recovery_refusal_never_opens_consumer_or_claims_a_joint_result(self):
         with patch.object(self.m.recovery_campaign, "capture", side_effect=Rejected("private")):
-            result = self.m.execute(self.root, with_recovery=True)
-        self.assertEqual(result["status"], "fail")
+            result = self.execute(with_recovery=True)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "seal"))
         self.assertNotIn("recovery", result)
         self.assertNotIn("materialize", self.events)
         self.assertIn("producer_stop", self.events)
+
+    def recovery_refusal(self, stage):
+        campaign = self.m.recovery_campaign
+        with (
+            patch.object(campaign.restore, "hosted"),
+            patch.object(campaign.producer, "run_owner", return_value=OWNER),
+            patch.object(campaign.rollout, "traffic", return_value={}),
+            patch.object(campaign.rollout, "controlled_rollback", return_value={}),
+            patch.object(campaign.restore, "stop", side_effect=OSError("PRIVATE-stop")) as stop,
+        ):
+            if stage == "restore":
+                self.mock(campaign.restore, "inputs", Rejected("PRIVATE-restore"))
+            else:
+                self.enterContext(patch.object(campaign.restore, "capture", return_value={}))
+            result = self.execute(with_recovery=True)
+        stop.assert_called_once_with(self.producer)
+        self.assertEqual((result["status"], result["stage"]), ("fail", stage))
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 0))
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.assertNotIn("materialize", self.events)
+        self.assertNotIn("begin", self.events)
+        self.assertIn("load", self.events)
+        self.assertNotIn("cleanup", self.events)
+        self.assertIn("producer_stop", self.events)
+        return result
+
+    def test_restore_before_consumer_keeps_primary_site_when_stop_also_fails(self):
+        result = self.recovery_refusal("restore")
+        self.assert_location(result, self.m.m17_recovery_native, "owner = inputs(root, state)")
+
+    def test_restore_cleanup_failure_before_consumer_has_its_own_site(self):
+        result = self.recovery_refusal("restore_cleanup")
+        self.assert_location(result, self.m.recovery_campaign, "restore.stop(state)")
 
     def test_no_joint_success_if_recovery_is_missing_after_consumer_exit(self):
         with (
             patch.object(self.m.recovery_campaign, "capture", return_value={}),
             patch.object(self.m.recovery_campaign, "join", side_effect=Rejected("missing")),
         ):
-            result = self.m.execute(self.root, with_recovery=True)
+            result = self.execute(with_recovery=True)
         self.assertEqual((result["status"], result["stage"]), ("fail", "joint_replay"))
         self.assertIn("replay", self.events)
         self.assertNotIn("recovery", result)
@@ -641,8 +690,9 @@ class DriverTests(unittest.TestCase):
     def test_partial_cleanup_blocks_export_even_with_all_gates_pass(self):
         self.cleanup_result["M14"] = False
         result = self.execute()
-        self.assertEqual(result["status"], "fail")
-        self.assertEqual(result["cleanup_counts"]["verified"], 3)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "cleanup"))
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=3))
+        self.assert_location(result, self.m, "need(all(result.values()))")
         self.assertNotIn("export", self.events)
 
     def test_original_upstream_pins_not_refreshed_from_mutable_producer(self):
@@ -720,6 +770,22 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(before, self.events.count("proposal"))
         self.assertEqual(dict(os.environ), self.before_env)
 
+    def test_cleanup_cli_without_lifecycle_reports_real_load_failure(self):
+        with (
+            patch.object(self.m.lifecycle.Lifecycle, "load", self.native_load),
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(self.m.main(["cleanup"]), 1)
+        result = decode(out.getvalue().encode())
+        self.check_public(result)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "cleanup"))
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 0))
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.assert_location(result, self.m.lifecycle, "result._reload()")
+        self.assertNotIn("begin", self.events)
+        self.assertNotIn("proposal", self.events)
+
     def test_missing_cleanup_witness_and_changed_offline_owner_never_pass(self):
         result = self.execute(cleanup=True)
         self.assertEqual((result["status"], result["cleanup_counts"]["verified"]), ("fail", 0))
@@ -774,13 +840,9 @@ class DriverTests(unittest.TestCase):
             with patch.object(self.m.serving_retention.time, "time", side_effect=lambda: moment[0]):
                 result = self.execute()
         self.assertEqual((result["status"], result["stage"]), ("fail", "M13"))
-        lines = Path(self.m.serving_retention.__file__).read_text(encoding="utf-8").splitlines()
-        locations = [
-            lines[site["source_line"] - 1].strip()
-            for site in result["failure_sites"]
-            if site["source_file"] == "scripts/serving_retention.py"
-        ]
-        self.assertIn("delivery.require(expires - current >= minimum)", locations)
+        self.assert_location(
+            result, self.m.serving_retention, "delivery.require(expires - current >= minimum)"
+        )
         self.assertFalse(self.gates_done)
         self.assertEqual(self.events.count("proposal"), 1)
         self.assertTrue(self.cleaned)

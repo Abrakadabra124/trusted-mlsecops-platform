@@ -15,6 +15,7 @@ on:
       - 'scripts/ci_source_pool_qualification.py'
       - 'scripts/ci_shared_criteria*.py'
       - 'scripts/ci_serving_native*.py'
+      - 'scripts/ci_recovery_campaign*.py'
       - 'scripts/ci_shared_archive_qualification.py'
       - '.github/workflows/consumer-candidate.yml'
       - 'scripts/security_gate_sources_qualification.py'
@@ -62,7 +63,7 @@ jobs:
           # Precompile locked dependencies only in this job, before any measurements.
           SOURCE_DATE_EPOCH=1 uv sync --locked --no-build --python 3.12.15 --compile-bytecode
           uv run --locked python -B -W error -m scripts.r1_bytecode_qualification
-          uv run --locked python -B -W error -m unittest scripts.kube_security_events_qualification scripts.kube_resource_readback_qualification
+          uv run --locked python -B -W error -m unittest scripts.kube_security_events_qualification scripts.kube_resource_readback_qualification scripts.ci_recovery_campaign_qualification
           uv run --locked python -B -W error -m unittest scripts.r1_bytecode_qualification scripts.ci_source_image_qualification scripts.ci_source_image_native_qualification
           uv run --locked ruff check .
           uv run --locked ruff format --check .

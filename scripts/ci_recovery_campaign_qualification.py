@@ -207,6 +207,24 @@ class Campaign(unittest.TestCase):
             self.assertNotIn("M16", self.events)
             self.assertEqual(self.progress["stage"], "restore_cleanup" if step == "stop" else step)
 
+    def test_reserve_can_fail_after_both_stores_stop_before_any_live_report(self):
+        values = dict(proposal_issued_at=1000, captured_at=1010, proposal_expires_at=2800)
+        clocks = iter((2200, 2201))
+
+        def fresh(root, state, owner):
+            self.assertEqual((root, state, owner), (self.root, self.state, self.owner))
+            current = joint.bridge.transfer.window(values, next(clocks))
+            return values, current
+
+        with patch.object(joint.bridge, "_fresh", side_effect=fresh) as check:
+            with self.assertRaises(Rejected):
+                self.capture()
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(self.events, ["traffic", "rollback", "restore", "stop"])
+        self.assertEqual(self.progress["stage"], "restore")
+        joint.acceptance.report.assert_not_called()
+        self.assertFalse((self.state / joint.RECEIPT).exists())
+
     def test_primary_error_and_stage_survive_simultaneous_cleanup_failure(self):
         for stage, module, operation, primary in (
             ("traffic", joint.rollout, "traffic", Rejected("PRIVATE-traffic")),

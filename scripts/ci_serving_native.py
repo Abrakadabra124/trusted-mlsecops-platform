@@ -429,9 +429,9 @@ def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
         progress["stage"] = "complete"
     except BaseException as error:
         result = projection(progress, False)
-        if not cleanup and result["stage"] in GATES:
-            # The private traceback stays in the owned workspace. Expose only
-            # validated source locations from this exception, never from progress.
+        if result["stage"] in (*GATES, "restore", "restore_cleanup", "cleanup"):
+            # Distinguish capture, post-stop freshness and missing cleanup witnesses.
+            # Keep the private traceback and any exception text inside this runner.
             result["failure_sites"] = driver.failure_sites(error)
         return result
     return projection(progress, True)
