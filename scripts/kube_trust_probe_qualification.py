@@ -1,5 +1,6 @@
 import io
 import runpy
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
@@ -158,10 +159,12 @@ class TrustReaderProbeContracts(unittest.TestCase):
             self.assertEqual(output.getvalue(), "trust_probe_rejected\n")
         with (
             patch("sys.argv", ["trust-probe"]),
+            patch.dict(sys.modules),
             redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit) as outcome,
         ):
-            runpy.run_module("mlsecops.kube_trust_probe", run_name="__main__")
+            sys.modules.pop(target.__name__)
+            runpy.run_module(target.__name__, run_name="__main__")
         self.assertEqual(outcome.exception.code, 1)
 
 

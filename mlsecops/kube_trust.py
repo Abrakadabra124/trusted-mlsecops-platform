@@ -227,7 +227,7 @@ def live(state, marker, *, target=Target.PRIMARY):
     volume_name = (claim or {}).get("spec", {}).get("volumeName")
     if not volume_name or claim.get("status", {}).get("phase") != "Bound":
         raise Rejected("trust_volume_unbound")
-    volume = kube_storage.get(state, {"kind": "pv", "metadata": {"name": volume_name}})
+    volume, pod = kube_storage.volume_and_pod(state, volume_name, target.namespace)
     spec = (volume or {}).get("spec", {})
     if (
         spec.get("persistentVolumeReclaimPolicy") != "Retain"
@@ -238,9 +238,6 @@ def live(state, marker, *, target=Target.PRIMARY):
         or (marker.get("volume_uid") and marker["volume_uid"] != volume["metadata"]["uid"])
     ):
         raise Rejected("trust_volume_binding_changed")
-    pod = kube_storage.get(
-        state, {"kind": "pod", "metadata": {"name": "postgres-0", "namespace": target.namespace}}
-    )
     template = postgres(storage_pki.workspace_id(state))["spec"]["template"]["spec"]
     if (
         not pod
@@ -333,7 +330,7 @@ def bootstrap(state, *, target=Target.PRIMARY):
         ):
             raise Rejected("trust_change_requires_migration")
     else:
-        if any(kube_storage.get(state, d) is not None for d in documents):
+        if kube_storage.any_present(state, documents):
             raise Rejected("trust_unowned_resources")
         marker = {
             "schema_version": 1,

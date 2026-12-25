@@ -22,6 +22,11 @@ on:
       - 'mlsecops/security_gate_sources.py'
       - 'mlsecops/kube_security_events.py'
       - 'mlsecops/kube_resource_readback.py'
+      - 'mlsecops/kube_storage.py'
+      - 'mlsecops/kube_trust.py'
+      - 'scripts/kube_trust_qualification.py'
+      - 'scripts/kube_trust_probe_qualification.py'
+      - 'scripts/security_event_provision_qualification.py'
       - 'scripts/kube_security_events_qualification.py'
       - 'scripts/kube_resource_readback_qualification.py'
       - 'scripts/controller_serving_handoff.py'
@@ -63,7 +68,7 @@ jobs:
           # Precompile locked dependencies only in this job, before any measurements.
           SOURCE_DATE_EPOCH=1 uv sync --locked --no-build --python 3.12.15 --compile-bytecode
           uv run --locked python -B -W error -m scripts.r1_bytecode_qualification
-          uv run --locked python -B -W error -m unittest scripts.kube_security_events_qualification scripts.kube_resource_readback_qualification scripts.ci_recovery_campaign_qualification
+          uv run --locked python -B -W error -m unittest scripts.kube_security_events_qualification scripts.kube_resource_readback_qualification scripts.kube_trust_qualification scripts.kube_trust_probe_qualification scripts.security_event_provision_qualification scripts.ci_recovery_campaign_qualification
           uv run --locked python -B -W error -m unittest scripts.r1_bytecode_qualification scripts.ci_source_image_qualification scripts.ci_source_image_native_qualification
           uv run --locked ruff check .
           uv run --locked ruff format --check .

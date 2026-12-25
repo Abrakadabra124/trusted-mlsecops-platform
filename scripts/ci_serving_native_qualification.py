@@ -812,40 +812,61 @@ class DriverTests(unittest.TestCase):
             ):
                 self.assertEqual(self.execute(cleanup=True)["status"], "fail")
 
-    def test_actual_fractional_boundary_after_bootstrap_blocks_m13_without_renewal(self):
-        moment = [1000.0]
-        values = dict(proposal_issued_at=900, captured_at=900, proposal_expires_at=1800)
+    def execute_with_reserve(self, *, after_start, after_m13=600):
+        self.values.update(proposal_issued_at=900, captured_at=900, proposal_expires_at=2700)
 
         def fresh(root, state, owner):
-            self.assertEqual(owner, self.owner)
-            current = self.m.serving_retention.window(values, None)
-            return self.values, current
+            values, now = self.fresh(root, state, owner)
+            if "start" in self.events:
+                remaining = after_m13 if "transition_M13" in self.events else after_start
+                now = values["proposal_expires_at"] - remaining
+            with patch.object(self.m.serving_retention.time, "time", return_value=now):
+                return values, self.m.serving_retention.window(values, None)
 
-        def start(state, pin):
-            self.start(state, pin)
-            moment[0] = 1200.01
+        with patch.object(self.m.bridge, "_fresh", fresh):
+            result = self.execute()
+        release_native.qualify.assert_called_once()
+        proposal = transfer.delivery.PROPOSAL
+        self.assertEqual(digest(bounded_read(self.producer / proposal)), self.freeze[proposal])
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
+        self.assertTrue(self.cleaned)
+        self.assertFalse(self.state.exists())
+        return result
 
-        with (
-            patch.object(self.m.bridge, "_fresh", fresh),
-            patch.object(self, "start", wraps=self.start) as mocked,
-        ):
-            # Use a separate closure so advancing time is part of the real driver call order.
-            original_start = mocked._mock_wraps
-
-            def delayed_start(state, pin):
-                original_start(state, pin)
-                moment[0] = 1200.01
-
-            mocked.side_effect = delayed_start
-            with patch.object(self.m.serving_retention.time, "time", side_effect=lambda: moment[0]):
-                result = self.execute()
-        self.assertEqual((result["status"], result["stage"]), ("fail", "M13"))
+    def assert_reserve_refusal(self, result, gate):
+        self.assertEqual((result["status"], result["stage"]), ("fail", gate))
         self.assert_location(
             result, self.m.serving_retention, "delivery.require(expires - current >= minimum)"
         )
+        self.m.exporter.retain.assert_not_called()
+        self.m.exporter.replay.assert_not_called()
+
+    def test_actual_fractional_boundary_after_bootstrap_blocks_m13_without_renewal(self):
+        result = self.execute_with_reserve(after_start=599.99)
+        self.assert_reserve_refusal(result, "M13")
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 0))
         self.assertFalse(self.gates_done)
-        self.assertEqual(self.events.count("proposal"), 1)
-        self.assertTrue(self.cleaned)
+
+    def test_599_seconds_before_m14_preserves_only_m13_without_renewal(self):
+        result = self.execute_with_reserve(after_start=600, after_m13=599)
+        self.assert_reserve_refusal(result, "M14")
+        self.assertEqual(result["gate_counts"], dict(M13=1, M14=0, M15=0))
+        self.assertEqual(self.gates_done, ["M13"])
+        self.assertNotIn("preflight_M14", self.events)
+        self.assertNotIn("transition_M14", self.events)
+        self.assertNotIn("preflight_M15", self.events)
+        report = decode(bounded_read(self.producer / self.m.DIRECTORY / "M13.json"))
+        self.assertEqual(
+            report, dict(gate="M13", status="pass", exit_code=0, cases=[{"id": "ordinary"}])
+        )
+
+    def test_exactly_600_seconds_before_m14_allows_remaining_gates(self):
+        result = self.execute_with_reserve(after_start=601, after_m13=600)
+        self.assertEqual((result["status"], result["stage"]), ("pass", "complete"))
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 1))
+        self.assertEqual(self.gates_done, list(GATES))
+        start = self.events.index("transition_M13")
+        self.assertIn("fresh", self.events[start : self.events.index("preflight_M14")])
 
     def test_primary_exception_survives_cleanup_and_offline_failures(self):
         primary = KeyboardInterrupt("PRIVATE-primary")

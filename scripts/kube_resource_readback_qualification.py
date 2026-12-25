@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,6 +170,213 @@ class ResourceReadback(unittest.TestCase):
                 ):
                     kube_storage.validate("state")
                 live.assert_not_called()
+
+
+class StoragePreflight(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.marker = self.state / "kubernetes-storage" / "resources.json"
+        (self.state / "workspace.json").write_bytes(canonical({"workspace_id": "a" * 32}))
+        self.docs = [{"kind": "Secret", "metadata": {"name": str(i)}} for i in range(9)]
+        for name in ("validate_cluster", "export_clients"):
+            self.enterContext(patch.object(kube_storage, name))
+        self.enterContext(patch.object(kube_storage.storage_pki, "initialize"))
+        self.enterContext(patch.object(kube_storage, "desired", return_value=self.docs))
+        self.cli = self.enterContext(patch.object(kube_storage, "kubectl"))
+
+    def test_first_inventory_overlaps_and_last_conflict_prevents_any_create(self):
+        barrier = threading.Barrier(4, timeout=5)
+        workers = set()
+        seen = []
+
+        def inspect(state, doc):
+            self.assertEqual(state, self.state)
+            self.assertFalse(self.marker.exists())
+            with lock:
+                workers.add(threading.get_ident())
+                seen.append(doc)
+                first = len(seen) <= 4
+            if first:
+                barrier.wait()
+            return {} if doc == self.docs[-1] else None
+
+        lock = threading.Lock()
+        with (
+            patch.object(kube_storage, "get", inspect),
+            self.assertRaisesRegex(Rejected, "^cluster_storage_unowned_resources$"),
+        ):
+            kube_storage.bootstrap(self.state)
+        self.assertEqual(len(workers), 4)
+        self.assertCountEqual(seen, self.docs)
+        self.assertFalse(self.marker.exists())
+        self.cli.assert_not_called()
+
+    def test_inventory_error_and_late_ownership_change_both_prevent_create(self):
+        def failed(state, doc):
+            if doc == self.docs[-1]:
+                raise Rejected("read_failed")
+            return None
+
+        with (
+            patch.object(kube_storage, "get", failed),
+            self.assertRaisesRegex(Rejected, "^read_failed$"),
+        ):
+            kube_storage.bootstrap(self.state)
+        self.assertFalse(self.marker.exists())
+        with (
+            patch.object(
+                kube_storage, "get", side_effect=lambda *_: {} if self.marker.exists() else None
+            ),
+            self.assertRaisesRegex(Rejected, "^cluster_storage_unowned_resource:"),
+        ):
+            kube_storage.bootstrap(self.state)
+        self.assertTrue(self.marker.exists())
+        self.cli.assert_not_called()
+
+
+class StorageLiveState(unittest.TestCase):
+    pvc_get = ["get", "pvc", "postgres-data", "-n", kube_storage.NAMESPACE, "-o", "json"]
+
+    def setUp(self):
+        self.claim = {
+            "metadata": {"uid": "claim-1"},
+            "spec": {"volumeName": "data-42"},
+            "status": {"phase": "Bound"},
+        }
+        self.volume = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {"name": "data-42", "uid": "volume-1"},
+            "spec": {
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": kube_storage.CLASS,
+                "claimRef": {
+                    "name": "postgres-data",
+                    "namespace": kube_storage.NAMESPACE,
+                    "uid": "claim-1",
+                },
+            },
+        }
+        spec = {"containers": [{"name": "postgres"}]}
+        self.pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "postgres-0", "namespace": kube_storage.NAMESPACE, "uid": "pod-1"},
+            "spec": copy.deepcopy(spec),
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        self.requests = []
+        self.enterContext(patch.object(kube_storage, "kubectl", self.direct_get))
+        self.enterContext(
+            patch.object(kube_storage.kube_resource_readback, "kubectl", self.batch_get)
+        )
+        template = {"kind": "StatefulSet", "spec": {"template": {"spec": spec}}}
+        self.enterContext(patch.object(kube_storage, "desired", return_value=[template]))
+        self.admin = self.enterContext(
+            patch.object(
+                kube_storage, "admin", side_effect=[kube_storage.SERVER_VERSION_CHECKSUMS, "0"] * 2
+            )
+        )
+
+    def direct_get(self, state, arguments):
+        # Serve the old individual GETs too, so a regression fails on the request count.
+        self.requests.append((state, arguments))
+        item = {"pvc": self.claim, "pv": self.volume, "pod": self.pod}[arguments[1]]
+        return SimpleNamespace(stdout=canonical(item))
+
+    def batch_get(self, state, arguments, request):
+        self.requests.append((state, arguments, request))
+        response = {"apiVersion": "v1", "kind": "List", "items": [self.pod, self.volume]}
+        return SimpleNamespace(stdout=canonical(response))
+
+    def test_two_gets_per_live_state_with_reversed_batch_and_fresh_pod_uid(self):
+        request = {
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [
+                {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "data-42"}},
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "postgres-0", "namespace": kube_storage.NAMESPACE},
+                },
+            ],
+        }
+        marker = {}
+        for uid in ("pod-1", "pod-2"):
+            self.pod["metadata"]["uid"] = uid
+            self.requests.clear()
+            self.admin.reset_mock()
+            marker = kube_storage.live_state("state", marker)
+            self.assertEqual(marker, {"volume_uid": "volume-1", "pod_uid": uid})
+            self.assertEqual(self.admin.call_count, 2)
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(
+                self.requests,
+                [("state", self.pvc_get), ("state", ["get", "-f", "-", "-o", "json"], request)],
+            )
+
+    def test_replaced_claim_on_next_read_stops_before_admin(self):
+        marker = kube_storage.live_state("state", {})
+        self.admin.reset_mock()
+        self.claim["metadata"]["uid"] = "claim-2"
+        with self.assertRaisesRegex(
+            Rejected, "^cluster_storage_volume_identity_or_retention_changed$"
+        ):
+            kube_storage.live_state("state", marker)
+        self.admin.assert_not_called()
+
+    def assert_rejected_before_admin(self, reason):
+        with self.assertRaisesRegex(Rejected, f"^{reason}$"):
+            kube_storage.live_state("state", {"volume_uid": "volume-1"})
+        self.admin.assert_not_called()
+
+    def test_unbound_or_unnamed_claim_stops_after_pvc(self):
+        for phase, name in (("Pending", "data-42"), ("Bound", "")):
+            with self.subTest(phase=phase, name=name):
+                self.claim["status"]["phase"] = phase
+                self.claim["spec"]["volumeName"] = name
+                self.requests.clear()
+                self.assert_rejected_before_admin("cluster_storage_volume_unbound")
+                self.assertEqual(self.requests, [("state", self.pvc_get)])
+
+    def test_claim_binding_retention_class_and_volume_uid_guard_admin(self):
+        spec = self.volume["spec"]
+        for target, field, value in (
+            (spec["claimRef"], "uid", "another-claim"),
+            (spec["claimRef"], "namespace", "other"),
+            (spec["claimRef"], "name", "other-data"),
+            (spec, "persistentVolumeReclaimPolicy", "Delete"),
+            (spec, "storageClassName", "other-class"),
+            (self.volume["metadata"], "uid", "another-volume"),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
+                self.assert_rejected_before_admin(
+                    "cluster_storage_volume_identity_or_retention_changed"
+                )
+
+    def test_valid_readback_does_not_override_server_or_access_rule_failure(self):
+        for responses, reason in (
+            (["180007:off"], "cluster_storage_server_version_or_checksums_invalid"),
+            ([kube_storage.SERVER_VERSION_CHECKSUMS, "1"], "cluster_storage_hba_invalid"),
+        ):
+            with self.subTest(reason=reason):
+                self.admin.reset_mock()
+                self.admin.side_effect = responses
+                with self.assertRaisesRegex(Rejected, f"^{reason}$"):
+                    kube_storage.live_state("state", {"volume_uid": "volume-1"})
+                self.assertEqual(self.admin.call_count, len(responses))
+
+    def test_pod_readiness_and_template_guard_admin(self):
+        for target, field, value in (
+            (self.pod["status"], "conditions", [{"type": "Ready", "status": "False"}]),
+            (self.pod["status"], "conditions", [{"type": "Running", "status": "True"}]),
+            (self.pod["spec"], "containers", [{"name": "other"}]),
+            (self.pod["spec"], "initContainers", [{"name": "extra"}]),
+            (self.pod["spec"], "ephemeralContainers", [{"name": "extra"}]),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
+                self.assert_rejected_before_admin("cluster_storage_pod_not_ready_or_policy_changed")
 
 
 if __name__ == "__main__":

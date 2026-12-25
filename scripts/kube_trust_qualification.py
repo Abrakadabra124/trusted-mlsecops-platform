@@ -3,7 +3,7 @@ import io
 import runpy
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -255,16 +255,14 @@ class KubernetesTrustContracts(unittest.TestCase):
     def test_resource_appearing_between_inventory_and_create_is_not_adopted(self):
         self.cluster()
         existing = kube_storage.get
-        calls = 0
+        marker = kube_trust.directory(self.state) / "resources.json"
 
         def race(state, document):
-            nonlocal calls
-            calls += 1
-            if calls == 14:
+            if marker.exists():
                 return {**document, "metadata": {**document["metadata"], "uid": "foreign"}}
             return existing(state, document)
 
-        # There are 13 initial resource lookups before the create loop starts.
+        # The marker is written after the first inventory and before any create.
         with (
             patch.object(kube_storage, "get", side_effect=race),
             self.assertRaisesRegex(Rejected, "trust_unowned_resource"),
@@ -272,81 +270,165 @@ class KubernetesTrustContracts(unittest.TestCase):
             kube_trust.bootstrap(self.state)
         self.assertEqual(self.created, [])
 
-    def live_fixture(self):
+    def live_fixture(self, target):
+        volume_name = f"volume-{target.value}"
         claim = {
             "metadata": {"uid": "pvc"},
-            "spec": {"volumeName": "volume"},
+            "spec": {"volumeName": volume_name},
             "status": {"phase": "Bound"},
         }
         volume = {
-            "metadata": {"uid": "pv"},
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {"name": volume_name, "uid": "pv"},
             "spec": {
                 "persistentVolumeReclaimPolicy": "Retain",
                 "storageClassName": CLASS,
-                "claimRef": {"uid": "pvc", "namespace": "ml-trust", "name": "postgres-data"},
+                "claimRef": {"uid": "pvc", "namespace": target.namespace, "name": "postgres-data"},
             },
         }
         pod = {
-            "metadata": {"uid": "pod"},
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "postgres-0", "namespace": target.namespace, "uid": "pod"},
             "spec": postgres("a" * 32)["spec"]["template"]["spec"],
             "status": {"conditions": [{"type": "Ready", "status": "True"}]},
         }
         return claim, volume, pod
 
-    def test_live_validation_requires_bound_owned_volume_restricted_ready_pod_and_sql(self):
-        baseline = self.live_fixture()
-        with (
-            patch.object(kube_storage, "get", side_effect=copy.deepcopy(baseline)),
-            patch.object(kube_trust, "admin", side_effect=["180007:on", "0", "f"]),
-        ):
-            self.assertEqual(
-                kube_trust.live(self.state, {"volume_uid": "pv"}),
-                {"volume_uid": "pv", "pod_uid": "pod"},
+    @contextmanager
+    def live_transport(self, target, claim, items=None, *, responses=()):
+        pvc = {"kind": "pvc", "metadata": {"name": "postgres-data", "namespace": target.namespace}}
+
+        def get(state, document):
+            self.assertEqual(document, pvc, "Only the PVC may use kube_storage.get")
+            return claim
+
+        def kubectl(state, arguments, document):
+            get_claim.assert_called_once_with(self.state, pvc)
+            admin.assert_not_called()
+            self.assertEqual(state, self.state)
+            self.assertEqual(arguments, ["get", "-f", "-", "-o", "json"])
+            pv = {
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {"name": claim["spec"]["volumeName"]},
+            }
+            pod = {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "postgres-0", "namespace": target.namespace},
+            }
+            self.assertEqual(document, {"apiVersion": "v1", "kind": "List", "items": [pv, pod]})
+            return SimpleNamespace(
+                stdout=canonical({"apiVersion": "v1", "kind": "List", "items": items})
             )
-        for index, mutate, code in (
-            (0, lambda d: d["status"].update(phase="Pending"), "trust_volume_unbound"),
-            (0, lambda d: d["spec"].update(volumeName=None), "trust_volume_unbound"),
-            (
-                1,
-                lambda d: d["spec"].update(persistentVolumeReclaimPolicy="Delete"),
-                "trust_volume_binding_changed",
-            ),
-            (
-                1,
-                lambda d: d["spec"]["claimRef"].update(uid="foreign"),
-                "trust_volume_binding_changed",
-            ),
-            (1, lambda d: d["metadata"].update(uid="foreign"), "trust_volume_binding_changed"),
-            (
-                2,
-                lambda d: d["spec"].update(automountServiceAccountToken=True),
-                "trust_pod_not_ready",
-            ),
-            (2, lambda d: d["spec"].update(initContainers=[{}]), "trust_pod_not_ready"),
-            (
-                2,
-                lambda d: d["status"]["conditions"][0].update(status="False"),
-                "trust_pod_not_ready",
-            ),
+
+        with (
+            patch.object(kube_storage, "get", side_effect=get) as get_claim,
+            patch.object(kube_resource_readback, "kubectl", side_effect=kubectl) as batch,
+            patch.object(kube_trust, "admin", side_effect=responses or None) as admin,
         ):
-            documents = copy.deepcopy(baseline)
-            mutate(documents[index])
+            yield
+        get_claim.assert_called_once_with(self.state, pvc)
+        if items is None:
+            batch.assert_not_called()
+        else:
+            batch.assert_called_once()
+        if responses:
+            self.assertEqual(admin.call_count, len(responses))
+            for call in admin.call_args_list:
+                self.assertEqual(call.kwargs["target"], target)
+        else:
+            admin.assert_not_called()
+
+    def test_live_validation_requires_bound_owned_volume_restricted_ready_pod_and_sql(self):
+        for target in kube_trust.Target:
+            claim, volume, pod = self.live_fixture(target)
             with (
-                patch.object(kube_storage, "get", side_effect=documents),
-                self.assertRaisesRegex(Rejected, code),
+                self.subTest(target=target),
+                self.live_transport(
+                    target, claim, [pod, volume], responses=["180007:on", "0", "f"]
+                ),
             ):
-                kube_trust.live(self.state, {"volume_uid": "pv"})
+                self.assertEqual(
+                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target),
+                    {"volume_uid": "pv", "pod_uid": "pod"},
+                )
+
+    def test_live_rejects_unbound_claim_before_readback_or_sql(self):
+        for target in kube_trust.Target:
+            claim, _, _ = self.live_fixture(target)
+            for invalid in (
+                None,
+                {**claim, "status": {"phase": "Pending"}},
+                {**claim, "spec": {"volumeName": None}},
+            ):
+                with (
+                    self.subTest(target=target, claim=invalid),
+                    self.live_transport(target, invalid),
+                    self.assertRaisesRegex(Rejected, "trust_volume_unbound"),
+                ):
+                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target)
+
+    def test_live_rejects_wrong_inventory_before_sql(self):
+        for target in kube_trust.Target:
+            claim, volume, pod = self.live_fixture(target)
+            foreign = copy.deepcopy(pod)
+            foreign["metadata"]["namespace"] = "foreign"
+            for case, items in (
+                ("missing volume", [pod]),
+                ("missing pod", [volume]),
+                ("duplicate pod", [pod, pod]),
+                ("wrong namespace", [foreign, volume]),
+            ):
+                with (
+                    self.subTest(target=target, case=case),
+                    self.live_transport(target, claim, items),
+                    self.assertRaisesRegex(Rejected, "kube_resource_readback_inventory"),
+                ):
+                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target)
+
+    def test_live_rejects_resource_drift_before_sql(self):
+        for target in kube_trust.Target:
+            claim, volume, pod = self.live_fixture(target)
+            binding = volume["spec"]["claimRef"]
+            volume_error = "trust_volume_binding_changed"
+            pod_error = "trust_pod_not_ready_or_changed"
+            for section, change, code in (
+                (volume["spec"], {"persistentVolumeReclaimPolicy": "Delete"}, volume_error),
+                (volume["spec"], {"storageClassName": "foreign"}, volume_error),
+                (binding, {"uid": "foreign"}, volume_error),
+                (binding, {"namespace": "foreign"}, volume_error),
+                (binding, {"name": "foreign"}, volume_error),
+                (volume["metadata"], {"uid": "foreign"}, volume_error),
+                (pod["spec"], {"automountServiceAccountToken": True}, pod_error),
+                (pod["spec"], {"initContainers": [{}]}, pod_error),
+                (pod["spec"], {"ephemeralContainers": [{}]}, pod_error),
+                (pod["status"]["conditions"][0], {"status": "False"}, pod_error),
+            ):
+                with (
+                    self.subTest(target=target, change=change),
+                    patch.dict(section, change),
+                    self.live_transport(target, claim, [pod, volume]),
+                    self.assertRaisesRegex(Rejected, code),
+                ):
+                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target)
+
+    def test_live_rejects_sql_failures_after_readback(self):
         for responses, code in (
             (["170000:off"], "trust_server_version"),
             (["180007:on", "1"], "trust_hba_invalid"),
             (["180007:on", "0", "t"], "trust_reader_has_model_storage_access"),
         ):
-            with (
-                patch.object(kube_storage, "get", side_effect=copy.deepcopy(baseline)),
-                patch.object(kube_trust, "admin", side_effect=responses),
-                self.assertRaisesRegex(Rejected, code),
-            ):
-                kube_trust.live(self.state, {})
+            for target in kube_trust.Target:
+                claim, volume, pod = self.live_fixture(target)
+                with (
+                    self.subTest(target=target, code=code),
+                    self.live_transport(target, claim, [pod, volume], responses=responses),
+                    self.assertRaisesRegex(Rejected, code),
+                ):
+                    kube_trust.live(self.state, {}, target=target)
 
     def test_operator_execution_uses_only_trust_namespace_and_constant_cli_errors(self):
         with patch.object(kube_trust, "binary_command", return_value=b"1\n") as execute:

@@ -1,6 +1,7 @@
 import argparse
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from mlsecops import kube_resource_readback, storage_pki
@@ -85,6 +86,16 @@ def get(state, document):
     return decode(content) if content.strip() else None
 
 
+def any_present(state, documents):
+    # Only the first, read-only inventory may overlap. Join even on refusal.
+    # Never carry a response into the separate check immediately before create.
+    def present(document):
+        return get(state, document) is not None
+
+    with ThreadPoolExecutor(max_workers=4) as readers:
+        return any(readers.map(present, documents))
+
+
 def verify_resource(document, observed, expected_uid):
     if not observed or observed.get("metadata", {}).get("uid") != expected_uid:
         raise Rejected(f"cluster_storage_resource_identity_changed:{reference(document)}")
@@ -159,6 +170,21 @@ def admin(state, statement, database=DATABASE):
     )
 
 
+def volume_and_pod(state, volume_name, namespace):
+    # Read both by name only after the current claim has supplied the volume name.
+    return kube_resource_readback.read(
+        state,
+        [
+            {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume_name}},
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "postgres-0", "namespace": namespace},
+            },
+        ],
+    )
+
+
 def live_state(state, marker):
     claim = decode(
         kubectl(state, ["get", "pvc", "postgres-data", "-n", NAMESPACE, "-o", "json"]).stdout
@@ -166,7 +192,7 @@ def live_state(state, marker):
     volume_name = claim.get("spec", {}).get("volumeName")
     if claim.get("status", {}).get("phase") != "Bound" or not volume_name:
         raise Rejected("cluster_storage_volume_unbound")
-    volume = decode(kubectl(state, ["get", "pv", volume_name, "-o", "json"]).stdout)
+    volume, pod = volume_and_pod(state, volume_name, NAMESPACE)
     binding = volume["spec"].get("claimRef", {})
     if (
         volume["spec"].get("persistentVolumeReclaimPolicy") != "Retain"
@@ -177,7 +203,6 @@ def live_state(state, marker):
         or (marker.get("volume_uid") and marker["volume_uid"] != volume["metadata"]["uid"])
     ):
         raise Rejected("cluster_storage_volume_identity_or_retention_changed")
-    pod = decode(kubectl(state, ["get", "pod", "postgres-0", "-n", NAMESPACE, "-o", "json"]).stdout)
     template = next(document for document in desired(state) if document["kind"] == "StatefulSet")
     if (
         not matches(template["spec"]["template"]["spec"], pod["spec"])
@@ -241,7 +266,7 @@ def bootstrap(state):
         if marker.get("spec_digest") != fingerprint:
             raise Rejected("cluster_storage_spec_change_requires_migration")
     else:
-        if any(get(state, document) is not None for document in documents):
+        if any_present(state, documents):
             raise Rejected("cluster_storage_unowned_resources")
         marker = {"schema_version": 1, "spec_digest": fingerprint, "resources": {}, "ready": False}
         write_json(marker_path, marker)
