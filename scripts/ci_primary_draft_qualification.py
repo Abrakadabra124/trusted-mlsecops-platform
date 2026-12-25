@@ -149,6 +149,21 @@ class ParallelRead(unittest.TestCase):
                 self.plan.write_bytes(b"pre-registered")
         self.assertFalse(self.output.exists())
 
+    def test_verified_pair_forwards_both_recovery_observations_without_retry(self):
+        pins = dict(
+            M16=dict.fromkeys(self.draft.combined.canary.FIELDS, digest(b"traffic")),
+            M17=dict.fromkeys(self.draft.combined.recovery.FIELDS, digest(b"backup")),
+        )
+        with (
+            patch.object(self.draft, "_join", side_effect=Rejected("missing-backup")) as join,
+            self.assertRaisesRegex(Rejected, "missing-backup"),
+        ):
+            self.draft.assemble(self.root, recovery_pins=pins, **self.opts)
+        self.assertEqual(self.fx.replayed, ["shared", "serving"])
+        join.assert_called_once()
+        self.assertEqual(join.call_args.kwargs["recovery_pins"], pins)
+        self.assertFalse(self.output.exists())
+
     def test_command_has_no_writer_or_public_receipt(self):
         env = dict(
             CANDIDATE_STORE_READ="reader",
@@ -181,6 +196,38 @@ class ParallelRead(unittest.TestCase):
             operation.assert_not_called()
             self.assertEqual(command({}, ["assemble"]), (0, "primary_draft=inconclusive"))
             private.assert_called_once_with("reader", write=False)
+            self.assertIsNone(operation.call_args.kwargs.get("recovery_pins"))
+            operation.reset_mock()
+            pins = dict(
+                M16_REPORT_SHA256=digest(b"M16"),
+                T19_PRIMARY_SHA256=digest(b"traffic"),
+                T19_ROLLBACK_SHA256=digest(b"rollback"),
+                M17_REPORT_SHA256=digest(b"M17"),
+                M17_PRIMARY_SHA256=digest(b"recovery"),
+            )
+            for field in pins:
+                partial = pins.copy()
+                del partial[field]
+                self.assertEqual(
+                    command(partial, ["assemble-with-recovery"]), (1, "primary_draft=refused")
+                )
+            operation.assert_not_called()
+            self.assertEqual(
+                command(pins, ["assemble-with-recovery"]), (0, "primary_draft=inconclusive")
+            )
+            self.assertEqual(
+                operation.call_args.kwargs["recovery_pins"],
+                dict(
+                    M16=dict(
+                        report=pins["M16_REPORT_SHA256"],
+                        traffic_packet=pins["T19_PRIMARY_SHA256"],
+                        rollback_packet=pins["T19_ROLLBACK_SHA256"],
+                    ),
+                    M17=dict(
+                        report=pins["M17_REPORT_SHA256"], recovery_packet=pins["M17_PRIMARY_SHA256"]
+                    ),
+                ),
+            )
             operation.side_effect = RuntimeError("private diagnostic")
             self.assertEqual(command({}, ["assemble"]), (1, "primary_draft=refused"))
 
@@ -264,6 +311,106 @@ class RetainedIndex(unittest.TestCase):
         index.unlink()
         self.refuse_without_repair()
         self.assertFalse(index.exists())
+
+
+class RecoveryJoin(unittest.TestCase):
+    """Synthetic archives. Control measurements and signatures, exercise the real join and CAS."""
+
+    def setUp(self):
+        from scripts import ci_primary_draft as draft
+        from scripts import m18_all_reports_qualification as reports
+
+        self.draft = draft
+        fx = self.fx = reports.AllReports()
+        self.addCleanup(fx.doCleanups)
+        with patch.object(reports, "ROOT", None):
+            fx.setUp()
+        self.views = {}
+        for role, reader in (
+            ("shared", draft.combined.shared),
+            ("serving", draft.combined.serving),
+        ):
+            owner = fx.args[role + "_owner"]
+            source = fx.archives[role]
+            objects = source / draft.combined.transfer.CAS
+            index = dict(
+                schema_version=1,
+                scope=reader.SCOPE,
+                classification=draft.combined.transfer.CLASSIFICATION,
+                files={f"evidence/{g}.json": pin for g, pin in owner["report_pins"].items()},
+                objects={p.name: p.stat().st_size for p in objects.iterdir()},
+            )
+            if role == "shared":
+                index.update(owner)
+            else:
+                index.update(authority=owner, serving_pin=digest(b"controlled serving"))
+            pin = draft.final.retain(source, canonical(index) + b"\n")
+            self.views[role] = dict(owner=owner, index_pin=pin, archive=source)
+        self.pins = {"M16": fx.args["canary_pins"], "M17": fx.args["recovery_pins"]}
+        for role in ("canary", "recovery"):
+            fx.archives[role].rename(fx.state / getattr(draft.combined, role).STORE)
+
+    def join(self, pins):
+        return self.draft._join(
+            self.fx.root, self.views, self.fx.args["plan_pin"], recovery_pins=pins
+        )
+
+    def test_partial_recovery_never_falls_back_to_eight(self):
+        for pins in (
+            {},
+            {"M16": self.pins["M16"]},
+            {"M17": self.pins["M17"]},
+            self.pins | {"M16": {"report": self.fx.pins["M16"]}},
+            self.pins | {"M17": None},
+            self.pins | {"M17": dict(self.pins["M17"], recovery_packet="invalid")},
+        ):
+            with self.subTest(gates=tuple(pins)), self.assertRaises(Rejected):
+                self.join(pins)
+        self.assertFalse(self.fx.output.exists())
+
+    def test_foreign_recovery_and_substitution_of_a_previous_eight_are_rejected(self):
+        fx = self.fx
+        fx.readers["recovery"].side_effect = Rejected("foreign-attempt")
+        with self.assertRaisesRegex(Rejected, "foreign-attempt"):
+            self.join(self.pins)
+        self.assertFalse(fx.output.exists())
+        eight = self.draft._join(fx.root, self.views, fx.args["plan_pin"])
+        with (
+            patch.object(self.draft.combined, "assemble_draft", return_value=eight),
+            self.assertRaisesRegex(Rejected, "parallel-draft-reports"),
+        ):
+            self.join(self.pins)
+
+    def test_ten_reports_after_removing_both_sources_and_refusal_on_loss(self):
+        import shutil
+
+        fx = self.fx
+        eight = self.draft._join(fx.root, self.views, fx.args["plan_pin"])
+        original, _ = fx.read_draft(eight)
+        self.assertEqual(set(original["reports"]), set(fx.group("serving") | fx.group("shared")))
+        for view in self.views.values():
+            shutil.rmtree(view["archive"])
+        result = self.join(self.pins)
+        self.assertEqual(self.join(self.pins), result)
+        joined, receipt = fx.read_draft(result)
+        self.assertEqual(
+            joined["reports"], original["reports"] | fx.group("canary") | fx.group("recovery")
+        )
+        self.assertEqual(len(joined["reports"]), 10)
+        for role in ("shared", "serving"):
+            self.assertEqual(receipt[role + "_index_sha256"], self.views[role]["index_pin"])
+        for role, gate in (("canary", "M16"), ("recovery", "M17")):
+            self.assertEqual(receipt[role + "_reports"], self.pins[gate])
+            call = fx.readers[role].call_args.kwargs
+            self.assertEqual(call["run_owner"], fx.owner["run_owner"])
+            self.assertEqual(call["freeze"], fx.owner["freeze"])
+        self.assertEqual(fx.read_draft(eight)[0], original)
+        recovery = fx.state / self.draft.combined.recovery.STORE
+        missing = recovery / self.draft.combined.transfer.CAS / fx.pins["M17"]
+        missing.unlink()
+        with self.assertRaises(self.draft.final.Missing):
+            self.join(self.pins)
+        self.assertFalse(missing.exists())
 
 
 class EncryptedPair(unittest.TestCase):

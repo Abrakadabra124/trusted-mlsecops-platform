@@ -44,6 +44,9 @@ def verify_refusal(proposal):
         or proposal.get("status") != "pass"
         or proposal.get("release_ready") is not False
         or proposal.get("scope") != "release-proposal-and-authorization-denial-not-full-M10"
+        or not proposal.get("proposal_reference")
+        or not proposal.get("model_sha256")
+        or not proposal.get("subject_sha256")
         or not isinstance(proposal.get("cases"), list)
         or "actual-promotion-admission-without-assurance-denied" not in proposal["cases"]
     ):
@@ -221,7 +224,18 @@ def run(root, state):
 
         prepared = stage("preparation", prepare)
         image = prepared["image_id"]
-        demo = stage("data-training-evaluation", lambda: storage_pipeline.demo(root, source, image))
+
+        def evaluate():
+            result = storage_pipeline.demo(root, source, image)
+            if (
+                result["status"] != "role-restricted-storage-preview-not-R1-accepted"
+                or not result["candidate"]["candidate_reference"]
+                or not result["evaluation_reference"]
+            ):
+                raise Rejected("walkthrough_evaluation_unconfirmed")
+            return result
+
+        demo = stage("data-training-evaluation", evaluate)
 
         def decide():
             result = release_native.qualify(root, source, image)
@@ -245,7 +259,14 @@ def run(root, state):
             subject_sha256=proposal["subject_sha256"],
             inference_mode="qualification-only-not-production",
         )
-        recovery = stage("recovery", lambda: recover(root, source, target, image, demo, proposal))
+
+        def restore():
+            result = recover(root, source, target, image, demo, proposal)
+            if result["status"] != "pass" or result["release_ready"] is not False:
+                raise Rejected("walkthrough_recovery_unconfirmed")
+            return result
+
+        recovery = stage("recovery", restore)
         report["inference_checks"] = len(inference["cases"])
         report["recovery"] = recovery
         report["status"] = "pass"
@@ -256,6 +277,7 @@ def run(root, state):
         for name, owned_state in (("source", source), ("recovered", target)):
             if not (owned_state / "storage.json").is_file():
                 report["cleanup"][name] = "no-storage-receipt"
+                report["status"] = "fail"
                 continue
             try:
                 report["cleanup"][name] = stop_owned(owned_state)

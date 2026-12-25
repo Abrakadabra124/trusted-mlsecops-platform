@@ -102,7 +102,18 @@ class Lifecycle:
         return result
 
     def _reload(self):
-        names = {p.name for p in self.directory.iterdir()}
+        # The public diagnostic carries source locations only. Distinguish failures
+        # of this read without probing again or inferring that resources are absent.
+        try:
+            names = {p.name for p in self.directory.iterdir()}
+        except FileNotFoundError:
+            raise Rejected("ci_serving_recovery_journal_missing") from None
+        except NotADirectoryError:
+            raise Rejected("ci_serving_recovery_journal_not_directory") from None
+        except PermissionError:
+            raise Rejected("ci_serving_recovery_journal_denied") from None
+        except OSError:
+            raise Rejected("ci_serving_recovery_journal_unreadable") from None
         required = {"workspace.json", "consumer-workspace.json", "lifecycle.json"}
         need(required <= names <= required | set(NAMES))
         need(

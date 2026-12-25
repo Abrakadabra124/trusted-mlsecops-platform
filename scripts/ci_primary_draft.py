@@ -7,6 +7,7 @@ from pathlib import Path
 from mlsecops import final_evidence as final
 from mlsecops import key_files, signing
 from mlsecops.contracts import Rejected, canonical, decode, require_fields, safe_child
+from mlsecops.storage import object_id
 from scripts import ci_campaign_journal as journal
 from scripts import ci_campaign_terminal as terminal
 from scripts import ci_operator_tip as operator
@@ -28,8 +29,23 @@ def _need(condition):
         raise Rejected("parallel_draft_unconfirmed")
 
 
-def _join(root, views, plan_pin):
+def _join(root, views, plan_pin, *, recovery_pins=None):
     require_fields(views, receivers.ROLES)
+    options = {}
+    if recovery_pins is not None:
+        # Same two pin maps as ci_recovery_campaign.capture. Neither receiver
+        # can provide a missing packet or extend its signed inventory.
+        pins = decode(canonical(recovery_pins), 4096)
+        require_fields(pins, ("M16", "M17"))
+        for gate, role, reader in (
+            ("M16", "canary", combined.canary),
+            ("M17", "recovery", combined.recovery),
+        ):
+            require_fields(pins[gate], reader.FIELDS)
+            for pin in pins[gate].values():
+                object_id(pin)
+            options[role + "_archive"] = root / ".runtime" / reader.STORE
+            options[role + "_pins"] = pins[gate]
     run = views["shared"]["owner"]["run_owner"]
     final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
     attempt = f"{run['run_id']}-{run['run_attempt']}"
@@ -39,7 +55,6 @@ def _join(root, views, plan_pin):
     create = not pair.exists()
     if create:
         pair.mkdir(mode=0o700, parents=True)
-    options = {}
     for role, view in views.items():
         target = combined.serving.location(root, pair / role)
         pin = view["index_pin"]
@@ -54,10 +69,20 @@ def _join(root, views, plan_pin):
     # The ordinary assembler repeats both semantic checks against the durable copies.
     result = combined.assemble_draft(root, plan_pin=plan_pin, **options)
     final.subset(result, dict(status="inconclusive", release_ready=False), "parallel-draft-status")
+    if recovery_pins is not None:
+        expected = {
+            **options["serving_owner"]["report_pins"],
+            **options["shared_owner"]["report_pins"],
+            "M16": pins["M16"]["report"],
+            "M17": pins["M17"]["report"],
+        }
+        store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
+        draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
+        final.same(draft["reports"], expected, "parallel-draft-reports")
     return result
 
 
-def assemble(root, *, reader_api, source_api, key, tip_folder, config):
+def assemble(root, *, reader_api, source_api, key, tip_folder, config, recovery_pins=None):
     """Check independent job IDs, journal witness and the pre-registered plan before joining."""
     cfg = decode(canonical(config), 4096)
     require_fields(cfg, FIELDS)
@@ -106,12 +131,13 @@ def assemble(root, *, reader_api, source_api, key, tip_folder, config):
     with restore(terminal=observed, **context) as views:
         _need(terminal._public_observation(source_api, run, sha, names) == before)
         final.pinned(plan, plan_pin)
-        return _join(root, views, plan_pin)
+        return _join(root, views, plan_pin, recovery_pins=recovery_pins)
 
 
 def main(arguments=None):
     try:
-        _need((sys.argv[1:] if arguments is None else arguments) == ["assemble"])
+        args = sys.argv[1:] if arguments is None else arguments
+        _need(args in (["assemble"], ["assemble-with-recovery"]))
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
         root = Path(__file__).resolve().parents[1]
@@ -124,6 +150,19 @@ def main(arguments=None):
         public = env.pop("CANDIDATE_PUBLIC_TOKEN")
         private = env.pop("CANDIDATE_STORE_READ")
         _need(public and private and public != private)
+        recovery_pins = None
+        if args == ["assemble-with-recovery"]:
+            recovery_pins = dict(
+                M16=dict(
+                    report=object_id(env.pop("M16_REPORT_SHA256")),
+                    traffic_packet=object_id(env.pop("T19_PRIMARY_SHA256")),
+                    rollback_packet=object_id(env.pop("T19_ROLLBACK_SHA256")),
+                ),
+                M17=dict(
+                    report=object_id(env.pop("M17_REPORT_SHA256")),
+                    recovery_packet=object_id(env.pop("M17_PRIMARY_SHA256")),
+                ),
+            )
         with private_process():
             assemble(
                 root,
@@ -132,6 +171,7 @@ def main(arguments=None):
                 key=key,
                 tip_folder=tip_folder,
                 config=record,
+                recovery_pins=recovery_pins,
             )
     except (Exception, KeyboardInterrupt):
         print("primary_draft=refused")

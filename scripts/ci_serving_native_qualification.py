@@ -20,7 +20,7 @@ from scripts import m18_delivery_freeze, release_native
 from scripts.ci_producer_cluster_qualification import OWNER, SOURCE
 
 GATES = ("M13", "M14", "M15")
-DIAGNOSTIC_STAGES = (*GATES, "restore", "restore_cleanup", "cleanup")
+DIAGNOSTIC_STAGES = (*GATES, "restore", "restore_cleanup", "materialize", "cleanup")
 ADMISSIONS = {
     "M13": "evidence/privacy-gate-private.json",
     "M14": "evidence/M14-frozen-private.json",
@@ -142,6 +142,7 @@ class DriverTests(unittest.TestCase):
             ),
         )
         self.mock(self.m.shared_serving_receipt, "offline_pin", self.offline_pin)
+        self.native_materialize = self.m.consumer_candidate_state.materialize
         self.mock(self.m.consumer_candidate_state, "materialize", self.materialize)
         self.mock(self.m.upstream, "materialize", self.attach)
         self.mock(self.m.storage_pki, "initialize", lambda state: self.event("tls"))
@@ -431,7 +432,7 @@ class DriverTests(unittest.TestCase):
         locations = [
             lines[site["source_line"] - 1].strip()
             for site in result["failure_sites"]
-            if site["source_file"] == "scripts/" + path.name
+            if site["source_file"] == f"{path.parent.name}/{path.name}"
         ]
         self.assertIn(statement, locations)
 
@@ -640,6 +641,63 @@ class DriverTests(unittest.TestCase):
                     self.assertEqual(case.events.count("proposal"), 1)
                 finally:
                     case.doCleanups()
+
+    def test_materialize_reports_original_envelope_refusal_before_missing_cleanup_witness(self):
+        candidate = self.envelopes["candidate"]
+        candidate["context"] = self.m.bridge._context(self.owner, "M13", "8" * 64, 1, 2)
+        # The deliberately invalid envelope fails inside the real transfer reader.
+        with (
+            patch.object(self.m.consumer_candidate_state, "materialize", self.native_materialize),
+            patch.object(self.m.lifecycle.Lifecycle, "load", self.native_load),
+            patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(self.m.main([]), 1)
+        result = decode(out.getvalue().encode())
+        self.check_public(result)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "materialize"))
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 0))
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.assertNotIn("begin", self.events)
+        self.assertNotIn("attach", self.events)
+        self.assertNotIn("ci_transfer_envelope", out.getvalue())
+        self.assertNotIn("ci_serving_recovery.py", out.getvalue())
+        self.assert_location(
+            result, self.m.bridge.ci_transfer, 'raise Rejected("ci_transfer_envelope")'
+        )
+
+    def test_materialize_expired_transport_has_a_distinct_validated_site(self):
+        transport = self.m.bridge.ci_transfer
+        raw = b"PRIVATE-candidate"
+        context = self.m.bridge._context(self.owner, "M13", digest(raw), 1000, 1100)
+        envelope = transport.seal(raw, key=self.key, context=context, clock=lambda: 1000)
+        self.envelopes["candidate"].update(
+            context=context, envelope=envelope, ciphertext_sha256=digest(envelope)
+        )
+        with (
+            patch.object(self.m.consumer_candidate_state, "materialize", self.native_materialize),
+            patch.object(transport.time, "time_ns", return_value=1100 * 10**9),
+        ):
+            result = self.execute()
+        self.assertEqual((result["status"], result["stage"]), ("fail", "materialize"))
+        self.assert_location(result, transport, 'raise Rejected("ci_transfer_time")')
+        self.assertNotIn(digest(envelope), canonical(result).decode())
+        self.assertNotIn("begin", self.events)
+        self.assertFalse(self.gates_done)
+
+    def test_materialize_error_text_notes_and_untrusted_frames_remain_private(self):
+        error = Rejected(f"PRIVATE-candidate {self.root.as_posix()}")
+        error.add_note("PRIVATE-envelope")
+        self.faults["materialize"] = error
+        invalid = dict(source_file="PRIVATE-file", source_line=1, exception="other")
+        with patch.object(
+            self.m.driver.shared, "failure_report", return_value={"callers": [invalid]}
+        ):
+            result = self.execute()
+        self.assertEqual(result["stage"], "materialize")
+        self.assertEqual(result["failure_sites"], [])
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.assertFalse(self.gates_done)
 
     def test_gate_cli_limits_sites_and_preserves_partial_cleanup(self):
         frames = [

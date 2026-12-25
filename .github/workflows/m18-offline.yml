@@ -15,6 +15,10 @@ on:
       - 'scripts/ci_source_pool_qualification.py'
       - 'scripts/ci_shared_criteria*.py'
       - 'scripts/ci_serving_native*.py'
+      - 'scripts/ci_serving_recovery.py'
+      - 'scripts/ci_serving_recovery_qualification.py'
+      - 'scripts/ci_store_access.py'
+      - 'scripts/ci_store_access_qualification.py'
       - 'scripts/ci_recovery_campaign*.py'
       - 'scripts/ci_shared_archive_qualification.py'
       - '.github/workflows/consumer-candidate.yml'
@@ -46,6 +50,7 @@ on:
       - 'scripts/ci_tracking_cleanup*.py'
       - 'scripts/tracking_service.py'
       - '.github/workflows/serving-consumer.yml'
+      - 'scripts/r1_walkthrough.py'
       - 'scripts/r1_*_qualification.py'
       - 'mlsecops/reproducibility_offline.py'
       - 'scripts/final_evidence_qualification.py'
@@ -84,7 +89,8 @@ jobs:
           uv run --locked python -B -W error -m scripts.m18_criteria inventory
       - name: Offline checks for images, bootstrap, promotion and interrupted imports
         run: |
-          uv run --locked python -B -W error -m unittest scripts.image_node_observation_qualification scripts.image_cilium_agent_inventory_qualification scripts.controller_bootstrap_readback_qualification scripts.promotion_gate_qualification scripts.ci_primary_draft_qualification.RetainedIndex
+          uv run --locked python -B -W error -m unittest scripts.image_node_observation_qualification scripts.image_cilium_agent_inventory_qualification scripts.controller_bootstrap_readback_qualification scripts.promotion_gate_qualification scripts.ci_primary_draft_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_serving_recovery_qualification scripts.r1_walkthrough_qualification scripts.ci_store_access_qualification
       - name: Refuse missing private owner inputs on a clean checkout
         run: |
           uv run --locked python -B -W error - <<'PY'

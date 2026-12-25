@@ -21,6 +21,54 @@ SQL_ID = "1" * 64
 IDS = {phase: str(i + 2) * 64 for i, phase in enumerate(PHASES)}
 
 
+class LifecycleLoadTests(unittest.TestCase):
+    def setUp(self):
+        from scripts import ci_serving_native_qualification as baseline
+
+        self.fx = baseline.DriverTests()
+        self.addCleanup(self.fx.doCleanups)
+        self.fx.setUp()
+        self.native = self.fx.m
+        self.lifecycle = self.native.lifecycle.Lifecycle
+        self.enterContext(patch.object(self.lifecycle, "load", self.fx.native_load))
+        self.cleanup = self.enterContext(patch.object(self.lifecycle, "cleanup"))
+
+    def assert_refused(self, reason):
+        result = self.fx.execute(cleanup=True)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "cleanup"))
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.cleanup.assert_not_called()
+        self.fx.assert_location(
+            result,
+            self.native.lifecycle,
+            f'raise Rejected("ci_serving_recovery_journal_{reason}") from None',
+        )
+
+    def test_materialize_failure_before_begin_never_creates_or_adopts_a_witness(self):
+        self.fx.faults["materialize"] = Rejected("PRIVATE-materialize")
+        with patch.object(self.native.recovery_campaign, "capture", return_value={}):
+            result = self.fx.execute(with_recovery=True)
+        self.assertEqual((result["status"], result["stage"]), ("fail", "materialize"))
+        self.assertEqual(result["gate_counts"], dict.fromkeys(PHASES, 0))
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=0))
+        self.assertNotIn("begin", self.fx.events)
+        self.assertEqual(self.fx.events.count("offline"), 2)
+        self.assert_refused("missing")
+        self.assertFalse((self.fx.producer / self.native.lifecycle.DIRECTORY).exists())
+
+    def test_unreadable_directory_is_distinct_from_missing_ownership(self):
+        for error, reason in (
+            (NotADirectoryError, "not_directory"),
+            (PermissionError, "denied"),
+            (OSError, "unreadable"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch.object(Path, "iterdir", side_effect=error("PRIVATE-path")),
+            ):
+                self.assert_refused(reason)
+
+
 class ServingRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(

@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from mlsecops.contracts import Rejected, digest
+from mlsecops.contracts import Rejected, digest, read_json
 from scripts import r1_walkthrough
 
 
@@ -31,8 +31,12 @@ class WalkthroughContracts(unittest.TestCase):
                 with self.assertRaises(Rejected):
                     r1_walkthrough.destination(root, root / ".runtime" / "new")
 
-    def test_subject_chain_requires_actual_candidate_and_explicit_refusal(self):
-        demo = {"candidate": {"candidate_reference": "candidate"}, "evaluation_reference": "eval"}
+    def stage_reports(self):
+        demo = {
+            "status": "role-restricted-storage-preview-not-R1-accepted",
+            "candidate": {"candidate_reference": "candidate"},
+            "evaluation_reference": "eval",
+        }
         proposal = {
             "status": "pass",
             "scope": "release-proposal-and-authorization-denial-not-full-M10",
@@ -56,6 +60,10 @@ class WalkthroughContracts(unittest.TestCase):
                 "actual-candidate-revocation-readiness-503",
             ],
         }
+        return demo, proposal, serving
+
+    def test_subject_chain_requires_actual_candidate_and_explicit_refusal(self):
+        demo, proposal, serving = self.stage_reports()
         r1_walkthrough.verify_refusal(proposal)
         with self.assertRaises(Rejected):
             r1_walkthrough.verify_refusal(None)
@@ -179,28 +187,32 @@ class WalkthroughContracts(unittest.TestCase):
                 return {"identity": "stable"}
 
             def database(path, port):
-                (path / "storage.json").write_text("{}", encoding="utf-8")
+                if failure != "missing-source-receipt":
+                    (path / "storage.json").write_text("{}", encoding="utf-8")
 
             def recovery(*arguments):
                 target = arguments[2]
                 target.mkdir()
-                (target / "storage.json").write_text("{}", encoding="utf-8")
-                return {"status": "pass", "release_ready": False}
+                if failure != "missing-recovered-receipt":
+                    (target / "storage.json").write_text("{}", encoding="utf-8")
+                return {
+                    "status": "inconclusive" if failure == "partial-recovery" else "pass",
+                    "release_ready": failure == "recovery-ready",
+                }
 
-            demo = {
-                "candidate": {"candidate_reference": "candidate"},
-                "evaluation_reference": "eval",
-            }
-            proposal = {
-                "model_sha256": "model",
-                "subject_sha256": "subject",
-                "status": "pass",
-                "scope": "release-proposal-and-authorization-denial-not-full-M10",
-                "release_ready": False,
-                "cases": ["actual-promotion-admission-without-assurance-denied"],
-            }
-            if failure == "missing-denial":
+            demo, proposal, serving = self.stage_reports()
+            if failure == "partial-demo":
+                demo["status"] = "inconclusive"
+            elif failure == "missing-candidate":
+                del demo["candidate"]["candidate_reference"]
+            elif failure == "missing-evaluation":
+                del demo["evaluation_reference"]
+            elif failure == "missing-denial":
                 proposal["cases"] = []
+            elif failure in ("proposal_reference", "model_sha256", "subject_sha256"):
+                del proposal[failure]
+            elif failure == "verify_subject":
+                serving["candidate_reference"] = "other"
             operations = (
                 (r1_walkthrough.platform, "system", {"return_value": "Linux"}),
                 (r1_walkthrough.inventory, "command", {"return_value": ""}),
@@ -212,12 +224,7 @@ class WalkthroughContracts(unittest.TestCase):
                 (r1_walkthrough.storage_bootstrap, "bootstrap", {"side_effect": database}),
                 (r1_walkthrough.storage_pipeline, "demo", {"return_value": demo}),
                 (r1_walkthrough.release_native, "qualify", {"return_value": proposal}),
-                (
-                    r1_walkthrough.serving_output_native,
-                    "run",
-                    {"return_value": {"cases": ["check"]}},
-                ),
-                (r1_walkthrough, "verify_subject", {"return_value": None}),
+                (r1_walkthrough.serving_output_native, "run", {"return_value": serving}),
                 (r1_walkthrough, "recover", {"side_effect": recovery}),
                 (r1_walkthrough, "stop_owned", {"return_value": "stopped-volumes-retained"}),
             )
@@ -239,7 +246,7 @@ class WalkthroughContracts(unittest.TestCase):
             self.assertFalse(report["release_ready"])
             self.assertEqual(report["r1_status"], "incomplete")
             self.assertEqual(len(report["required_gates"]), 23)
-            self.assertTrue((state / "report.json").is_file())
+            self.assertEqual(read_json(state / "report.json"), report)
             return report
 
     def test_complete_orchestration_is_not_release_acceptance(self):
@@ -263,6 +270,34 @@ class WalkthroughContracts(unittest.TestCase):
         ):
             with self.subTest(failure=failure):
                 self.assertEqual(self.exercise_run(failure)["status"], "fail")
+
+    def test_partial_stage_is_never_recorded_as_pass(self):
+        for failure, stage in (
+            ("partial-demo", "data-training-evaluation"),
+            ("missing-candidate", "data-training-evaluation"),
+            ("missing-evaluation", "data-training-evaluation"),
+            ("proposal_reference", "release-decision"),
+            ("model_sha256", "release-decision"),
+            ("subject_sha256", "release-decision"),
+            ("partial-recovery", "recovery"),
+            ("recovery-ready", "recovery"),
+        ):
+            with self.subTest(failure=failure):
+                report = self.exercise_run(failure)
+                self.assertEqual(report["status"], "fail")
+                self.assertEqual(report["failed_stage"], stage)
+                self.assertNotIn(stage, [item["id"] for item in report["stages"]])
+                expected = "refused" if stage == "recovery" else "not-evaluated"
+                self.assertEqual(report["release_decision"], expected)
+
+    def test_missing_storage_receipt_prevents_success_after_all_stages(self):
+        for missing, other in (("source", "recovered"), ("recovered", "source")):
+            with self.subTest(missing=missing):
+                report = self.exercise_run(f"missing-{missing}-receipt")
+                self.assertEqual(report["status"], "fail")
+                self.assertEqual(report["release_decision"], "refused")
+                self.assertEqual(report["cleanup"][missing], "no-storage-receipt")
+                self.assertEqual(report["cleanup"][other], "stopped-volumes-retained")
 
     def test_inference_failure_preserves_the_completed_release_refusal(self):
         report = self.exercise_run("run")

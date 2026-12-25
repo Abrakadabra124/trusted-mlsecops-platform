@@ -1,4 +1,4 @@
-"""Read-only access preflight for the actual private store; no live credentials."""
+"""Offline store preflight and campaign proof rejection. No live credentials."""
 
 import io
 import os
@@ -6,9 +6,10 @@ import runpy
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from mlsecops.contracts import Rejected
+from scripts import ci_campaign_workflow_qualification as workflow
 from scripts import ci_store_access as access
 from scripts.ci_private_assets_qualification import StoreAPI
 
@@ -82,3 +83,42 @@ class StoreAccessTests(unittest.TestCase):
             runpy.run_module("scripts.ci_store_access", run_name="__main__")
         self.assertEqual(failure.exception.code, 1)
         self.assertEqual(out.getvalue().strip(), "private_access_readback=refused")
+
+
+class StoreProofVersionTests(unittest.TestCase):
+    def test_v4_refused_before_attempt_lookup(self):
+        flow = workflow.FLOW.read_text(encoding="utf-8")
+        step = workflow.step(
+            workflow.job(flow, "contracts"),
+            "Require a completed operator-pinned store privilege proof",
+        )
+        verify = workflow.definitions(step)["verify"]
+        path = "repos/Abrakadabra124/trusted-mlsecops-platform/actions/runs/701"
+        latest = call("GET", path)
+        exact = call("GET", path + "/attempts/2")
+        v3 = "d8c8878fec5b6124b178a45eb8afbb6be2a25b2c"
+        v4 = "0f27ceffc18b654af583e72830247342854b1964"
+        # All attempts fail. The second GET distinguishes version recognition from admission.
+        for version, sha, expected in (
+            (4, v4, [latest]),
+            (3, v4, [latest]),
+            (3, v3, [latest, exact]),
+            (2, "883c2898e8ad8a94cb1478af8d9610786267f36b", [latest, exact]),
+            (1, "b181c1f487d0390c57cbb1494339dea87866e090", [latest, exact]),
+        ):
+            with self.subTest(version=version, sha=sha):
+                pin = dict(run_id=701, run_attempt=2, head_sha=sha)
+                run = dict(
+                    id=701,
+                    run_attempt=2,
+                    head_sha=sha,
+                    head_branch=f"qualify/store-access-v{version}",
+                    event="workflow_dispatch",
+                    path=".github/workflows/candidate-cross-job.yml",
+                    status="completed",
+                    conclusion="failure",
+                )
+                api = Mock(return_value=run)
+                with self.assertRaises(Rejected):
+                    verify(api, pin)
+                self.assertEqual(api.call_args_list, expected)

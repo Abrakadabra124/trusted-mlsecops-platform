@@ -24,8 +24,16 @@ jobs:
           set -eu
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           uv sync --locked --no-build
-          uv run --locked ruff check scripts/image_node_kubectl_*.py
-          uv run --locked ruff format --check scripts/image_node_kubectl_*.py
-          uv run --locked python -B -W error -m unittest scripts.image_node_kubectl_qualification scripts.image_go_supplemental_qualification scripts.image_go_control_qualification
+          uv run --locked ruff check scripts/image_node_kubectl_*.py scripts/image_node_go_evidence*.py
+          uv run --locked ruff format --check scripts/image_node_kubectl_*.py scripts/image_node_go_evidence*.py
+          uv run --locked python -B -W error -m unittest scripts.image_node_kubectl_qualification scripts.image_node_go_evidence_qualification scripts.image_go_supplemental_qualification scripts.image_go_control_qualification
       - name: Read the stopped node filesystem and measure only kubectl
+        id: kubectl
         run: uv run --locked python -B -m scripts.image_node_kubectl_inventory
+      # A nonzero kubectl scan still leaves the pinned image available. Preserve that failure.
+      - name: Read runc and kubeadm build metadata from the cached stock image
+        if: ${{ !cancelled() && (steps.kubectl.outcome == 'success' || steps.kubectl.outcome == 'failure') }}
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: "off"
+        run: .venv/bin/python -B -W error -m scripts.image_node_go_evidence

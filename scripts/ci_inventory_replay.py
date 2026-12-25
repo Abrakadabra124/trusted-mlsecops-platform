@@ -1,6 +1,7 @@
 """Post-cleanup M19 on the original producer and independent replay of its private archive."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 from mlsecops import acceptance, inventory_fleet, inventory_gate, storage_pki
@@ -39,8 +40,13 @@ def _original(root, state, owner):
         ),
         "inventory-freeze",
     )
-    final.clean(root, revision, expected["source_fingerprint"])
-    values, keys, _ = final.frozen(root, state, index, revision, expected["source_fingerprint"])
+    # Both readers use the pinned owner above. Join the single worker even on
+    # checkout failure, before exposing inputs to the gate or opening the archive.
+    fingerprint = expected["source_fingerprint"]
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        frozen = reader.submit(final.frozen, root, state, index, revision, fingerprint)
+        final.clean(root, revision, fingerprint)
+        values, keys, _ = frozen.result()
     final.subset(values, expected, "inventory-candidate")
     return values, keys
 

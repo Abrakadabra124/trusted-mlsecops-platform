@@ -429,10 +429,21 @@ def execute(root, *, cleanup=False, with_recovery=False, with_isolation=False):
         progress["stage"] = "complete"
     except BaseException as error:
         result = projection(progress, False)
-        if result["stage"] in (*GATES, "restore", "restore_cleanup", "cleanup"):
-            # Distinguish capture, post-stop freshness and missing cleanup witnesses.
-            # Keep the private traceback and any exception text inside this runner.
-            result["failure_sites"] = driver.failure_sites(error)
+        if result["stage"] in (*GATES, "restore", "restore_cleanup", "materialize", "cleanup"):
+            sites = driver.failure_sites(error)
+            # Both candidate readers wrap refusals with "from None". Include only
+            # validated code locations from the immediate wrapped failure.
+            if (
+                result["stage"] == "materialize"
+                and type(error) is Rejected
+                and error.__suppress_context__
+                and error.__context__ is not None
+                and sites
+                and sites[-1]["source_file"]
+                in {"scripts/ci_candidate_transfer.py", "scripts/consumer_candidate_state.py"}
+            ):
+                sites = (sites + driver.failure_sites(error.__context__))[-12:]
+            result["failure_sites"] = sites
         return result
     return projection(progress, True)
 

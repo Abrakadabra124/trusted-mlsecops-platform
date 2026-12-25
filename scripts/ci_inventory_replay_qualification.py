@@ -4,6 +4,7 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import patch
 
 from mlsecops import acceptance, ci_transfer, storage_bootstrap
@@ -133,6 +134,36 @@ class Refusals(unittest.TestCase):
                     self.capture()
                 with self.assertRaises(Rejected):
                     self.verify()
+        self.report.assert_not_called()
+        self.replay.assert_not_called()
+
+    def test_independent_reads_overlap_and_both_are_required_per_call(self):
+        together = Barrier(2, timeout=5)
+
+        def checkout(*args):
+            together.wait()
+            raise Rejected("checkout-changed")
+
+        def frozen(*args):
+            together.wait()
+            return self.values, self.keys, {}
+
+        with (
+            patch.object(final, "clean", side_effect=checkout) as check,
+            patch.object(final, "frozen", side_effect=frozen) as read,
+        ):
+            for action in (self.capture, self.verify):
+                with self.assertRaisesRegex(Rejected, "checkout-changed"):
+                    action()
+            self.assertEqual((check.call_count, read.call_count), (2, 2))
+        self.report.assert_not_called()
+        self.replay.assert_not_called()
+
+    def test_missing_freeze_does_not_allow_capture_or_archive_replay(self):
+        with patch.object(final, "frozen", side_effect=final.Missing("material-missing")):
+            for action in (self.capture, self.verify):
+                with self.assertRaisesRegex(final.Missing, "material-missing"):
+                    action()
         self.report.assert_not_called()
         self.replay.assert_not_called()
 
