@@ -236,8 +236,8 @@ class CombinedTests(unittest.TestCase):
                 atomic_write(path, raw)
         self.assertFalse(self.output.exists())
 
-    def test_repinned_m12_cannot_grant_release_authority(self):
-        # A self-consistent set of hashes cannot change the allowed report mode.
+    @contextmanager
+    def _repinned_m12(self, **changes):
         with TemporaryDirectory(dir=self.runtime) as name:
             archive = shutil.copytree(self.pair, Path(name) / "copy")
             owner = copy.deepcopy(self.args["shared_owner"])
@@ -245,7 +245,7 @@ class CombinedTests(unittest.TestCase):
             old_report = owner["report_pins"]["M12"]
             index = decode(final.blob(archive, old_index))
             report = decode(final.blob(archive, old_report))
-            raw = canonical(dict(report, release_ready=True)) + b"\n"
+            raw = canonical(report | changes) + b"\n"
             pin = final.retain(archive, raw)
             owner["report_pins"]["M12"] = pin
             index["report_pins"]["M12"] = pin
@@ -256,6 +256,11 @@ class CombinedTests(unittest.TestCase):
                 (archive / transfer.CAS / ref).unlink()
             index_pin = final.retain(archive, canonical(index) + b"\n")
             args = self.args | dict(shared_owner=owner, shared_index_pin=index_pin)
+            yield archive, args
+
+    def test_repinned_m12_cannot_grant_release_authority(self):
+        # A self-consistent set of hashes cannot change the allowed report mode.
+        with self._repinned_m12(release_ready=True) as (archive, args):
             with (
                 patch.object(serving, "replay", return_value=self.six_result),
                 patch.object(shared, "replay", wraps=shared.replay) as reader,
@@ -263,6 +268,20 @@ class CombinedTests(unittest.TestCase):
             ):
                 combined.assemble_draft(self.root, self.six, archive, **args)
             reader.assert_called_once()
+        self.assertFalse(self.output.exists())
+
+    def test_repinned_m12_incomplete_metrics_block_draft(self):
+        pin = self.args["shared_owner"]["report_pins"]["M12"]
+        metrics = decode(final.blob(self.pair, pin))["metrics"]
+        for field, value in (("checks", metrics["checks"] - 1), ("skipped_cases", 1)):
+            with (
+                self.subTest(metric=field),
+                self._repinned_m12(metrics=metrics | {field: value}) as (archive, args),
+            ):
+                with self.assertRaises(Rejected) as refusal:
+                    combined.assemble_draft(self.root, self.six, archive, **args)
+                reason = "shared-retention-cases" if field == "checks" else "skipped-metrics"
+                self.assertEqual(str(refusal.exception), reason)
         self.assertFalse(self.output.exists())
 
     def test_plan_covers_all_eight_gates_and_exact_negative_outcomes(self):

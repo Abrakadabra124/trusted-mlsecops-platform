@@ -356,6 +356,7 @@ def _draft_bytes(
         report = decode(final.blob(state, pin))
         final.same(report["gate"], gate, "draft-report-gate")
         case_ids = sorted(row["id"] for row in report["cases"])
+        final.check_completion(gate, report, len(case_ids))
         final.same(digest(canonical(case_ids)), plan["cases"][gate], "draft-case-inventory")
         final.same(
             digest(canonical(sorted(report["artifact_hashes"]))),

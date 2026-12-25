@@ -435,6 +435,17 @@ def check_cases(gate, cases):
     return seen
 
 
+def check_completion(gate, report, count):
+    """Reject incomplete or authorizing child reports before counting or retaining them."""
+    need(report.get("release_ready", False) is False, "dirty-or-authorized")
+    metrics = report.get("metrics")
+    need(isinstance(metrics, dict), "case-count")
+    for name in ("skipped", "skipped_gates", "skipped_cases"):
+        same(metrics.get(name, 0), 0, "skipped-metrics")
+    if gate != "M02":  # The intake producer measures rows instead of checks.
+        same(metrics.get("checks"), count, "case-count")
+
+
 def check_gate(gate, report, values, latest, expected_cases):
     subset(
         report,
@@ -474,13 +485,7 @@ def check_gate(gate, report, values, latest, expected_cases):
     observed = check_cases(gate, report["cases"])
     # The approved, pre-run case inventory is independent of the reporting producer.
     same(digest(canonical(sorted(observed))), object_id(expected_cases), "case-inventory")
-    metrics = report["metrics"]
-    need(
-        all(metrics.get(k, 0) == 0 for k in ("skipped", "skipped_gates", "skipped_cases")),
-        "skipped-metrics",
-    )
-    if gate != "M02":
-        same(metrics["checks"], len(observed), "case-count")
+    check_completion(gate, report, len(observed))
     inputs = report["input_digests"]
     for key, value in inputs.items():
         if key == "source_revision":

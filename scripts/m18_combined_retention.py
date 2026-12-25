@@ -124,6 +124,7 @@ def _frozen_values(root, archive, owner):
 def _planned_reports(archive, pins, plan):
     for gate, pin in pins.items():
         report = decode(final.blob(archive, pin))
+        final.check_completion(gate, report, len(report["cases"]))
         for name, members in (
             ("cases", [row["id"] for row in report["cases"]]),
             ("artifacts", report["artifact_hashes"]),

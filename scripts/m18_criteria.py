@@ -83,7 +83,14 @@ def compare(gate, report, plan):
                 "negative-outcomes",
             )
         }
-        reason = str(exc) if isinstance(exc, final.Invalid) and str(exc) in allowed else "report"
+        labels = {
+            "dirty-or-authorized": "criteria-header",
+            "skipped-metrics": "criteria-count",
+            "case-count": "criteria-count",
+        }
+        reason = str(exc) if isinstance(exc, final.Invalid) else ""
+        if reason not in allowed:
+            reason = labels.get(reason, "report")
         raise Mismatch(gate + " " + reason) from None
 
 
@@ -106,13 +113,11 @@ def _compare(gate, report, plan):
         "criteria-source",
     )
     names = final.check_cases(gate, report["cases"])
-    metrics = report["metrics"]
+    final.check_completion(gate, report, len(names))
     if gate == "M02":
         # The intake wrapper records dataset size only. The ID pin fixes the case count.
         rows = decode(bounded_read(ROOT / "policies/local-cpu.json"))["rows"]
-        final.same(metrics, dict(rows=rows), "criteria-count")
-    else:
-        final.same(len(names), metrics["checks"], "criteria-count")
+        final.same(report["metrics"], dict(rows=rows), "criteria-count")
     final.same(digest(canonical(sorted(names))), plan["cases"][gate], "criteria-cases")
     refs = report["artifact_hashes"]
     final.need(isinstance(refs, dict) and refs, "criteria-artifact-shape")

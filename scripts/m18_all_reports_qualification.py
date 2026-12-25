@@ -294,6 +294,15 @@ class AllReports(unittest.TestCase):
             self.assemble()
         self.assertFalse(self.output.exists())
 
+    def test_repinned_inventory_with_skips_never_writes_a_draft(self):
+        report = self.reports["M19"]
+        report["metrics"]["skipped_gates"] = 1
+        pin = final.retain(self.archives["inventory"], canonical(report) + b"\n")
+        self.args["inventory_pins"]["report"] = pin
+        with self.assertRaisesRegex(final.Invalid, "^skipped-metrics$"):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
     def test_other_frozen_candidate_cannot_supply_optional_groups(self):
         other = dict(self.values, candidate_reference=digest(b"another candidate"))
         self.frozen.return_value = other, self.keys, None

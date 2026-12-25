@@ -94,6 +94,26 @@ class CriteriaTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 check.compare("M02", self.reports["M02"] | dict(metrics=observed), self.plan)
 
+    def test_serving_reports_reject_skips_and_release_ready_with_unchanged_checks(self):
+        counters = ("skipped", "skipped_cases", "skipped_gates")
+        for gate in ("M11", "M12", "M13", "M14", "M15"):
+            metrics = self.reports[gate]["metrics"] | dict.fromkeys(counters, 0)
+            report = self.reports[gate] | dict(
+                metrics=metrics, release_ready=False, residual_risks=["PRIVATE synthetic detail"]
+            )
+            with self.subTest(gate=gate, field="zero_counts"):
+                self.assertEqual(check.compare(gate, report, self.plan), 1)
+            changes = {key: dict(metrics=metrics | {key: 1}) for key in counters}
+            changes["missing"] = dict(metrics=None)
+            changes["boolean"] = dict(metrics=metrics | {"skipped": False})
+            changes["release_ready"] = dict(release_ready=True)
+            for field, change in changes.items():
+                with self.subTest(gate=gate, field=field):
+                    with self.assertRaises(check.Mismatch) as exc:
+                        check.compare(gate, report | change, self.plan)
+                    reason = "criteria-header" if field == "release_ready" else "criteria-count"
+                    self.assertEqual(str(exc.exception), f"{gate} {reason}")
+
     def test_modified_report_or_inventories_do_not_pass(self):
         for changes in (
             dict(cases=[]),
