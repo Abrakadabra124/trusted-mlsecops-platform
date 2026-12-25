@@ -64,6 +64,29 @@ class Writer:
         return read
 
 
+def _stage_role(writer, archive, gates, draft, approved, values, keys, latest):
+    """Read all originals through this role even if another archive already supplied the bytes."""
+    reports = {}
+    read = writer.reader(archive)
+    for gate in gates:
+        pin = draft["reports"][gate]
+        raw = final.blob(archive, pin)
+        writer.put("evidence/" + gate + ".json", raw)
+        report = final.published_report(writer.state, gate, pin)
+        refs = final.check_gate(gate, report, values, latest, approved["cases"][gate])
+        final.same(digest(canonical(sorted(refs))), approved["artifacts"][gate], "artifacts")
+        for ref in set(refs.values()):
+            read(ref)
+        if gate == "M10":
+            promotion.verify_primary(report, read, values, draft["freeze"], keys, latest)
+        else:
+            final.primary(gate, report, read, values)
+        if gate == "M22":
+            final.challenges(report, read, keys["approver"], approved["reviewer_key"])
+        reports[gate] = report
+    return reports
+
+
 def _stage_reports(writer, options, draft, approved, values, keys):
     require_fields(GROUPS, inputs.ROLES)
     final.same(
@@ -73,23 +96,7 @@ def _stage_reports(writer, options, draft, approved, values, keys):
     reports = {}
     for role, gates in GROUPS.items():
         archive = options[role + "_archive"]
-        read = writer.reader(archive)
-        for gate in gates:
-            pin = draft["reports"][gate]
-            raw = final.blob(archive, pin)
-            writer.put("evidence/" + gate + ".json", raw)
-            report = final.published_report(writer.state, gate, pin)
-            refs = final.check_gate(gate, report, values, latest, approved["cases"][gate])
-            final.same(digest(canonical(sorted(refs))), approved["artifacts"][gate], "artifacts")
-            for ref in set(refs.values()):
-                read(ref)
-            if gate == "M10":
-                promotion.verify_primary(report, read, values, draft["freeze"], keys, latest)
-            else:
-                final.primary(gate, report, read, values)
-            if gate == "M22":
-                final.challenges(report, read, keys["approver"], approved["reviewer_key"])
-            reports[gate] = report
+        reports.update(_stage_role(writer, archive, gates, draft, approved, values, keys, latest))
     final.retained(draft, reports, writer.reader(options["serving_archive"]), values)
     final.links(reports, draft["freeze"], lambda ref: final.blob(writer.state, ref, LIMIT), keys)
 

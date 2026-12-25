@@ -11,11 +11,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlsecops import final_evidence as final
-from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest, write_json
+from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest, now, write_json
 from scripts import m18_combined_retention_qualification as joint
 from scripts import m18_decision_retention as original
 from scripts import m18_isolation_retention as lab
 from scripts import m18_isolation_retention_qualification as fixtures
+from scripts import m18_owner_restore as restore
+from scripts import m18_promotion_replay as promotion
+from scripts import m18_restore_files as files
 from scripts import reproducibility_offline_qualification as repeats
 
 
@@ -28,6 +31,50 @@ class OriginalRepeat(unittest.TestCase):
         # full mapping to both real git calls without overriding any config.
         with patch.object(subprocess, "run", partial(subprocess.run, env=os.environ.copy())):
             repeats.OfflineRepeat.setUpClass()
+
+    def _repeat_restore(self, source, scratch):
+        fx = repeats.OfflineRepeat
+        saved = original.capture(fx.state, "M06", fx.pin, fx.values, {}, {})
+        archive = shutil.copytree(saved, Path(source) / "repeat")
+        writer = restore.Writer(Path(scratch))
+        draft = dict(reports={"M06": fx.pin})
+        approved = dict(
+            cases={"M06": digest(canonical(original.repeat.CASE_IDS))},
+            artifacts={"M06": digest(canonical(sorted(original.REPEAT_FILES)))},
+        )
+
+        def stage():
+            latest = final.timestamp(now())
+            return restore._stage_role(
+                writer, archive, ("M06",), draft, approved, fx.values, {}, latest
+            )
+
+        return archive, writer, stage
+
+    def test_missing_repeat_holdout_cannot_be_borrowed_from_scratch(self):
+        fx = repeats.OfflineRepeat
+        ref = fx.values["split_materials"]["holdout.json"]["sha256"]
+        self.assertNotIn(ref, fx.report["artifact_hashes"].values())
+        with TemporaryDirectory() as source, TemporaryDirectory() as scratch:
+            archive, writer, stage = self._repeat_restore(source, scratch)
+            name = restore.transfer.CAS + ref
+            raw = final.blob(archive, ref)
+            writer.put(name, raw)
+            (archive / name).unlink()
+            self.assertEqual(final.blob(writer.state, ref), raw)
+            with self.assertRaisesRegex(final.Missing, "material-missing"):
+                stage()
+
+    def test_installed_six_runs_and_original_candidate_replay_without_archive(self):
+        fx = repeats.OfflineRepeat
+        dest = Path(self.enterContext(TemporaryDirectory()))
+        with TemporaryDirectory() as source, TemporaryDirectory() as scratch:
+            _, writer, stage = self._repeat_restore(source, scratch)
+            self.assertEqual(stage(), {"M06": fx.report})
+            files.install(writer.state, dest, writer.manifest)
+        report = final.published_report(dest, "M06", fx.pin)
+        self.assertEqual(report, fx.report)
+        final.primary("M06", report, partial(final.blob, dest), fx.values)
 
     def test_six_native_records_and_signed_candidate_without_source_tree(self):
         fx = repeats.OfflineRepeat
@@ -87,6 +134,49 @@ class OriginalPromotion(unittest.TestCase):
         path = self.src / "evidence/M10.json"
         write_json(path, self.report)
         return digest(bounded_read(path))
+
+    def _proposal_restore(self, scratch):
+        pin = self.publish()
+        archive = original.capture(self.src, "M10", pin, *self.args)
+        writer = restore.Writer(Path(scratch))
+        values, freeze, keys = self.args
+        draft = dict(reports={"M10": pin}, freeze=freeze)
+        approved = decode(self.fx.plan)
+
+        def stage():
+            latest = final.timestamp(now())
+            return restore._stage_role(
+                writer, archive, ("M10",), draft, approved, values, keys, latest
+            )
+
+        return pin, archive, writer, stage
+
+    def test_missing_proposal_cannot_be_borrowed_from_scratch(self):
+        with TemporaryDirectory() as scratch:
+            _, archive, writer, stage = self._proposal_restore(scratch)
+            name = restore.transfer.CAS + self.proposal
+            writer.put(name, final.blob(archive, self.proposal))
+            (archive / name).unlink()
+            with self.assertRaisesRegex(final.Missing, "material-missing"):
+                stage()
+
+    def test_restored_candidate_denial_replays_without_archive(self):
+        with TemporaryDirectory() as install:
+            dest = Path(install)
+            with TemporaryDirectory() as scratch:
+                pin, archive, writer, stage = self._proposal_restore(scratch)
+                self.assertEqual(stage(), {"M10": self.report})
+                files.install(writer.state, dest, writer.manifest)
+            self.assertTrue(self.doCleanups())
+            self.assertFalse(archive.exists())
+            report = final.published_report(dest, "M10", pin)
+            self.assertIs(decode(final.blob(dest, self.proposal))["release_ready"], False)
+            promotion.verify_primary(
+                report, partial(final.blob, dest), *self.args, final.timestamp(now())
+            )
+            outcomes = {case["id"]: case["actual"] for case in report["cases"]}
+            self.assertEqual(outcomes["actual-candidate-denied"], "release_assurance_required")
+            self.assertEqual(report["metrics"]["actual_release_authorization"], "inconclusive")
 
     def test_resealed_control_cannot_authorize_actual_model_or_hide_sequence(self):
         for change in (
