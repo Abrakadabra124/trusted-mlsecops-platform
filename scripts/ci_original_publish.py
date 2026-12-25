@@ -1,4 +1,6 @@
-"""Publish once from the already prepared original producer. CLI: publish.
+"""Publish once from the original producer via publish or publish-isolated.
+
+Only publish-isolated takes CANDIDATE_ISOLATION_PIN from the trusted M05 step.
 
 The operator supplies CANDIDATE_JOURNAL_RELEASE (descriptor JSON),
 CANDIDATE_JOURNAL_PUBLIC, CANDIDATE_JOURNAL_KEY_FILE and the separate
@@ -12,6 +14,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 
 from mlsecops import controller_intake, key_files, signing
+from mlsecops import final_evidence as final
 from mlsecops.contracts import (
     Rejected,
     canonical,
@@ -21,8 +24,11 @@ from mlsecops.contracts import (
     require_fields,
     safe_child,
 )
+from mlsecops.security_events import hexadecimal
 from scripts import ci_campaign_journal as journal
 from scripts import ci_campaign_publish as campaign
+from scripts import ci_intake_campaign as intake
+from scripts import ci_isolation_campaign as isolation
 from scripts import ci_private_assets as store
 from scripts import ci_source_image_native as image
 from scripts import install_ci_tools
@@ -30,6 +36,9 @@ from scripts.ci_asset_http import Client as PrivateClient
 from scripts.ci_campaign_source import Client as PublicClient
 from scripts.ci_primary_job import _directory
 from scripts.ci_serving_job import private_process
+
+_UNSET = object()
+_ISOLATION_ENV = "CANDIDATE_ISOLATION_PIN"
 
 
 def _need(ok):
@@ -74,6 +83,57 @@ def _cluster(state, binding, marker):
     _need(canonical({name: record[name] for name in binding}) == canonical(binding))
     image.same(record["cluster"], dict(observed=True))
     return record
+
+
+def _isolation_pins(root, state, *, pin, run_owner, source):
+    """Reopen the original proposal and its controller chain before any private store I/O."""
+    _need(not safe_child(state, campaign.producer.ISOLATION_CLAIM).exists())
+    owner = isolation.resume(root, state, pin=pin, run_owner=run_owner, source=source)
+    # The producer checks the sole proposal, resumed owner and M05 report again at export.
+    campaign.producer._isolation_inputs(root, state, owner, pin, run_owner)
+    receipt = isolation._read(state, pin, run_owner)
+    require_fields(
+        receipt, ("schema_version", "owner", "reports", "upstream", "intake_pin", "release_ready")
+    )
+    origin = decode(final.pinned(safe_child(state, intake.RECEIPT), receipt["intake_pin"]))
+    revision = source["source_revision"]
+    expected = dict(
+        schema_version=1,
+        run_owner=run_owner,
+        source_revision=revision,
+        demo=owner["freeze"][intake.DEMO],
+        controller_reports={gate: receipt["reports"][gate] for gate in intake.AUTHORITY_FIELDS},
+        release_ready=False,
+    )
+    require_fields(origin, (*expected, "pins"))
+    final.subset(origin, expected, "original-publish-intake")
+    pins = origin["pins"]
+    require_fields(pins, intake.retention.FIELDS)
+    intake.consumer.verify(
+        state,
+        start_pin=pins["start"],
+        capture_pin=pins["capture"],
+        gate_pin=pins["report"],
+        demo_pin=origin["demo"],
+        revision=revision,
+    )
+    reports = receipt["reports"] | receipt["upstream"]
+    return {
+        **owner["freeze"],
+        campaign.producer.transfer.RECEIPT: owner["freeze_pin"],
+        isolation.RECEIPT: pin,
+        intake.RECEIPT: receipt["intake_pin"],
+        controller_intake.START: pins["start"],
+        controller_intake.CAPTURE: pins["capture"],
+        intake.REPORT: pins["report"],
+        **{f"evidence/{gate}.json": value for gate, value in reports.items()},
+    }
+
+
+def _recheck(state, originals):
+    # Neither live workspace inspection nor journal preflight may replace the pinned records.
+    for name, pin in originals.items():
+        final.pinned(safe_child(state, name), pin, 16 * final.LIMIT)
 
 
 def _prepared(root, state, binding):
@@ -178,8 +238,11 @@ def publish(
     origin_release,
     trusted_public,
     key_path,
+    isolation_pin=_UNSET,
 ):
-    """Return only the verified producer public key. Preserve ordinary errors for trusted callers."""
+    """Only omission of isolation_pin permits issuing a proposal."""
+    if isolation_pin is not _UNSET:
+        hexadecimal(isolation_pin)
     # Closing normally restores fds/env without replacing the original failure or its cleanup notes.
     with closing(ExitStack()) as scope:
         scope.enter_context(private_process())
@@ -208,8 +271,15 @@ def publish(
             signing.encode64(signing.load_key(signer).public_key().public_bytes_raw())
             == trusted_public
         )
-        campaign.producer.require_unproposed(state)
+        preparation = {}
+        originals = {}
+        if isolation_pin is _UNSET:
+            campaign.producer.require_unproposed(state)
+        else:
+            originals = _isolation_pins(root, state, pin=isolation_pin, **binding)
+            preparation["isolation_pin"] = isolation_pin
         marker, cluster = _prepared(root, state, binding)
+        _recheck(state, originals)
         params = dict(journal=descriptor, trusted_public=trusted_public, key=key, **binding)
         # Only this invocation may unwind the original SQL. A concurrent loser
         # must never stop the winner's container before its freeze claim exists.
@@ -226,6 +296,7 @@ def publish(
             # Recheck the local owner after the private release preflight.
             _need(canonical(campaign.storage_bootstrap.validate(state)) == canonical(marker))
             _need(canonical(_cluster(state, binding, marker)["cluster"]) == cluster)
+            _recheck(state, originals)
             public, storage = campaign.publish_original(
                 root,
                 state,
@@ -234,6 +305,7 @@ def publish(
                 key=key,
                 checkpoint=checkpoint,
                 **binding,
+                **preparation,
             )
             image.same(tip, dict(step=len(journal.STAGES)))
             recovered = journal.recover(api, expected_tip=tip.copy(), **params)
@@ -268,8 +340,13 @@ def publish(
 
 def main(arguments=None):
     try:
-        _need((sys.argv[1:] if arguments is None else arguments) == ["publish"])
+        args = sys.argv[1:] if arguments is None else arguments
         env = os.environ
+        preparation = {}
+        if args == ["publish-isolated"]:
+            preparation["isolation_pin"] = hexadecimal(env.pop(_ISOLATION_ENV))
+        else:
+            _need(args == ["publish"] and _ISOLATION_ENV not in env)
         _need("CANDIDATE_STORE_READ" not in env and env.get("GITHUB_JOB") == "producer")
         public_token, private_token = (
             env.pop("CANDIDATE_PUBLIC_TOKEN"),
@@ -286,6 +363,7 @@ def main(arguments=None):
             origin_release=decode(env.pop("CANDIDATE_ORIGIN_RELEASE").encode(), 4096),
             trusted_public=env.pop("CANDIDATE_JOURNAL_PUBLIC"),
             key_path=env.pop("CANDIDATE_JOURNAL_KEY_FILE"),
+            **preparation,
         )
     except (Exception, KeyboardInterrupt, SystemExit):
         print("original_publish=refused")

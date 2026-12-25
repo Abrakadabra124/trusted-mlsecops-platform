@@ -1,16 +1,20 @@
-"""Offline M05 to serving. Synthetic observations, real signed transfer and readers."""
+"""Offline M21 and M05 to serving. Synthetic observations, real signed transfer and readers."""
 
 import os
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import call, patch
 
-from mlsecops import signing
+from mlsecops import intake_gate, signing
 from mlsecops.contracts import Rejected, bounded_read, canonical, digest, read_json
 from scripts import ci_campaign_producer as producer
 from scripts import ci_campaign_producer_qualification as packets
 from scripts import ci_campaign_publish as publisher
+from scripts import ci_intake_campaign as intake
 from scripts import ci_isolation_campaign as isolation
+from scripts import ci_original_publish as original
 from scripts import ci_serving_job as serving
+from scripts import m18_intake_retention_qualification as archives
 from scripts import m18_isolation_retention_qualification as lab
 from scripts.ci_campaign_guard_qualification import SourceRun
 from scripts.ci_private_assets_qualification import StoreAPI
@@ -71,12 +75,51 @@ class IsolationPublishTests(unittest.TestCase):
             patch.object(sql, "inspect", return_value=dict(State=observed, RestartCount=0))
         )
 
-    def isolate(self):
+    def evaluate_intake(self, demo, pins):
+        # Use the storage marker before hashing START. The retention fixture normally
+        # has only the fields needed for offline replay, without the producer workspace.
+        marker = read_json(self.state / "storage.json")
+        workspace = marker["workspace_id"]
+
+        class Observations(archives.IntakeArchives):
+            def put(self, name, data):
+                if name == intake.source.START:
+                    data["owner"].update(workspace=workspace, container=marker["container_id"])
+                return super().put(name, data)
+
+        obs = Observations()
+        obs.root = Path(__file__).resolve().parents[1]  # Read only the M21 contract sources.
+        obs.state, obs.fx = self.state, self.fx.sample.fx
+        obs.values, obs.demo = obs.fx.values, demo
+        obs.owner = dict(run_owner=producer.run_owner())
+        obs.build()
+        # Only evaluate may write the outer report and receipt for this attempt.
+        (self.state / intake.REPORT).unlink()
+        producer.put(
+            self.state,
+            "workspace.json",
+            dict(schema_version=1, product="trusted-mlsecops", workspace_id=workspace),
+        )
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(self.state / intake.OUTPUTS)):
+            start = intake.source.output("start", self.state / intake.source.START)
+            capture = intake.source.output("capture", self.state / intake.source.CAPTURE)
+        producer.put(self.state, intake.INPUTS, dict(start=start, workspace=workspace))
+        primary = read_json(self.state / "evidence/intake-gate.json")
+        with patch.object(intake_gate, "qualify", return_value=primary) as probe:
+            pin = intake.evaluate(self.root)
+        probe.assert_called_once_with(self.root, self.state)
+        receipt = intake.source.pinned(self.state / intake.RECEIPT, pin)
+        report = digest(bounded_read(self.state / intake.REPORT))
+        self.assertEqual(receipt["pins"], dict(start=start, capture=capture, report=report))
+        self.assertEqual(receipt["controller_reports"], {g: pins[g] for g in ("M04", "M20")})
+        return pin
+
+    def prepare_intake(self):
         # Keep the actual controller reconciliation and M05 archive capture/replay.
         proposal = digest(canonical(self.fx.proposal) + b"\n")
         values = self.fx.sample.fx.values
         pins = lab.build(self.root, self.state, values, proposal)
-        demo = read_json(self.state / isolation.intake.DEMO)
+        demo = read_json(self.state / intake.DEMO)
         refs = ("candidate_reference", "evaluation_reference", "dataset_reference")
         subject = dict(
             **{name: values[name] for name in refs},
@@ -91,23 +134,15 @@ class IsolationPublishTests(unittest.TestCase):
             "evidence/controller-history-transfer.json",
             signing.sign({"subject": subject}, "controller-history-transfer", self.trust),
         )
-        intake = producer.put(
-            self.state,
-            isolation.intake.RECEIPT,
-            dict(
-                schema_version=1,
-                run_owner=producer.run_owner(),
-                source_revision=self.source["source_revision"],
-                release_ready=False,
-                demo=digest(bounded_read(self.state / isolation.intake.DEMO)),
-                controller_reports={g: pins[g] for g in ("M04", "M20")},
-            ),
-        )
         path = self.state / isolation.REPORT
         report = read_json(path)
         path.unlink()
+        return self.evaluate_intake(demo, pins), report
+
+    def isolate(self):
+        intake_pin, report = self.prepare_intake()
         with patch.object(isolation.acceptance, "report", return_value=report) as probe:
-            pin = isolation.start(self.root, intake_pin=intake)
+            pin = isolation.start(self.root, intake_pin=intake_pin)
         probe.assert_called_once_with("M05", "local-cpu", self.root, state=self.state)
         self.enterContext(
             patch.object(producer, "freeze_original", side_effect=AssertionError("second freeze"))
@@ -133,6 +168,71 @@ class IsolationPublishTests(unittest.TestCase):
         self.fx.capture.assert_called_once()
         self.fx.fetch.assert_not_called()
         self.assertFalse(self.journal or self.api.mutations)
+
+    def test_changed_intake_receipt_stops_before_proposal(self):
+        pin, report = self.prepare_intake()
+        path = self.state / intake.RECEIPT
+        path.write_bytes(bounded_read(path) + b" ")
+        with (
+            patch.object(isolation.acceptance, "report", return_value=report) as probe,
+            self.assertRaisesRegex(Rejected, "^digest-mismatch$"),
+        ):
+            isolation.start(self.root, intake_pin=pin)
+        probe.assert_not_called()
+        self.fx.propose.assert_not_called()
+        self.fx.capture.assert_not_called()
+        self.fx.fetch.assert_not_called()
+        self.assertFalse((self.state / isolation.RECEIPT).exists())
+        self.assertFalse(self.journal or self.api.mutations)
+
+    def test_verified_intake_binds_original_candidate_through_publication(self):
+        with patch.object(intake.consumer, "verify", wraps=intake.consumer.verify) as verify:
+            pin = self.isolate()
+        receipt = isolation._read(self.state, pin, self.run_owner)
+        origin = intake.source.pinned(self.state / intake.RECEIPT, receipt["intake_pin"])
+        pins = origin["pins"]
+        expected = dict(
+            start_pin=pins["start"],
+            demo_pin=origin["demo"],
+            gate_pin=pins["report"],
+            revision=self.source["source_revision"],
+        )
+        wrong = digest(bounded_read(self.state / intake.source.CAPTURE) + b" ")
+        self.assertEqual(
+            verify.call_args_list,
+            [
+                call(self.state, capture_pin=pins["capture"], **expected),
+                call(self.state, capture_pin=wrong, **expected),
+            ],
+        )
+        self.assertEqual(receipt["owner"]["freeze"][intake.DEMO], origin["demo"])
+        for gate in ("M04", "M20"):
+            self.assertEqual(receipt["reports"][gate], origin["controller_reports"][gate])
+        # Run the outer publisher's real admission check against the original
+        # controller receipts, before the lower-level transfer touches the store.
+        originals = original._isolation_pins(
+            self.root, self.state, pin=pin, run_owner=self.run_owner, source=self.source
+        )
+        self.assertEqual(originals[isolation.RECEIPT], pin)
+        original._recheck(self.state, originals)
+        self.assertFalse(self.journal or self.api.mutations)
+        public, storage = self.publish(pin)
+        self.assertEqual(self.journal[-1]["storage"], storage)
+        owner = self.run_owner | {"source_revision": self.source["source_revision"]}
+        record = publisher.control.read(
+            publisher.handoff.store.fetch_control(self.api, owner),
+            trusted_public=public,
+            key=packets.KEY,
+            run_owner=self.run_owner,
+            source=self.source,
+        )
+        self.assertEqual(record["owner"], receipt["owner"])
+        inputs = intake.source.pinned(self.state / intake.REPORT, pins["report"])["input_digests"]
+        for field in ("candidate_reference", "evaluation_reference"):
+            self.assertEqual(record["owner"]["expected"][field], inputs[field])
+        self.fx.propose.assert_called_once()
+        self.fx.capture.assert_called_once()
+        self.fx.fetch.assert_called_once()
 
     def test_serving_receives_original_candidate_without_another_proposal(self):
         pin = self.isolate()

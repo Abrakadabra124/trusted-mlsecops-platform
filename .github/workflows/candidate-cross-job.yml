@@ -380,13 +380,13 @@ jobs:
       - name: Prepare the original producer
         id: prepare
         env:
-          CAMPAIGN_COMMAND: scripts.ci_original_bootstrap prepare
+          CAMPAIGN_COMMAND: scripts.ci_original_bootstrap prepare-isolated
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_TRUST_PEM: ${{ secrets.CANDIDATE_TRUST_PEM }}
           SOURCE_IMAGE_RECEIPT: ${{ needs.image.outputs.receipt }}
         run: &native_command |
           .venv/bin/python -B -W error - <<'PY'
-          import os, subprocess, sys
+          import os, re, subprocess, sys
           from pathlib import Path
           from mlsecops import key_files
           from scripts.ci_campaign_guard import COMMAND_FILES, RUNNER_ENV
@@ -407,11 +407,11 @@ jobs:
               trust = ("CANDIDATE_TRUST_PEM", "CANDIDATE_TRUST_FILE")
               signer = ("CANDIDATE_JOURNAL_SIGNER_PEM", "CANDIDATE_JOURNAL_KEY_FILE")
               status, field, keyfile, inputs = {
-                  ("scripts.ci_original_bootstrap", "prepare"): (
+                  ("scripts.ci_original_bootstrap", "prepare-isolated"): (
                       "original_bootstrap", None, trust, "SOURCE_IMAGE_RECEIPT"),
-                  ("scripts.ci_original_publish", "publish"): (
+                  ("scripts.ci_original_publish", "publish-isolated"): (
                       "original_publish", "producer_public", signer,
-                      "SOURCE_IMAGE_RECEIPT CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY "
+                      "SOURCE_IMAGE_RECEIPT CANDIDATE_ISOLATION_PIN CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY "
                       "CANDIDATE_JOURNAL_RELEASE CANDIDATE_JOURNAL_PUBLIC CANDIDATE_ORIGIN_RELEASE"),
                   ("scripts.ci_primary_job", "capture"): (
                       "primary_capture", "receiver_public", trust,
@@ -423,34 +423,53 @@ jobs:
               env = {k: os.environ[k] for k in RUNNER_ENV if k in os.environ}
               for k in ("CANDIDATE_PUBLIC_TOKEN", *inputs.split()):
                   env[k] = os.environ[k]
+              if status == "original_publish":
+                  need(re.fullmatch(r"[0-9a-f]{64}", env["CANDIDATE_ISOLATION_PIN"]) is not None)
               folder = Path(env["RUNNER_TEMP"]) / "campaign-keys"
               info = folder.lstat()
               need(folder == folder.resolve(strict=True) and not folder.is_relative_to(Path.cwd()))
               need(info.st_uid == os.geteuid() and info.st_mode & 0o777 == 0o700)
               need(folder.with_suffix(".owner").read_text() == f"{info.st_dev}:{info.st_ino}\n")
-              if keyfile:
-                  pem, target = keyfile
-                  path = folder / target
-                  with key_files.opened(path, create=True) as stream:
-                      stream.write(os.environ.pop(pem).encode())
-                  need(path.lstat().st_mode & 0o777 == 0o600)
-                  env[target] = str(path)
               output = Path(os.environ["GITHUB_OUTPUT"])
+              if status == "original_bootstrap":
+                  need(output.is_relative_to(folder.parent) and not output.is_relative_to(Path.cwd()))
+                  need(output == output.resolve(strict=True) and output.is_file())
+                  channel = output.lstat()
+                  need(channel.st_nlink == 1)
               env.update(dict.fromkeys(COMMAND_FILES, os.devnull))
               env["PATH"] = str(Path.cwd() / ".runtime/bin") + os.pathsep + env["PATH"]
+              created = False
               try:
+                  if keyfile:
+                      pem, target = keyfile
+                      path = folder / target
+                      with key_files.opened(path, create=True) as stream:
+                          created = True
+                          stream.write(os.environ.pop(pem).encode())
+                      need(path.lstat().st_mode & 0o777 == 0o600)
+                      env[target] = str(path)
                   result = subprocess.run([sys.executable, "-B", "-W", "error", "-m", module, verb],
                                           env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
               finally:
-                  if keyfile:
+                  if created:
                       path.unlink()
                       need(not os.path.lexists(path))
-              public = public_output(result.stdout, status, field)
-              if public is not None:
-                  line = f"{field}={public}"
+              if status == "original_bootstrap":
+                  match = re.fullmatch(rb"original_bootstrap=pass\nisolation_pin=([0-9a-f]{64})\n", result.stdout)
+                  need(match is not None)
+                  pin = match[1].decode("ascii")
                   with output.open("a", encoding="ascii") as stream:
-                      print(line, file=stream)
-                  print(line)
+                      current = os.fstat(stream.fileno())
+                      need(os.path.samestat(channel, current) and current.st_nlink == 1)
+                      print("::add-mask::" + pin, flush=True)
+                      print("isolation_pin=" + pin, file=stream)
+              else:
+                  public = public_output(result.stdout, status, field)
+                  if public is not None:
+                      line = f"{field}={public}"
+                      with output.open("a", encoding="ascii") as stream:
+                          print(line, file=stream)
+                      print(line)
               print(status + "=pass")
 
           try:
@@ -461,7 +480,8 @@ jobs:
       - name: Publish the original producer
         id: issue
         env:
-          CAMPAIGN_COMMAND: scripts.ci_original_publish publish
+          CAMPAIGN_COMMAND: scripts.ci_original_publish publish-isolated
+          CANDIDATE_ISOLATION_PIN: ${{ steps.prepare.outputs.isolation_pin }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_WRITE: ${{ secrets.CANDIDATE_STORE_WRITE }}
           CANDIDATE_TRANSFER_KEY: ${{ secrets.CANDIDATE_TRANSFER_KEY }}

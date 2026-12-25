@@ -1,4 +1,4 @@
-"""Pre-freeze orchestration using real workspace keys and controlled runtime boundaries."""
+"""Original producer orchestration with synthetic keys and controlled runtime boundaries."""
 
 import io
 import os
@@ -12,14 +12,20 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 from mlsecops import signing, storage_pki
-from mlsecops.contracts import Rejected, canonical, digest, read_json, write_json
+from mlsecops.contracts import Rejected, atomic_write, canonical, digest, read_json, write_json
 from scripts import ci_campaign_publish as publisher
+from scripts import ci_intake_campaign as intake
+from scripts import ci_isolation_campaign as isolation
 from scripts import ci_original_bootstrap as adapter
 from scripts.ci_campaign_guard_qualification import SourceRun
 
 
-class OriginalBootstrapTests(unittest.TestCase):
+class BootstrapFixture(unittest.TestCase):
+    controller_output = os.devnull
+
     def setUp(self):
+        for target in ("subprocess.Popen", "socket.socket"):
+            self.enterContext(patch(target, side_effect=AssertionError("offline only")))
         self.tmp = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.root = self.tmp / "repo"
         self.root.mkdir()
@@ -92,7 +98,8 @@ class OriginalBootstrapTests(unittest.TestCase):
     def event(self, name):
         self.assertNotIn("PRIVATE_TEST_SECRET", os.environ)
         self.assertNotIn("CANDIDATE_PUBLIC_TOKEN", os.environ)
-        self.assertEqual(os.environ["GITHUB_OUTPUT"], os.devnull)
+        target = self.controller_output if name in ("M21-start", "M07") else os.devnull
+        self.assertEqual(os.environ["GITHUB_OUTPUT"], target)
         self.events.append(name)
 
     def cluster_start(self, root, state):
@@ -142,7 +149,9 @@ class OriginalBootstrapTests(unittest.TestCase):
         self.assertFalse(
             set(env) & {"PRIVATE_TEST_SECRET", "CANDIDATE_PUBLIC_TOKEN", "CANDIDATE_TRUST_FILE"}
         )
-        self.assertEqual(env["GITHUB_OUTPUT"], os.devnull)
+        self.assertEqual(
+            env["GITHUB_OUTPUT"], self.controller_output if name == "M07" else os.devnull
+        )
         inputs = dict(source_fingerprint=self.run.source["source_fingerprint"])
         report = dict(
             gate=name,
@@ -183,14 +192,29 @@ class OriginalBootstrapTests(unittest.TestCase):
                 inputs["worker_image"] = self.run.source["image_id"]
         write_json(output, report)
 
-    def prepare(self):
+    def prepare(self, **options):
         return adapter.prepare(
             self.root,
             source_api=self.run.api,
             trust_key_path=self.trust,
             image_receipt=self.receipt,
+            **options,
         )
 
+    def assert_diagnostic(self, stage, exception_class, *, cluster=False, sql=False):
+        self.assertEqual(
+            read_json(self.state / "evidence/original-bootstrap-error.private.json"),
+            dict(
+                code="original_bootstrap_failed",
+                stage=stage,
+                exception_class=exception_class,
+                cluster_cleanup_unconfirmed=cluster,
+                sql_cleanup_unconfirmed=sql,
+            ),
+        )
+
+
+class OriginalBootstrapTests(BootstrapFixture):
     def test_same_live_state_is_ready_for_publish_after_one_native_m07(self):
         prepared = self.prepare()
         self.assertEqual(
@@ -281,18 +305,6 @@ class OriginalBootstrapTests(unittest.TestCase):
         self.stop.assert_called_once_with(self.state)
         self.offline.assert_called_once_with(self.state)
         self.assert_diagnostic("M01", "CalledProcessError", cluster=True)
-
-    def assert_diagnostic(self, stage, exception_class, *, cluster=False, sql=False):
-        self.assertEqual(
-            read_json(self.state / "evidence/original-bootstrap-error.private.json"),
-            dict(
-                code="original_bootstrap_failed",
-                stage=stage,
-                exception_class=exception_class,
-                cluster_cleanup_unconfirmed=cluster,
-                sql_cleanup_unconfirmed=sql,
-            ),
-        )
 
     def test_lost_cluster_cleanup_ack_is_private_and_never_retried_automatically(self):
         class SensitiveExceptionName(Exception):
@@ -463,3 +475,375 @@ class OriginalBootstrapTests(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(adapter.main(["build"]), 1)
         self.assertEqual(output.getvalue(), "original_bootstrap=refused\n")
+
+
+class IsolatedBootstrapTests(BootstrapFixture):
+    def setUp(self):
+        super().setUp()
+        self.outputs = self.state / "evidence/producer-outputs.private"
+        self.controller_output = str(self.outputs)
+        self.env.update(
+            M05_ORIGINAL_RECEIPT="c" * 64,
+            M21_ORIGINAL_RECEIPT="d" * 64,
+            R1_ISOLATION_PROPOSAL_SHA256="e" * 64,
+            ISOLATION_PIN="f" * 64,
+        )
+        self.before = self.env.copy()
+        self.evaluate = self.enterContext(patch.object(intake, "evaluate", wraps=intake.evaluate))
+        self.isolate = self.enterContext(patch.object(isolation, "start", wraps=isolation.start))
+        self.resume = self.enterContext(patch.object(isolation, "resume", wraps=isolation.resume))
+        # Exercise the campaign readers and receipt writers. Substitute the hosted
+        # observations, proposal, native probes and the separate archive boundary.
+        self.enterContext(patch.object(adapter.producer, "hosted"))
+        self.enterContext(patch.object(adapter.producer, "source", return_value=self.run.source))
+        self.enterContext(
+            patch.object(
+                intake.consumer,
+                "verify",
+                side_effect=[None, Rejected("M21_pin_mismatch:M21-controller-capture.json")],
+            )
+        )
+        self.measure = self.replace(intake.acceptance, "report", self.probe)
+        self.issue = self.replace(adapter.producer, "freeze_original", self.freeze)
+        self.fresh = self.enterContext(
+            patch.object(isolation.bridge, "_fresh", return_value=(self.run.source, 1))
+        )
+        self.replace(
+            isolation.controller_delivery,
+            "reconcile",
+            lambda state, **kw: {
+                gate: self.pin(f"evidence/{gate}.json")
+                for gate in ("M03", "M04", "M05", "M07", "M20")
+            },
+        )
+        self.replace(isolation.lab, "capture", lambda *args, **kw: kw["pins"])
+
+    def pin(self, relative):
+        return digest((self.state / relative).read_bytes())
+
+    def intake_start(self, root, state):
+        self.assertEqual(self.outputs.read_bytes(), b"")
+        start = super().intake_start(root, state)
+        self.assertEqual(
+            adapter.controller_intake.output("start", state / intake.source.START), start
+        )
+        return start
+
+    def gate(self, args, **kwargs):
+        super().gate(args, **kwargs)
+        if self.events[-1] != "M07":
+            return
+        self.assertEqual(
+            self.outputs.read_text(encoding="utf-8").splitlines(),
+            ["start=" + self.pin(intake.source.START)],
+        )
+        demo = read_json(self.state / intake.DEMO)
+        meta = dict(
+            **self.run.source, policy_digest=digest(b"policy"), model_digest=digest(b"model")
+        )
+        demo["candidate"]["metadata"] = meta
+        write_json(self.state / intake.DEMO, demo)
+        path = self.state / intake.source.CAPTURE
+        capture = read_json(path)
+        authority = digest(b"authority")
+        capture["subject"]["authority_report"] = authority
+        write_json(path, capture | dict(artifacts=dict(authority=authority), release_ready=False))
+        intake.source.output("capture", path)
+        for gate, field in intake.AUTHORITY_FIELDS.items():
+            report = read_json(self.state / "evidence/M07.json")
+            inputs = report["input_digests"]
+            inputs.update(model_digest=meta["model_digest"])
+            if gate == "M20":
+                inputs.update(
+                    image_id=inputs.pop("worker_image"), policy_digest=meta["policy_digest"]
+                )
+            report.update(
+                gate=gate, policy_digest=meta["policy_digest"], artifact_hashes={field: authority}
+            )
+            write_json(self.state / f"evidence/{gate}.json", report)
+        self.originals = {
+            name: self.pin(name)
+            for name in (
+                intake.DEMO,
+                intake.INPUTS,
+                intake.OUTPUTS,
+                intake.source.START,
+                intake.source.CAPTURE,
+                *(f"evidence/{gate}.json" for gate in ("M01", "M02", "M03", "M04", "M07", "M20")),
+            )
+        }
+
+    def freeze(self, root, state, source, owner, progress):
+        self.event("proposal")
+        self.assertEqual(
+            (root, state, source, owner), (self.root, self.state, self.run.source, self.run.owner)
+        )
+        adapter.producer.require_unproposed(state)
+        (state / adapter.producer.CLAIM).mkdir()
+        return dict(
+            expected=source,
+            run_owner=owner,
+            freeze_pin=digest(b"freeze"),
+            freeze={
+                intake.DEMO: self.pin(intake.DEMO),
+                "trusted-keys.json": self.pin("trusted-keys.json"),
+                isolation.PROPOSAL: digest(b"proposal"),
+            },
+        )
+
+    def probe(self, gate, profile, root, *, state):
+        self.event(gate)
+        self.assertEqual((profile, root, state), ("local-cpu", self.root, self.state))
+        self.assertNotIn("M05_ORIGINAL_RECEIPT", os.environ)
+        self.assertNotIn("M21_ORIGINAL_RECEIPT", os.environ)
+        self.assertNotIn("ISOLATION_PIN", os.environ)
+        report = dict(
+            gate=gate,
+            status="pass",
+            exit_code=0,
+            source_dirty=False,
+            source_revision=self.run.source["source_revision"],
+        )
+        if gate == "M21":
+            self.assertEqual(os.environ["M21_START_SHA256"], self.pin(intake.source.START))
+            self.assertEqual(os.environ["M21_CAPTURE_SHA256"], self.pin(intake.source.CAPTURE))
+        else:
+            self.assertEqual(gate, "M05")
+            self.assertEqual(os.environ[isolation.ENV], digest(b"proposal"))
+            report["input_digests"] = dict(proposal_packet=os.environ[isolation.ENV])
+        return report
+
+    def test_ambiguous_flag_cannot_issue_a_proposal(self):
+        for flag in ("false", 1, None):
+            with self.subTest(flag=flag), self.assertRaises(Rejected):
+                self.prepare(with_isolation=flag)
+        self.start.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_existing_output_is_never_reused_or_truncated(self):
+        def stale(*args, **kwargs):
+            self.gate(*args, **kwargs)
+            if self.events[-1] == "M02":
+                self.outputs.write_bytes(b"foreign")
+
+        self.cli.side_effect = stale
+        with self.assertRaises((Rejected, FileExistsError)):
+            self.prepare(with_isolation=True)
+        self.assertEqual(self.outputs.read_bytes(), b"foreign")
+        self.begin.assert_not_called()
+        self.evaluate.assert_not_called()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+        self.assertEqual(self.env, self.before)
+
+    def test_interrupted_begin_restores_output_before_cleanup(self):
+        def interrupt(root, state):
+            self.event("M21-start")
+            self.assertEqual(self.outputs.read_bytes(), b"")
+            raise KeyboardInterrupt
+
+        self.begin.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.prepare(with_isolation=True)
+        self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
+        self.assertEqual(self.env, self.before)
+        self.evaluate.assert_not_called()
+
+    def invoke(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        supplied = dict(
+            CANDIDATE_PUBLIC_TOKEN="fixture-public",
+            CANDIDATE_TRUST_FILE=str(self.trust),
+            SOURCE_IMAGE_RECEIPT=canonical(self.receipt).decode(),
+        )
+        with (
+            patch.dict(self.env, supplied),
+            patch.object(adapter, "PublicClient", return_value=self.run.api),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            status = adapter.main(["prepare-isolated", *args])
+        self.assertEqual(errors.getvalue(), "")
+        return status, output.getvalue()
+
+    def test_cli_rejects_untrusted_pin_or_extra_arguments_before_success(self):
+        refused = (1, "original_bootstrap=refused\n")
+        with patch.object(adapter, "prepare") as prepare:
+            self.assertEqual(self.invoke("extra"), refused)
+            prepare.assert_not_called()
+            for pin in (None, b"a" * 64, "A" * 64, "a" * 63, "a" * 65, "1" * 64 + "\n"):
+                prepare.return_value = dict(isolation_pin=pin)
+                self.assertEqual(self.invoke(), refused)
+                self.assertIs(prepare.call_args.kwargs["with_isolation"], True)
+
+    def test_m07_failure_restores_output_before_owned_cleanup(self):
+        def abort(*args, **kwargs):
+            self.gate(*args, **kwargs)
+            if self.events[-1] == "M07":
+                raise CalledProcessError(2, ["fixture"])
+
+        self.cli.side_effect = abort
+        with self.assertRaises(CalledProcessError):
+            self.prepare(with_isolation=True)
+        self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
+        self.assertEqual(self.env, self.before)
+        self.evaluate.assert_not_called()
+        self.assert_diagnostic("M07", "CalledProcessError")
+
+    def test_replaced_output_is_rejected_even_with_identical_pins(self):
+        def swap(*args, **kwargs):
+            self.gate(*args, **kwargs)
+            if self.events[-1] == "M07":
+                atomic_write(self.outputs, self.outputs.read_bytes())
+
+        self.cli.side_effect = swap
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.evaluate.assert_not_called()
+        self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
+        self.assertEqual(self.env, self.before)
+
+    def test_duplicate_capture_blocks_intake_without_rebuilding_originals(self):
+        def duplicate(*args, **kwargs):
+            self.gate(*args, **kwargs)
+            if self.events[-1] == "M07":
+                intake.source.output("capture", self.state / intake.source.CAPTURE)
+
+        self.cli.side_effect = duplicate
+        with self.assertRaisesRegex(Rejected, "intake-outputs"):
+            self.prepare(with_isolation=True)
+        self.isolate.assert_not_called()
+        self.measure.assert_not_called()
+        self.offline.assert_called_once_with(self.state)
+
+    def test_bad_intake_pin_cannot_reach_proposal(self):
+        self.evaluate.side_effect = ["A" * 64]
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.isolate.assert_not_called()
+        self.offline.assert_called_once_with(self.state)
+
+    def test_bad_isolation_pin_stops_sql_and_never_reaches_resume(self):
+        self.isolate.side_effect = ["a" * 64 + "\n"]
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.resume.assert_not_called()
+        self.offline.assert_called_once_with(self.state)
+
+    def test_failed_m05_never_reissues_or_emits_a_pin(self):
+        def inconclusive(gate, *args, **kwargs):
+            result = self.probe(gate, *args, **kwargs)
+            if gate == "M05":
+                result.update(status="inconclusive", exit_code=2)
+            return result
+
+        self.measure.side_effect = inconclusive
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.issue.assert_called_once()
+        self.resume.assert_not_called()
+        self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
+        self.assertTrue((self.state / adapter.producer.CLAIM).is_dir())
+        self.assert_diagnostic("M05", "Rejected")
+
+    def test_lost_cleanup_ack_never_resumes_or_deletes_twice(self):
+        self.cluster_cleanup.side_effect = RuntimeError("lost ack")
+        with self.assertRaisesRegex(RuntimeError, "lost ack"):
+            self.prepare(with_isolation=True)
+        self.issue.assert_called_once()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.resume.assert_not_called()
+        self.offline.assert_called_once_with(self.state)
+        self.assert_diagnostic("cluster_cleanup", "RuntimeError", cluster=True)
+
+    def test_isolation_does_not_bypass_publisher_identity(self):
+        self.connection.__enter__.return_value.execute.return_value.fetchone.return_value = (
+            "other",
+        )
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.resume.assert_not_called()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+
+    def test_expired_on_resume_never_refreshes_the_proposal_or_prints_the_pin(self):
+        self.fresh.side_effect = [(self.run.source, 1), Rejected("expired")]
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.issue.assert_called_once()
+        self.resume.assert_called_once()
+        self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
+        self.assert_diagnostic("isolation_resume", "Rejected")
+
+    def test_changed_sql_after_cleanup_cannot_be_resumed_or_stopped(self):
+        def replace_marker(state):
+            write_json(state / "storage.json", self.marker | dict(container_id="0" * 64))
+
+        self.cluster_cleanup.side_effect = replace_marker
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.resume.assert_not_called()
+        self.stop.assert_not_called()
+        self.offline.assert_not_called()
+        self.assert_diagnostic("sql_readback", "Rejected", sql=True)
+
+    def test_resume_detects_changed_upstream_after_cluster_cleanup(self):
+        def change(state):
+            self.resume.assert_not_called()
+            write_json(state / "evidence/M07.json", dict(gate="M07"))
+
+        self.cluster_cleanup.side_effect = change
+        with self.assertRaisesRegex(Rejected, "digest-mismatch"):
+            self.prepare(with_isolation=True)
+        self.resume.assert_called_once()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.issue.assert_called_once()
+        self.assertEqual(self.events[-2:], ["sql-stop", "sql-offline"])
+        self.assert_diagnostic("isolation_resume", "Rejected")
+
+    def test_sole_proposal_uses_original_reports_and_resumes_on_live_source(self):
+        result = self.prepare(with_isolation=True)
+        self.assertEqual(
+            self.events,
+            [
+                "tools",
+                "cluster-start",
+                "sql-start",
+                "M01",
+                "M02",
+                "M21-start",
+                "M07",
+                "M21",
+                "proposal",
+                "M05",
+                "cluster-clean",
+            ],
+        )
+        pin = self.pin(isolation.RECEIPT)
+        self.assertEqual(
+            result,
+            dict(
+                state=self.state,
+                source=self.run.source,
+                run_owner=self.run.owner,
+                isolation_pin=pin,
+            ),
+        )
+        self.evaluate.assert_called_once_with(self.root)
+        self.isolate.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
+        self.issue.assert_called_once()
+        self.resume.assert_called_once_with(
+            self.root, self.state, pin=pin, run_owner=self.run.owner, source=self.run.source
+        )
+        self.assertEqual(self.originals, {name: self.pin(name) for name in self.originals})
+        self.assertEqual(
+            self.env, self.before | {"PATH": str(self.state / "bin") + os.pathsep + "fixture"}
+        )
+        self.assertEqual(self.run.requests, [("GET", p) for p in self.run.rows] * 2)
+        self.connect.assert_called_once_with(self.state / "storage-clients/publisher")
+        self.stop.assert_not_called()
+
+    def test_private_adapter_only_receives_status_and_original_isolation_pin(self):
+        status, output = self.invoke()
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            output, "original_bootstrap=pass\nisolation_pin=" + self.pin(isolation.RECEIPT) + "\n"
+        )

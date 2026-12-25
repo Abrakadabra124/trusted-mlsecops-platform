@@ -5,11 +5,11 @@ import os
 import re
 import textwrap
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from mlsecops.contracts import Rejected, write_json
 
@@ -17,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FLOW = ROOT / ".github/workflows/candidate-cross-job.yml"
 ACTION = ROOT / ".github/actions/campaign-image-receive/action.yml"
 JOBS = ("image", "producer", "shared", "serving", "image_cleanup")
+PREPARE = "scripts.ci_original_bootstrap prepare-isolated"
+ISSUE = "scripts.ci_original_publish publish-isolated"
+PIN = "0123456789abcdef" * 4
+BOOTSTRAP = f"original_bootstrap=pass\nisolation_pin={PIN}\n"
 
 
 def job(text, name):
@@ -30,10 +34,14 @@ def step(text, title):
     return text.split("      - name: " + title + "\n", 1)[1].split("\n      - ", 1)[0]
 
 
+def embedded(block):
+    script = block.split("<<'PY'", 1)[1].split("\n          PY", 1)[0]
+    return textwrap.dedent(script)
+
+
 def definitions(block):
     """Run the workflow's own embedded definitions, omitting its invocation."""
-    script = block.split("<<'PY'", 1)[1].split("\n          PY", 1)[0]
-    source = textwrap.dedent(script).split("\ntry:\n", 1)[0]
+    source = embedded(block).split("\ntry:\n", 1)[0]
     scope = {}
     exec(compile(source, str(FLOW), "exec"), scope)
     return scope
@@ -139,6 +147,26 @@ class CampaignWorkflowTests(unittest.TestCase):
             self.assertNotIn("secrets.", job(self.flow, name))
         for name in JOBS:
             self.assertNotIn("continue-on-error", job(self.flow, name))
+
+    def test_only_issue_receives_the_private_step_output(self):
+        producer = job(self.flow, "producer")
+        prepare = step(producer, "Prepare the original producer")
+        issue = step(producer, "Publish the original producer")
+        self.assertIn("id: prepare\n", prepare)
+        self.assertIn("id: issue\n", issue)
+        self.assertIn("CAMPAIGN_COMMAND: " + PREPARE + "\n", prepare)
+        self.assertIn("CAMPAIGN_COMMAND: " + ISSUE + "\n", issue)
+        self.assertIn("run: *native_command", issue)
+        route = "CANDIDATE_ISOLATION_PIN: " + "$" + "{{ steps.prepare.outputs.isolation_pin }}"
+        self.assertIn("          " + route + "\n", issue)
+        self.assertEqual(self.flow.count("steps.prepare.outputs."), 1)
+        self.assertNotIn("$", prepare.split("run: &native_command", 1)[1])
+        self.assertNotIn("ISOLATION_PIN", prepare.split("run:", 1)[0])
+        self.assertNotIn("isolation_pin", self.flow.replace(prepare, "").replace(issue, "").lower())
+        self.assertEqual(
+            producer.split("    outputs:\n")[1].split("    steps:\n")[0],
+            "      producer_public: " + "$" + "{{ steps.issue.outputs.producer_public }}\n",
+        )
 
     def test_output_parser_requires_exact_success_single_canonical_key(self):
         scope = definitions(step(job(self.flow, "producer"), "Prepare the original producer"))
@@ -284,7 +312,7 @@ class CampaignWorkflowTests(unittest.TestCase):
             ):
                 verify(api, pin)
 
-    def test_actual_command_boundary_and_key_removal(self):
+    def command_fixture(self):
         block = step(job(self.flow, "producer"), "Prepare the original producer")
         scope = definitions(block)
         temp = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -296,7 +324,7 @@ class CampaignWorkflowTests(unittest.TestCase):
         info = folder.stat()
         folder.with_suffix(".owner").write_text(f"{info.st_dev}:{info.st_ino}\n")
         output = temp / "out"
-        public = "A" * 43 + "="
+        output.touch()
         original_lstat = Path.lstat
 
         def mode(path):
@@ -309,15 +337,118 @@ class CampaignWorkflowTests(unittest.TestCase):
 
         self.enterContext(patch.object(Path, "lstat", mode))
         self.enterContext(patch.object(os, "geteuid", return_value=info.st_uid, create=True))
+        inputs = (
+            "CANDIDATE_PUBLIC_TOKEN CANDIDATE_STORE_READ CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY "
+            "CANDIDATE_RECEIVER_PUBLIC CANDIDATE_PRODUCER_PUBLIC SOURCE_IMAGE_RECEIPT "
+            "CANDIDATE_PRIMARY_RELEASE CANDIDATE_ORIGIN_RELEASE CANDIDATE_JOURNAL_PUBLIC CANDIDATE_JOURNAL_RELEASE"
+        )
+        env = dict.fromkeys(inputs.split(), "fixture")
+        env.update(
+            RUNNER_TEMP=str(temp),
+            PATH="fixture-tools",
+            PRIVATE_OTHER="unused",
+            CANDIDATE_ISOLATION_PIN="f" * 64,
+            CANDIDATE_TRUST_PEM="fixture-pem",
+            CANDIDATE_JOURNAL_SIGNER_PEM="fixture-pem",
+            GITHUB_OUTPUT=str(output),
+        )
+        self.wrapper = compile(embedded(block), str(FLOW), "exec")
+        return scope, folder, output, env
+
+    def refused_command(self, scope, env, response, *, launched, side_effect=None):
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(
+                scope["subprocess"],
+                "run",
+                return_value=SimpleNamespace(stdout=response),
+                side_effect=side_effect,
+            ) as child,
+            redirect_stdout(io.StringIO()) as logged,
+            redirect_stderr(io.StringIO()) as errors,
+            self.assertRaises(SystemExit) as refusal,
+        ):
+            exec(self.wrapper, {})
+        self.assertEqual(refusal.exception.code, "campaign_command=refused")
+        self.assertEqual(child.call_count, int(launched))
+        self.assertEqual((logged.getvalue(), errors.getvalue()), ("", ""))
+
+    def test_prepare_rejects_noncanonical_or_extra_output_without_masking(self):
+        scope, folder, output, env = self.command_fixture()
+        env["CAMPAIGN_COMMAND"] = PREPARE
+        valid = BOOTSTRAP.encode()
+        for bad in (
+            b"original_bootstrap=pass\n",
+            valid.replace(b"pass", b"fail"),
+            valid.replace(b"isolation_pin", b"other"),
+            valid.replace(b"\n", b"\r\n"),
+            valid.rstrip(),
+            valid + b"\n",
+            b"debug\n" + valid,
+            valid + b"::add-mask::untrusted\n",
+            valid + valid,
+            valid.replace(PIN.encode(), PIN.upper().encode()),
+            valid[:-2] + b"\n",
+            valid[:-1] + b"0\n",
+            valid[:-2] + b"g\n",
+            valid[:-2] + b"\xff\n",
+        ):
+            with self.subTest(bad=bad):
+                self.refused_command(scope, env, bad, launched=True)
+                self.assertEqual(output.read_bytes(), b"")
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_issue_rejects_missing_or_invalid_pin_and_no_legacy_fallback(self):
+        scope, folder, output, env = self.command_fixture()
+        env.pop("CANDIDATE_ISOLATION_PIN")
+        for value in (None, "", PIN.upper(), PIN[:-1], PIN + "\n", "x" * 64, PIN + "\nother=1"):
+            changed = env | dict(CAMPAIGN_COMMAND=ISSUE)
+            if value is not None:
+                changed["CANDIDATE_ISOLATION_PIN"] = value
+            with self.subTest(value=value):
+                self.refused_command(scope, changed, b"", launched=False)
+        for old in ("scripts.ci_original_bootstrap prepare", "scripts.ci_original_publish publish"):
+            with self.subTest(old=old):
+                changed = env | dict(CAMPAIGN_COMMAND=old, CANDIDATE_ISOLATION_PIN=PIN)
+                self.refused_command(scope, changed, b"", launched=False)
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(output.read_bytes(), b"")
+
+    def test_prepare_refuses_checkout_output_and_cleans_up_on_key_failure(self):
+        scope, folder, output, env = self.command_fixture()
+        env["CAMPAIGN_COMMAND"] = PREPARE
+        wrong = Path.cwd() / "out"
+        wrong.touch()
+        self.refused_command(
+            scope, env | dict(GITHUB_OUTPUT=str(wrong)), BOOTSTRAP.encode(), launched=False
+        )
+        self.assertEqual(wrong.read_bytes(), b"")
+        env.pop("CANDIDATE_TRUST_PEM")
+        self.refused_command(scope, env, b"", launched=False)
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(output.read_bytes(), b"")
+
+    def test_prepare_rejects_replaced_step_output_before_disclosing_the_pin(self):
+        scope, folder, output, env = self.command_fixture()
+        env["CAMPAIGN_COMMAND"] = PREPARE
+        original = output.with_suffix(".original")
+
+        def replace_channel(*args, **kwargs):
+            output.rename(original)
+            output.touch()
+            return SimpleNamespace(stdout=BOOTSTRAP.encode())
+
+        self.refused_command(scope, env, b"", launched=True, side_effect=replace_channel)
+        self.assertEqual((original.read_bytes(), output.read_bytes()), (b"", b""))
+        self.assertEqual(list(folder.iterdir()), [])
+
+    def test_actual_command_boundary_and_key_removal(self):
+        scope, folder, output, base = self.command_fixture()
+        public = "A" * 43 + "="
         tests = (
+            (PREPARE, BOOTSTRAP, "CANDIDATE_TRUST_FILE", None),
             (
-                "scripts.ci_original_bootstrap prepare",
-                "original_bootstrap=pass\n",
-                "CANDIDATE_TRUST_FILE",
-                None,
-            ),
-            (
-                "scripts.ci_original_publish publish",
+                ISSUE,
                 "original_publish=pass\nproducer_public=" + public + "\n",
                 "CANDIDATE_JOURNAL_KEY_FILE",
                 "WRITE",
@@ -330,29 +461,22 @@ class CampaignWorkflowTests(unittest.TestCase):
             ),
             ("scripts.ci_primary_job publish", "primary_publish=pass\n", None, "WRITE"),
         )
-        inputs = (
-            "CANDIDATE_PUBLIC_TOKEN CANDIDATE_STORE_READ CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY "
-            "CANDIDATE_RECEIVER_PUBLIC CANDIDATE_PRODUCER_PUBLIC SOURCE_IMAGE_RECEIPT "
-            "CANDIDATE_PRIMARY_RELEASE CANDIDATE_ORIGIN_RELEASE CANDIDATE_JOURNAL_PUBLIC CANDIDATE_JOURNAL_RELEASE"
-        )
         for command, status, keyfile, role in tests:
-            env = dict.fromkeys(inputs.split(), "fixture")
-            env.update(
-                CAMPAIGN_COMMAND=command,
-                RUNNER_TEMP=str(temp),
-                PATH="fixture-tools",
-                PRIVATE_OTHER="unused",
-                CANDIDATE_TRUST_PEM="fixture-pem",
-                CANDIDATE_JOURNAL_SIGNER_PEM="fixture-pem",
-                GITHUB_OUTPUT=str(output),
-            )
+            env = base | dict(CAMPAIGN_COMMAND=command)
+            if command == ISSUE:
+                self.assertEqual(output.read_text(), f"isolation_pin={PIN}\n")
+                env["CANDIDATE_ISOLATION_PIN"] = output.read_text().splitlines()[0].split("=")[1]
 
             def run(args, *, env, stdout, stderr, check):
                 self.assertEqual(args[1:], ["-B", "-W", "error", "-m", *command.split()])
                 self.assertTrue(check)
                 self.assertEqual(stderr, scope["subprocess"].DEVNULL)
                 self.assertEqual(stdout, scope["subprocess"].PIPE)
-                self.assertEqual(env["GITHUB_OUTPUT"], os.devnull)
+                for name in scope["COMMAND_FILES"]:
+                    self.assertEqual(env[name], os.devnull)
+                self.assertEqual(
+                    env.get("CANDIDATE_ISOLATION_PIN"), PIN if command == ISSUE else None
+                )
                 self.assertNotIn("PRIVATE_OTHER", env)
                 self.assertFalse(any(k.endswith("_PEM") for k in env))
                 self.assertEqual(
@@ -369,11 +493,23 @@ class CampaignWorkflowTests(unittest.TestCase):
                 patch.dict(os.environ, env, clear=True),
                 patch.object(scope["subprocess"], "run", run),
                 redirect_stdout(io.StringIO()) as logged,
+                patch("builtins.print", wraps=print) as printed,
             ):
-                scope["invoke"]()
+                exec(self.wrapper, {})
                 self.assertEqual(list(folder.iterdir()), [])
-                self.assertEqual(set(logged.getvalue().splitlines()), set(status.splitlines()))
+                if command == PREPARE:
+                    self.assertEqual(
+                        printed.call_args_list[0], call("::add-mask::" + PIN, flush=True)
+                    )
+                    self.assertEqual(
+                        logged.getvalue(), f"::add-mask::{PIN}\noriginal_bootstrap=pass\n"
+                    )
+                else:
+                    self.assertNotIn(PIN, logged.getvalue())
+                    self.assertEqual(set(logged.getvalue().splitlines()), set(status.splitlines()))
             if keyfile:
+                self.refused_command(scope, env, b"", launched=True, side_effect=KeyboardInterrupt)
+                self.assertEqual(list(folder.iterdir()), [])
                 with (
                     patch.dict(os.environ, env, clear=True),
                     patch.object(scope["subprocess"], "run", side_effect=RuntimeError),
@@ -383,7 +519,7 @@ class CampaignWorkflowTests(unittest.TestCase):
                 self.assertEqual(list(folder.iterdir()), [])
         self.assertEqual(
             output.read_text().splitlines(),
-            ["producer_public=" + public, "receiver_public=" + public],
+            ["isolation_pin=" + PIN, "producer_public=" + public, "receiver_public=" + public],
         )
 
     def test_sql_stop_validates_original_owner_even_if_publish_never_started(self):

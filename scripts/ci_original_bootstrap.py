@@ -2,6 +2,8 @@
 
 Run `python -B -m scripts.ci_original_bootstrap prepare` after image receipt.
 Supply CANDIDATE_PUBLIC_TOKEN, CANDIDATE_TRUST_FILE and SOURCE_IMAGE_RECEIPT.
+Only use prepare-isolated over the private CI pipe. Its stdout includes the
+original M05 receipt pin required by publish_original for this proposal.
 In a separate publish or recovery step, prepend "$GITHUB_WORKSPACE/.runtime/bin"
 to PATH. A CLI process cannot export its PATH to the next step.
 
@@ -13,7 +15,7 @@ It reopens the durable witness, verifies ownership and checks actual absence.
 import os
 import subprocess
 import sys
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
 from mlsecops import bootstrap, controller_intake, key_files, storage, storage_pki
@@ -27,8 +29,11 @@ from mlsecops.contracts import (
     safe_child,
     write_json,
 )
+from mlsecops.security_events import hexadecimal
 from scripts import ci_campaign_guard as guard
 from scripts import ci_campaign_producer as producer
+from scripts import ci_intake_campaign as intake
+from scripts import ci_isolation_campaign as isolation
 from scripts import ci_producer_cluster as cluster_owner
 from scripts import ci_source_image_native as native
 from scripts import install_ci_tools
@@ -100,26 +105,45 @@ def _gate(root, state, gate, source, **inputs):
     return _report(state, gate, source)
 
 
-def _evaluate(root, state, workspace, source, progress):
-    inputs = safe_child(state, "evidence/ci-producer-inputs.json")
+@contextmanager
+def _controller_outputs(state):
+    path = safe_child(state, intake.OUTPUTS)
+    # Claim a private, single-link file before the controller opens it for append.
+    with key_files.opened(path, create=True) as stream:
+        original = os.fstat(stream.fileno())
+    before = dict(os.environ)
+    try:
+        os.environ["GITHUB_OUTPUT"] = str(path)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+    current = safe_child(state, intake.OUTPUTS).lstat()
+    key_files.validate(current)
+    _need(os.path.samestat(original, current))
+
+
+def _evaluate(root, state, workspace, source, progress, *, with_isolation=False):
+    inputs = safe_child(state, intake.INPUTS)
     write_json(inputs, dict(workspace=workspace))
     for gate in ("M01", "M02"):
         progress["stage"] = gate
         _gate(root, state, gate, source)
     progress["stage"] = "M21_start"
-    start = controller_intake.begin(root, state)
-    _need(start == digest(bounded_read(safe_child(state, controller_intake.START))))
-    write_json(inputs, dict(workspace=workspace, start=start))
-    progress["stage"] = "M07"
-    evaluated = _gate(
-        root,
-        state,
-        "M07",
-        source,
-        M21_START_SHA256=start,
-        M07_FRESH_WORKSPACE_ID=workspace,
-        R1_SCOPED_TRAINING="1",
-    )
+    with _controller_outputs(state) if with_isolation else nullcontext():
+        start = controller_intake.begin(root, state)
+        _need(start == digest(bounded_read(safe_child(state, controller_intake.START))))
+        write_json(inputs, dict(workspace=workspace, start=start))
+        progress["stage"] = "M07"
+        evaluated = _gate(
+            root,
+            state,
+            "M07",
+            source,
+            M21_START_SHA256=start,
+            M07_FRESH_WORKSPACE_ID=workspace,
+            R1_SCOPED_TRAINING="1",
+        )
     # M07 itself runs M03 and trains the scoped candidate. Reconcile the original
     # controller capture with the demo that release_native will actually consume.
     progress["stage"] = "subject_readback"
@@ -136,7 +160,7 @@ def _evaluate(root, state, workspace, source, progress):
     native.same(captured["subject"], refs)
 
 
-def _bootstrap(root, *, source_api, trust_key_path, image_receipt):
+def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolation):
     _need(os.environ.get("GITHUB_JOB") == "producer")
     _need(root == Path.cwd() == Path(os.environ["GITHUB_WORKSPACE"]) and root == root.resolve())
     image = native.receipt(image_receipt, os.environ)
@@ -192,7 +216,14 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt):
         native.same(marker, dict(workspace_id=workspace))
         native.same(ready, dict(status="ready", container_id=marker["container_id"]))
         write_json(safe_child(state, "evidence/storage-bootstrap.json"), ready)
-        _evaluate(root, state, workspace, source, progress)
+        _evaluate(root, state, workspace, source, progress, with_isolation=with_isolation)
+        prepared = dict(state=state, run_owner=owner, source=source)
+        if with_isolation:
+            progress["stage"] = "M21"
+            intake_pin = hexadecimal(intake.evaluate(root))
+            # M05 freezes the only proposal and needs the original running cluster.
+            progress["stage"] = "M05"
+            prepared["isolation_pin"] = hexadecimal(isolation.start(root, intake_pin=intake_pin))
         progress["stage"] = "cluster_cleanup"
         cluster_pending = False  # A failed deletion acknowledgement goes to owned recovery.
         cluster_owner.cleanup(state)
@@ -202,8 +233,14 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt):
         _need(sql.validate(state) == marker)
         with storage.connect(safe_child(state, "storage-clients/publisher")) as connection:
             _need(connection.execute("SELECT current_user").fetchone() == ("ml_publisher",))
-        producer.require_unproposed(state)
-        return dict(state=state, run_owner=owner, source=source)
+        if with_isolation:
+            progress["stage"] = "isolation_resume"
+            isolation.resume(
+                root, state, pin=prepared["isolation_pin"], run_owner=owner, source=source
+            )
+        else:
+            producer.require_unproposed(state)
+        return prepared
     except BaseException as primary:
         progress["cluster_cleanup_unconfirmed"] = progress["stage"] == "cluster_cleanup"
         if cluster_pending:
@@ -238,8 +275,9 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt):
         raise
 
 
-def prepare(root, *, source_api, trust_key_path, image_receipt):
-    """Return state, run_owner and source for publish_original in this same checkout."""
+def prepare(root, *, source_api, trust_key_path, image_receipt, with_isolation=False):
+    """Return publish_original bindings, including the required pin if M05 already ran."""
+    _need(type(with_isolation) is bool)
     # Close the isolation scope normally: the trusted caller retains the original
     # exception and cleanup notes, while inherited environment and fds stay private.
     with closing(ExitStack()) as scope:
@@ -249,6 +287,7 @@ def prepare(root, *, source_api, trust_key_path, image_receipt):
             source_api=source_api,
             trust_key_path=trust_key_path,
             image_receipt=image_receipt,
+            with_isolation=with_isolation,
         )
         tool_path = os.environ["PATH"]
     # publish_original rechecks cluster cleanup with kind in this same process.
@@ -258,17 +297,23 @@ def prepare(root, *, source_api, trust_key_path, image_receipt):
 
 def main(arguments=None):
     try:
-        _need((sys.argv[1:] if arguments is None else arguments) == ["prepare"])
-        prepare(
+        args = sys.argv[1:] if arguments is None else arguments
+        _need(args in (["prepare"], ["prepare-isolated"]))
+        isolated = args == ["prepare-isolated"]
+        prepared = prepare(
             Path.cwd(),
             source_api=PublicClient(os.environ.pop("CANDIDATE_PUBLIC_TOKEN")),
             trust_key_path=os.environ.pop("CANDIDATE_TRUST_FILE"),
             image_receipt=decode(os.environ.pop("SOURCE_IMAGE_RECEIPT").encode(), limit=4096),
+            with_isolation=isolated,
         )
+        message = "original_bootstrap=pass"
+        if isolated:
+            message += "\nisolation_pin=" + hexadecimal(prepared["isolation_pin"])
     except (Exception, KeyboardInterrupt, SystemExit):
         print("original_bootstrap=refused")
         return 1
-    print("original_bootstrap=pass")
+    print(message)
     return 0
 
 

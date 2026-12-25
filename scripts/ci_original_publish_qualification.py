@@ -16,11 +16,15 @@ from mlsecops import signing
 from mlsecops.contracts import Rejected, canonical, digest, write_json
 from scripts import ci_campaign_control_qualification as control
 from scripts import ci_campaign_journal_qualification as journal
+from scripts import ci_campaign_producer as producer
+from scripts import ci_intake_campaign as intake
+from scripts import ci_isolation_campaign as isolation
 from scripts import ci_operator_tip as operator_tip
 from scripts import ci_origin_backup as origin_backup
 from scripts import ci_origin_backup_qualification as origins
 from scripts import ci_original_publish as cli
 from scripts import ci_private_assets_qualification as working
+from scripts import m18_intake_retention_qualification as fixtures
 
 ORIGIN = journal.PIN | {"release_id": 701, "name": "ci-origin-31-2"}
 
@@ -103,7 +107,7 @@ class PublisherTests(unittest.TestCase):
         marker = self.marker = dict(
             workspace_id=fx.origin["workspace_id"], container_id=fx.origin["container_id"]
         )
-        current = dict(
+        current = self.current = dict(
             workspace=marker["workspace_id"],
             container=marker["container_id"],
             revision=fx.source["source_revision"],
@@ -240,19 +244,359 @@ class PublisherTests(unittest.TestCase):
         )
         return cli.publish(self.root, **(args | changes))
 
-    def invoke(self):
+    def invoke(self, action="publish"):
         with (
             patch.object(cli, "PrivateClient", return_value=self.api) as writer,
             patch.object(cli, "PublicClient", return_value=self.public_api) as public,
             redirect_stdout(io.StringIO()) as out,
             redirect_stderr(io.StringIO()) as err,
         ):
-            code = cli.main(["publish"])
+            code = cli.main([action])
         public.assert_called_once_with("public-test")
         writer.assert_called_once_with("private-test", write=True)
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(os.environ["PATH"], os.defpath)
         return code, out.getvalue().splitlines()
+
+    def test_explicit_pin_never_falls_back_to_ordinary_preparation(self):
+        with (
+            patch.object(cli.journal, "publisher") as writer,
+            patch.object(isolation, "resume") as resume,
+        ):
+            for value in (
+                None,
+                False,
+                1,
+                b"a" * 64,
+                "",
+                "a" * 63,
+                "a" * 65,
+                "A" * 64,
+                "g" * 64,
+                "a" * 64 + "\n",
+            ):
+                with self.subTest(value=value), self.assertRaises(Rejected):
+                    self.publish(isolation_pin=value)
+            resume.assert_not_called()
+            writer.assert_not_called()
+        self.prepare.assert_not_called()
+        self.stop.assert_not_called()
+        self.cluster.assert_not_called()
+
+    def test_cli_refuses_implicit_missing_or_invalid_pin_and_extra_arguments(self):
+        for args, changes in (
+            (["publish"], dict(CANDIDATE_ISOLATION_PIN="a" * 64)),
+            (["publish"], dict(CANDIDATE_ISOLATION_PIN="")),
+            (["publish-isolated"], {}),
+            (["publish-isolated"], dict(M05_ORIGINAL_RECEIPT="a" * 64)),
+            (["publish-isolated"], dict(CANDIDATE_ISOLATION_PIN="")),
+            (["publish-isolated"], dict(CANDIDATE_ISOLATION_PIN="A" * 64)),
+            (["publish-isolated", "a" * 64], dict(CANDIDATE_ISOLATION_PIN="a" * 64)),
+        ):
+            with (
+                self.subTest(args=args, changes=changes),
+                patch.dict(os.environ, changes),
+                patch.object(cli, "publish") as publish,
+                patch.object(cli, "PrivateClient") as writer,
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(cli.main(args), 1)
+                self.assertEqual(
+                    (out.getvalue(), err.getvalue()), ("original_publish=refused\n", "")
+                )
+                publish.assert_not_called()
+                writer.assert_not_called()
+
+    def isolation(self):
+        """Real controller records and receipt readers, synthetic freeze and packet export."""
+        state, owner = self.state, self.fx.owner
+        expected, freeze = owner["expected"], owner["freeze"]
+        policy = {"environment": "local-cpu"}
+        write_json(self.root / "policies/local-cpu.json", policy)
+        values = dict(
+            **expected,
+            worker_image=expected["image_id"],
+            dataset_reference=digest(b"dataset"),
+            model=expected["model_sha256"],
+            policy=digest(canonical(policy)),
+            trust=digest(b"trust"),
+            data_lock=digest(b"lock"),
+        )
+        metadata = dict(
+            **self.fx.source, model_digest=values["model"], policy_digest=values["policy"]
+        )
+        candidate = expected["candidate_reference"]
+        fixture = fixtures.IntakeArchives()
+        fixture.root, fixture.state = Path(__file__).resolve().parents[1], state
+        fixture.owner, fixture.values = owner, values
+        fixture.demo = dict(
+            candidate=dict(candidate_reference=candidate, metadata=metadata),
+            dataset=dict(dataset_reference=values["dataset_reference"]),
+            evaluation_reference=expected["evaluation_reference"],
+            evaluation=dict(candidate_reference=candidate, holdout_access=dict(slot=1)),
+        )
+        freeze[intake.DEMO] = fixture.put(intake.DEMO, fixture.demo)
+        self.current["keys"] = fixture.put("trusted-keys.json", dict(fixture=True))
+        freeze["trusted-keys.json"] = self.current["keys"]
+        freeze["storage-trust.json"] = fixture.put("storage-trust.json", dict(fixture="trust"))
+        freeze[isolation.PROPOSAL] = fixture.put(isolation.PROPOSAL, dict(campaign_id="e" * 32))
+        owner["freeze_pin"] = fixture.put(
+            producer.transfer.RECEIPT, dict(schema_version=1, freeze=freeze, **self.fx.source)
+        )
+        fixture.fx = SimpleNamespace(freeze=freeze)
+
+        def put(name, packet):
+            if name == intake.source.START:
+                packet["owner"] = self.current.copy()
+            return producer.put(state, name, packet)
+
+        with patch.object(fixture, "put", side_effect=put):
+            fixture.build()
+        put(intake.INPUTS, dict(start=fixture.pins["start"], workspace=self.current["workspace"]))
+        reports = {g: put(f"evidence/{g}.json", dict(gate=g)) for g in ("M01", "M04", "M20")}
+        self.intake = dict(
+            schema_version=1,
+            run_owner=self.fx.run,
+            source_revision=expected["source_revision"],
+            demo=freeze[intake.DEMO],
+            pins=fixture.pins,
+            controller_reports={g: reports[g] for g in intake.AUTHORITY_FIELDS},
+            release_ready=False,
+        )
+        reports["M05"] = put(
+            isolation.REPORT,
+            dict(
+                gate="M05",
+                profile="local-cpu",
+                status="pass",
+                exit_code=0,
+                source_dirty=False,
+                source_revision=expected["source_revision"],
+                policy_digest=values["policy"],
+                input_digests=dict(**values, proposal_packet=freeze[isolation.PROPOSAL]),
+                cases=[dict(id="synthetic", status="pass", expected=True, actual=True)],
+            ),
+        )
+        upstream = {g: put(f"evidence/{g}.json", dict(gate=g)) for g in ("M03", "M07")}
+        self.fx.reports.update(upstream)
+        self.receipt = dict(
+            schema_version=1,
+            owner=owner,
+            intake_pin=put(intake.RECEIPT, self.intake),
+            reports=reports,
+            upstream=upstream,
+            release_ready=False,
+        )
+        (state / producer.CLAIM).mkdir()
+        self.enterContext(patch.object(producer, "_sole_proposal"))
+        self.enterContext(patch.object(producer, "hosted"))
+        self.enterContext(patch.object(producer, "source", return_value=self.fx.source))
+        self.enterContext(patch.object(producer, "_check_packets"))
+        self.enterContext(
+            patch.object(
+                producer, "_pack", side_effect=lambda r, s, o, k: self.prepared(r, s, key=k)
+            )
+        )
+        self.isolated = self.enterContext(
+            patch.object(producer, "prepare_from_isolation", wraps=producer.prepare_from_isolation)
+        )
+        self.addCleanup(self.prepare.assert_not_called)
+        return put(isolation.RECEIPT, self.receipt)
+
+    def refuse_before_store(self, pin):
+        with (
+            patch.object(cli.journal, "publisher") as writer,
+            patch.object(self.api, "backend") as store,
+            self.assertRaises(Rejected),
+        ):
+            self.publish(isolation_pin=pin)
+        store.assert_not_called()
+        writer.assert_not_called()
+        self.assertFalse((self.state / "ci-original-publish-claim").exists())
+        self.isolated.assert_not_called()
+        self.stop.assert_not_called()
+        self.cluster.assert_not_called()
+
+    def test_foreign_or_modified_m05_cannot_open_even_the_private_journal(self):
+        pin = self.isolation()
+        self.refuse_before_store("0" * 64)
+        owner = self.fx.owner
+        with patch.object(isolation, "resume", return_value=owner | dict(freeze_pin="0" * 64)):
+            self.refuse_before_store(pin)
+        with patch.object(self.fresh, "side_effect", Rejected("expired freeze")):
+            self.refuse_before_store(pin)
+        for changes in (
+            dict(owner=owner | dict(run_owner=self.fx.run | dict(run_attempt=1))),
+            dict(owner=owner | dict(run_owner=self.fx.run | dict(producer_job="consumer"))),
+            dict(owner=owner | dict(expected=owner["expected"] | dict(source_revision="a" * 40))),
+            dict(intake_pin="e" * 64),
+            dict(release_ready=True),
+            dict(reports=self.receipt["reports"] | dict(M05="f" * 64)),
+        ):
+            with self.subTest(field=next(iter(changes))):
+                updated = producer.put(self.state, isolation.RECEIPT, self.receipt | changes)
+                self.refuse_before_store(updated)
+        self.refuse_before_store(pin)
+
+    def test_pinned_m21_must_match_attempt_revision_freeze_and_controller(self):
+        self.isolation()
+        for changes in (
+            dict(schema_version=True),
+            dict(pins=None),
+            dict(run_owner=self.fx.run | dict(run_id=32)),
+            dict(source_revision="c" * 40),
+            dict(demo="d" * 64),
+            dict(controller_reports=self.intake["controller_reports"] | dict(M20="0" * 64)),
+            dict(release_ready=True),
+            *(
+                dict(pins=self.intake["pins"] | {k: "0" * 64})
+                for k in ("start", "capture", "report")
+            ),
+        ):
+            with self.subTest(field=next(iter(changes))):
+                intake_pin = producer.put(self.state, intake.RECEIPT, self.intake | changes)
+                receipt = self.receipt | dict(intake_pin=intake_pin)
+                self.refuse_before_store(producer.put(self.state, isolation.RECEIPT, receipt))
+
+    def test_live_file_substitution_even_with_unchanged_subject_is_refused(self):
+        pin = self.isolation()
+        for name in (
+            isolation.RECEIPT,
+            isolation.REPORT,
+            intake.RECEIPT,
+            intake.REPORT,
+            intake.source.START,
+            intake.source.CAPTURE,
+            intake.DEMO,
+            producer.transfer.RECEIPT,
+            isolation.PROPOSAL,
+            "trusted-keys.json",
+            "storage-trust.json",
+            "evidence/M04.json",
+            "evidence/M07.json",
+        ):
+            path = self.state / name
+            raw = path.read_bytes()
+            with self.subTest(name=name):
+                try:
+                    path.write_bytes(raw + b" ")
+                    self.refuse_before_store(pin)
+                finally:
+                    path.write_bytes(raw)
+
+    def test_isolation_requires_full_prepared_state_after_resume(self):
+        pin = self.isolation()
+        resume = isolation.resume
+
+        def changed(*args, **kwargs):
+            owner = resume(*args, **kwargs)
+            write_json(
+                self.witness_path, self.witness | dict(cleanup=dict(sql=True, cluster=False))
+            )
+            return owner
+
+        with patch.object(isolation, "resume", side_effect=changed) as check:
+            self.refuse_before_store(pin)
+        check.assert_called_once_with(
+            self.root, self.state, pin=pin, run_owner=self.fx.run, source=self.fx.source
+        )
+
+    def test_prepared_readback_cannot_switch_to_an_unpinned_capture(self):
+        pin = self.isolation()
+        path = self.state / intake.source.CAPTURE
+
+        def replace_capture(state):
+            path.write_bytes(path.read_bytes() + b" ")
+            return self.marker
+
+        self.validate.side_effect = replace_capture
+        self.refuse_before_store(pin)
+
+    def test_journal_preflight_cannot_substitute_the_controller_before_export(self):
+        pin = self.isolation()
+        open_journal = cli.journal.publisher
+
+        path = self.state / intake.source.CAPTURE
+        original = path.read_bytes()
+
+        def replace_capture(*args, **kwargs):
+            append = open_journal(*args, **kwargs)
+            path.write_bytes(path.read_bytes() + b" ")
+            return append
+
+        with patch.object(cli.journal, "publisher", replace_capture), self.assertRaises(Rejected):
+            self.publish(isolation_pin=pin)
+        self.isolated.assert_not_called()
+        self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
+        self.cluster.assert_called_once_with(self.state)
+        self.stop.assert_called_once_with(self.state)
+        path.write_bytes(original)
+        with self.assertRaises(FileExistsError):
+            self.publish(isolation_pin=pin)
+        self.stop.assert_called_once()
+
+    def test_spent_isolation_without_a_publisher_claim_refuses_before_store(self):
+        pin = self.isolation()
+        (self.state / producer.ISOLATION_CLAIM).mkdir()
+        self.refuse_before_store(pin)
+
+    def test_isolation_shutdown_failure_consumes_claim_without_handoff(self):
+        pin = self.isolation()
+        self.stop.side_effect = Rejected("shutdown")
+        with self.assertRaisesRegex(Rejected, "shutdown") as caught:
+            self.publish(isolation_pin=pin)
+        self.assertEqual(caught.exception.__notes__, ["producer_sql_cleanup_unconfirmed"])
+        self.assertEqual(self.cluster.call_count, 2)
+        self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
+        with self.assertRaises(Rejected):
+            self.publish(isolation_pin=pin)
+        self.isolated.assert_called_once()
+        self.assertEqual(self.stop.call_count, 2)
+
+    def test_refused_export_does_not_retry_or_disclose_the_pin(self):
+        pin = self.isolation()
+        os.environ["CANDIDATE_ISOLATION_PIN"] = pin
+        with patch.object(isolation, "resume", side_effect=[self.fx.owner, Rejected(pin)]):
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        self.isolated.assert_called_once_with(
+            self.root, self.state, key=control.KEY, isolation_pin=pin
+        )
+        self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
+        self.stop.assert_called_once_with(self.state)
+        self.copy.assert_not_called()
+
+    def test_isolated_cli_consumes_external_pin_once_and_closes_journal(self):
+        pin = self.isolation()
+        os.environ["CANDIDATE_ISOLATION_PIN"] = pin
+        private = cli.private_process
+
+        def enter():
+            self.assertNotIn("CANDIDATE_ISOLATION_PIN", os.environ)
+            return private()
+
+        with patch.object(cli, "private_process", side_effect=enter):
+            code, lines = self.invoke("publish-isolated")
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], "original_publish=pass")
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn(pin, "".join(lines))
+        self.assertNotIn("CANDIDATE_ISOLATION_PIN", os.environ)
+        self.assertEqual(len(self.api.journal.uploads), 8)
+        self.assertEqual(len(self.copies), 5)
+        self.put_witness.assert_called_once()
+        self.isolated.assert_called_once_with(
+            self.root, self.state, key=control.KEY, isolation_pin=pin
+        )
+        self.stop.assert_called_once_with(self.state)
+        self.assertEqual(self.offline.call_count, 2)
+        with self.assertRaises(Rejected):
+            self.publish()
+        with self.assertRaises(Rejected):
+            self.publish(isolation_pin=pin)
+        self.cluster.assert_called_once_with(self.state)
+        self.stop.assert_called_once()
+        self.isolated.assert_called_once()
 
     def test_cli_real_five_assets_eight_checkpoints_and_closed_readback(self):
         with patch.object(cli.journal, "recover", wraps=cli.journal.recover) as recovered:
