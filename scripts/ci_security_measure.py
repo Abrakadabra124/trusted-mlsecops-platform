@@ -1,7 +1,7 @@
 """Collect the original M23 stages after the coordinator's serving handoff."""
 
 import os
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from pathlib import Path
 from time import monotonic_ns
@@ -117,9 +117,13 @@ def measure(root, *, owner):
             # The existing reader also reopens the raw stage files and checks ordering.
             delivery.chain(root, state, os.environ, count)
 
+        # Keep native source dependencies out of pre-proposal controller imports.
+        from mlsecops.security_gate_sources import parallel_observers
+
         for count, stage in enumerate(delivery.STAGES, 1):
             mark(stage)
-            result = delivery.capture(root, state, stage, os.environ)
+            with parallel_observers() if stage == "sources" else nullcontext():
+                result = delivery.capture(root, state, stage, os.environ)
             require_fields(result, ("sha256", "delivery"))
             for name, field in ((stage, "sha256"), (stage + "_delivery", "delivery")):
                 pins[name] = delivery.schema.hexadecimal(result[field])

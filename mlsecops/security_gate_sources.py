@@ -1,6 +1,13 @@
 """Retain the owners' hosted source campaigns and replay their signed records offline."""
 
+import os
+import re
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
+from itertools import batched
+from multiprocessing import get_context
 from pathlib import Path
 
 from mlsecops import security_events as events
@@ -24,6 +31,7 @@ from scripts import security_event_sequence_native as sequence
 from scripts import security_identity_events_native as identity_native
 from scripts import security_source_campaign as intake_native
 from scripts import security_trust_service_native as trust_native
+from scripts.kube_trust_native import hosted
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 4 * 1024 * 1024
@@ -62,15 +70,83 @@ def _trust_files(state):
     return set(safe_child(state, "evidence").glob("trust-service-*.primary.json"))
 
 
+_PARALLEL = ContextVar("m23_parallel_sources", default=False)
+_OBSERVERS = dict(
+    intake=intake_native, identity=identity_native, trust=trust_native, sequence=sequence
+)
+
+
+@contextmanager
+def parallel_observers():
+    """Scope concurrency to one existing capture. Nothing can skip verification."""
+    token = _PARALLEL.set(True)
+    try:
+        yield
+    finally:
+        _PARALLEL.reset(token)
+
+
+def _observation(role):
+    # A worker is trusted repository code. No external input is deserialized as a task.
+    try:
+        # Spawn starts a fresh interpreter outside the controller's Python redirections.
+        with (
+            open(os.devnull, "w", encoding="utf-8") as sink,
+            redirect_stdout(sink),
+            redirect_stderr(sink),
+        ):
+            return canonical(_OBSERVERS[role].qualify())
+    except Exception:
+        raise Rejected("M23_observer_failed") from None
+
+
+def _capacity():
+    # One logical CPU and one GiB of available memory per concurrent observer.
+    info = Path("/proc/meminfo").read_text(encoding="ascii")
+    available = re.findall(r"^MemAvailable:\s+(\d+) kB$", info, re.MULTILINE)
+    _require(len(available) == 1)
+    count = min(len(_OBSERVERS), len(os.sched_getaffinity(0)), int(available[0]) // 1024**2)
+    _require(count > 0)
+    return count
+
+
+def _collect():
+    from scripts.ci_campaign_guard import isolated_environment
+
+    hosted()
+    # Separate interpreters keep fixture patches, signals and temporary data private.
+    # A dedicated worker per role prevents reuse even when a campaign exits early.
+    reports = {}
+    with isolated_environment():
+        for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+            os.environ[key] = "1"
+        for batch in batched(_OBSERVERS, _capacity()):
+            with ExitStack() as stack:
+                jobs = {}
+                for role in batch:
+                    worker = stack.enter_context(
+                        ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+                    )
+                    jobs[role] = worker.submit(_observation, role)
+                # Join every submitted observer on success or failure. No retries.
+                reports.update({role: decode(job.result()) for role, job in jobs.items()})
+    return reports
+
+
 def capture(root, state):
     """The gate owner must persist and pin this manifest at the end of the stage."""
     root, state = _paths(root, state)
     _require(root == CHECKOUT)
     source, _ = _source(root)
     cases = []
+    parallel = _PARALLEL.get()
+    if parallel:
+        before = _trust_files(state)
+        results = _collect()
+        _require(type(results) is dict and set(results) == set(_OBSERVERS))
 
     def run(name, native, *fields):
-        report = native.qualify()
+        report = results[name] if parallel else native.qualify()
         _require(
             type(report) is dict
             and report.get("status") == "pass"
@@ -85,7 +161,8 @@ def capture(root, state):
     pair = ("primary_sha256", "binding_sha256")
     manifest["intake"] = run("intake", intake_native, *pair, "primary_file_sha256")
     manifest["identity"] = run("identity", identity_native, *pair)
-    before = _trust_files(state)
+    if not parallel:
+        before = _trust_files(state)
     manifest["trust"] = run("trust", trust_native, *pair)
     added = _trust_files(state) - before
     _require(len(added) == 1)

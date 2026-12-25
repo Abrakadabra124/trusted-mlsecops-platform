@@ -122,6 +122,7 @@ class GateSources(unittest.TestCase):
             )
 
         cls.calls = []
+        cls.fixture_observers = {}
 
         def retain(name, fn):
             def run():
@@ -159,6 +160,7 @@ class GateSources(unittest.TestCase):
                 ),
             ),
         ):
+            cls.fixture_observers[name] = fn
             stack.enter_context(patch.object(module, "qualify", side_effect=retain(name, fn)))
         cls.manifest = gate.capture(cls.root, cls.state)
         cls.capture_order = tuple(cls.calls)
@@ -360,6 +362,46 @@ class GateSources(unittest.TestCase):
             mutate(self.pins)
             with self.assertRaises(Rejected):
                 self.replay()
+
+    def collect_out_of_order(self):
+        # Only the sequential qualify mocks append to calls, so a retry stays visible.
+        reports = {name: self.fixture_observers[name]() for name in reversed(self.capture_order)}
+        for path in (self.state / "evidence").glob("trust-service-*.json"):
+            if path.relative_to(self.state).as_posix() not in self.golden:
+                self.addCleanup(path.unlink)
+        return reports
+
+    def test_parallel_capture_rejects_failed_observer_without_sequential_retry(self):
+        def collect():
+            reports = self.collect_out_of_order()
+            reports["sequence"]["status"] = "fail"
+            return reports
+
+        calls = self.calls.copy()
+        with (
+            patch.object(gate, "_collect", side_effect=collect) as collector,
+            gate.parallel_observers(),
+            self.assertRaises(Rejected),
+        ):
+            gate.capture(self.root, self.state)
+        collector.assert_called_once_with()
+        self.assertEqual(self.calls, calls)
+
+    def test_parallel_capture_replays_out_of_order_results(self):
+        calls = self.calls.copy()
+        with (
+            patch.object(gate, "_collect", side_effect=self.collect_out_of_order) as collector,
+            patch.object(gate, "replay", wraps=gate.replay) as replay,
+            gate.parallel_observers(),
+        ):
+            manifest = gate.capture(self.root, self.state)
+        collector.assert_called_once_with()
+        self.assertEqual(self.calls, calls)
+        replay.assert_called_once_with(self.root, self.state, manifest)
+        run_id = manifest["trust"]["run_id"]
+        self.assertNotEqual(run_id, self.pins["trust"]["run_id"])
+        self.pins["trust"]["run_id"] = run_id
+        self.assertEqual(manifest, self.pins)
 
     def test_capture_rejects_summary_status_and_nonunique_trust_pair(self):
         with (

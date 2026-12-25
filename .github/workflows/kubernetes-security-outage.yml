@@ -2,7 +2,7 @@ name: M23 security event acceptance
 on:
   push:
     branches: [codex/cp4-m23-security-events-20261107, qualify/r1-m23-preregister]
-    paths: ['mlsecops/acceptance.py', 'mlsecops/cluster.py', 'scripts/cluster_command_qualification.py', 'mlsecops/security_gate*.py', 'scripts/security_gate*.py', 'scripts/m18_security*.py', 'scripts/serving_workflow_qualification.py', 'scripts/security_event_sequence_native.py', 'scripts/security_identity_events_native.py', 'scripts/security_source_campaign.py', 'scripts/security_trust_service_native.py', 'mlsecops/security_outage*.py', 'mlsecops/security_*evidence.py', 'mlsecops/security_inventory_events.py', 'scripts/security_inventory*.py', 'scripts/security_source_capture.py', 'scripts/kube_security*.py', 'scripts/security_audit_boundary*.py', 'scripts/kube_candidate_native.py', 'scripts/kube_serving_native.py', 'scripts/kube_privacy_bundle.py', '.github/workflows/kubernetes-security-outage.yml', 'Dockerfile', 'pyproject.toml', 'uv.lock']
+    paths: ['mlsecops/acceptance.py', 'mlsecops/cluster.py', 'scripts/cluster_command_qualification.py', 'mlsecops/security_gate*.py', 'scripts/security_gate*.py', 'scripts/ci_source_pool_qualification.py', 'scripts/m18_security*.py', 'scripts/serving_workflow_qualification.py', 'scripts/security_event_sequence_native.py', 'scripts/security_identity_events_native.py', 'scripts/security_source_campaign.py', 'scripts/security_trust_service_native.py', 'mlsecops/security_outage*.py', 'mlsecops/security_*evidence.py', 'mlsecops/security_inventory_events.py', 'scripts/security_inventory*.py', 'scripts/security_source_capture.py', 'scripts/kube_security*.py', 'scripts/security_audit_boundary*.py', 'scripts/kube_candidate_native.py', 'scripts/kube_serving_native.py', 'scripts/kube_privacy_bundle.py', '.github/workflows/kubernetes-security-outage.yml', 'Dockerfile', 'pyproject.toml', 'uv.lock']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.m18_security_retention_qualification scripts.m18_security_driver_qualification scripts.serving_workflow_qualification
       - name: Require per-module coverage for the M23 acceptance path
         run: |
-          uv run --locked coverage run --branch --data-file="$RUNNER_TEMP/m23.coverage" --source=mlsecops.security_gate,mlsecops.security_gate_sources,mlsecops.security_gate_candidate -m unittest scripts.security_gate_qualification scripts.security_gate_sources_qualification scripts.security_gate_candidate_qualification scripts.security_gate_dispatch_qualification
+          uv run --locked coverage run --branch --data-file="$RUNNER_TEMP/m23.coverage" --source=mlsecops.security_gate,mlsecops.security_gate_sources,mlsecops.security_gate_candidate -m unittest scripts.security_gate_qualification scripts.security_gate_sources_qualification scripts.ci_source_pool_qualification scripts.security_gate_candidate_qualification scripts.security_gate_dispatch_qualification
           uv run --locked coverage json --data-file="$RUNNER_TEMP/m23.coverage" -o "$RUNNER_TEMP/m23-coverage.json"
           uv run --locked python - <<'PY'
           import json, os

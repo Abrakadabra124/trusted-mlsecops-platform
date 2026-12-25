@@ -9,6 +9,9 @@ on:
       - 'scripts/ci_inventory_*.py'
       - 'scripts/ci_statistical_*.py'
       - 'scripts/ci_security_*.py'
+      - 'scripts/ci_source_pool_qualification.py'
+      - 'scripts/security_gate_sources_qualification.py'
+      - 'mlsecops/security_gate_sources.py'
       - 'scripts/controller_serving_handoff.py'
       - 'scripts/ci_handoff_hooks_qualification.py'
       - 'scripts/ci_host_snapshot_qualification.py'
@@ -130,6 +133,23 @@ jobs:
                   print(name, covered, stats[covered], "/", stats[total])
                   if stats[total] <= 0 or stats[covered] * 100 < stats[total] * 95:
                       raise SystemExit("Isolation coverage below policy")
+          PY
+      - name: Check isolated M23 observers on synthetic inputs
+        run: |
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/sources.coverage" --source=mlsecops.security_gate_sources -m unittest scripts.security_gate_sources_qualification scripts.ci_source_pool_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/sources.coverage" -o "$RUNNER_TEMP/sources.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "sources.json").read_bytes())["files"]
+          if set(files) != {"mlsecops/security_gate_sources.py"}:
+              raise SystemExit("Unexpected M23 observer inventory")
+          for name, result in files.items():
+              stats = result["summary"]
+              for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(name, covered, stats[covered], "/", stats[total])
+                  if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
+                      raise SystemExit("M23 observer coverage below policy")
           PY
       - name: Recheck M06 M08 M09 M10 M19 M23 and interrupted tracking startup with synthetic inputs
         run: |
