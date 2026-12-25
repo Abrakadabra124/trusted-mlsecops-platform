@@ -5,9 +5,9 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from mlsecops.contracts import Rejected, canonical, digest
 from scripts import image_node_kubectl_inventory as inv
@@ -107,6 +107,62 @@ class KubectlTests(unittest.TestCase):
         del results["k8s.io/api"]
         with self.assertRaises(Rejected):
             scan.compare_previous(results)
+
+    def test_control_parse_failure_only_reports_exit_code_and_stdout_size(self):
+        for code, data in (
+            (1, b""),
+            (2, b'{"private-marker":"truncated'),
+            (2, b'{"private-marker":1,"private-marker":2}'),
+        ):
+            with (
+                self.subTest(code=code, size=len(data)),
+                redirect_stdout(io.StringIO()) as output,
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                report = dict(status="inconclusive", release_ready=False)
+                with (
+                    patch.object(scan, "command"),
+                    patch.object(inv, "download"),
+                    patch.object(inv, "check_sbom"),
+                    patch.object(scan, "check_db"),
+                    patch.object(
+                        scan.audit, "file_hash", side_effect=[digest(b"{}"), scan.DB_ARCHIVE_SHA]
+                    ),
+                    patch.object(
+                        scan,
+                        "scanner",
+                        side_effect=[(0, "sbom"), (0, "db"), (code, "private-path")],
+                    ),
+                    patch.object(scan, "bounded_read", side_effect=[b"{}", data]),
+                    patch.object(scan, "go_detection_control") as validate,
+                    self.assertRaisesRegex(Rejected, "^invalid_json$") as error,
+                ):
+                    scan.qualify(MagicMock(), None, self.versions, report)
+                validate.assert_not_called()
+                self.assertEqual(report["stage"], "control-module")
+                self.assertEqual(report["controls"], {})
+                self.assertEqual(
+                    report["control_parse_error"],
+                    {"scanner_exit_code": code, "stdout_bytes": len(data)},
+                )
+                report["reason"] = str(error.exception)
+                inv.emit(report)
+                self.assertNotIn("private", output.getvalue())
+                self.assertEqual(errors.getvalue(), "")
+
+    def test_control_diagnostic_is_limited_to_decode_failures(self):
+        report = {}
+        with patch.object(scan, "bounded_read", return_value=b'{"matches":[]}') as read:
+            result = scan.raw_report("control", control_report=report, exit_code=2)
+            read.assert_called_once_with("control", scan.audit.LIMIT)
+        self.assertEqual(result, {"matches": []})
+        self.assertEqual(report, {})
+        with (
+            patch.object(scan, "bounded_read", side_effect=Rejected("artifact_too_large")),
+            self.assertRaisesRegex(Rejected, "artifact_too_large"),
+        ):
+            scan.raw_report("control", control_report=report, exit_code=1)
+        self.assertEqual(report, {})
 
     def test_before_scanning_wrong_elf_or_db_aborts(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

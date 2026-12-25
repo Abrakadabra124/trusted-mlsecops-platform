@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import UTC, datetime
 
-from mlsecops.contracts import bounded_read, canonical, decode, digest
+from mlsecops.contracts import Rejected, bounded_read, canonical, decode, digest
 from mlsecops.inventory import command
 from scripts import image_audit as audit
 from scripts import image_go_supplemental_contract as single
@@ -59,8 +59,17 @@ def scanner(run, label, image, args, mounts):
         confirm_absent(run / (label + ".cid"))
 
 
-def raw_report(path):
-    return decode(bounded_read(path, audit.LIMIT), audit.LIMIT)
+def raw_report(path, *, control_report=None, exit_code=None):
+    content = bounded_read(path, audit.LIMIT)
+    try:
+        return decode(content, audit.LIMIT)
+    except Rejected:
+        if control_report is not None:
+            control_report["control_parse_error"] = {
+                "scanner_exit_code": exit_code if type(exit_code) is int else None,
+                "stdout_bytes": len(content),
+            }
+        raise
 
 
 def assess_original(raw, code, by_id, expected_database=DATABASE):
@@ -131,7 +140,7 @@ def qualify(run, root, versions, report):
         code, path = scanner(
             run, label, audit.GRYPE_IMAGE, [purl, "--fail-on", "high", "-o", "json"], mounts
         )
-        raw = raw_report(path)
+        raw = raw_report(path, control_report=report, exit_code=code)
         go_detection_control(raw, code, kind)
         inv.need(
             raw["source"] == {"type": "purl", "target": purl}

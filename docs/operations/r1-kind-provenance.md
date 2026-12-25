@@ -144,45 +144,118 @@ Select-String -Path scripts/image_node_kubectl_inventory.py -Pattern '^(BINARY|C
 в [парном сравнении](../../scripts/image_node_patches.py) показывает только
 границы изменений.
 
-## Какие материалы нужны для runc и kubeadm
+## Сверка runc и kubeadm по двум заданиям
 
-Для `/usr/local/sbin/runc` (25 строк) и `/usr/bin/kubeadm` (96 строк)
-в Git нет байтов штатных исполняемых файлов, их отдельных SHA-256
-и полных метаданных сборки Go, связанных с `CONFIG` из таблицы.
+В [задании 159924237811, запуск 51732398576](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/51732398576/job/159924237811)
+на `d29cb48ee8a75da6d18cc68e848a9b33beec2017` прошёл шаг
+`Read runc and kubeadm build metadata from the cached stock image`.
+**Задание в целом не прошло.** Проверка kubectl остановилась на
+`control-module` с ошибкой `invalid_json`. [Условие запуска шага](../../.github/workflows/kind-kubectl-inventory.yml)
+позволяет собрать диагностику после такого отказа. Её результат
+`inconclusive`, `diagnostic_only=true`, `release_ready=false`.
 
-- [Проверка runc](../../scripts/image_node_runc.py) сверяет подпись,
-  `BINARY` и `REVISION` у замены v1.4.4. Для исходного пути
-  `compare_inventory` проверяет в наблюдении основной модуль v1.4.3
-  и `stdlib` go1.26.7. Хеш `unchanged_other_sha256` исключает этот путь.
-  В синтетической описи из 25 строк изменили версии 23 тестовых
-  зависимостей. При тех же версиях основного модуля и стандартной
-  библиотеки функция вернула прежнюю сводку.
-  Проверка хеша всего наблюдения выполняется отдельно.
-- Для kubeadm [архив кандидата](../../scripts/image_node_candidate.py)
-  относится к v1.36.8. В [установщике](../../scripts/install_ci_tools.py)
-  для v1.36.4 закреплён только клиент kubectl. Переносить его хеш
-  или опись модулей на kubeadm нельзя.
+[Сборщик](../../scripts/image_node_go_evidence.py) прочитал оба файла
+из слоёв `stock.tar` для закреплённого образа `linux/amd64` без их запуска.
+Сверены индекс, манифест, `CONFIG` и упорядоченные `LAYERS`.
+В журнале этого шага возьмите объект JSON непосредственно перед строкой
+`kind_go_evidence_sha256=`, без префиксов журнала и самой строки.
+SHA-256 канонического объекта
+`dedc5f5d691199944f7da57d5645896650137250707fe8a55e45f6614870e8fd`.
 
-**Где получить файлы.** В [аудите среды](../../scripts/image_audit.py)
-архив узла `runtime-NNN.tar` удаляется в `finally`.
-В [парном задании](../../.github/workflows/kind-node-patches.yml)
-[скрипт сравнения](../../scripts/image_node_patches.py) вызывает
-[measure](../../scripts/image_node_openssl.py) с именем `source`.
-Эта функция создаёт `source.tar` из штатного образа и удаляет его после
-каталогизации. Повтор заданий в текущем виде не выдаст архивы оператору.
+Сравнили пары «имя, версия» из `files[путь].modules` с полями `name`
+и `version` в `observations.kind.packages` для того же единственного пути из
+[проекции задания 159901684252](https://github.com/Abrakadabra124/trusted-mlsecops-platform/actions/runs/51725386299/job/159901684252)
+на `60173d5`. Имена совпали без пропусков и дублей. Подсчёт включает
+основной модуль и стандартную библиотеку.
 
-Если у владельца нет сохранённого архива с проверяемой привязкой к образу,
-для нового измерения нужно согласовать расширение
-[штатной проверки kubectl](node-candidate.md#проверка-kubectl-в-системном-образе-узла).
-Сейчас [этот сборщик](../../scripts/image_node_kubectl_inventory.py)
-извлекает только `/usr/bin/kubectl`. На одноразовом раннере GitHub требуется
-тем же способом сверить индекс, манифест, `CONFIG` и `LAYERS`, прочитать
-нужный файл из созданного, ещё не запущенного контейнера и подтвердить
-удаление контейнера. Для каждого файла нужны SHA-256, вывод
-`go version -m` и независимая сверка с проверенным релизным файлом
-или воспроизводимой сборкой соответствующей версии. Только затем можно
-сравнить зависимости с наблюдением для этого пути. До такой сверки
-обе группы остаются в числе 636 строк Go.
+| Путь | Основной модуль | Go | Строк Go / Syft | Имя и версия совпали | `(devel)` / `UNKNOWN` |
+| --- | --- | --- | ---: | ---: | ---: |
+| `/usr/local/sbin/runc` | `github.com/opencontainers/runc v1.4.3` | `go1.26.7` | 25 / 25 | 25 | 0 |
+| `/usr/bin/kubeadm` | `k8s.io/kubernetes v1.36.4` | `go1.26.5` | 96 / 96 | 84 | 12 |
+
+У 12 модулей kubeadm Syft указал `UNKNOWN`. В метаданных Go для тех же
+имён стоит `(devel)`. Сборщик отклоняет явные строки замены `=>`.
+Локальные замены в исходниках проверяются отдельно по
+[go.work и go.mod ревизии kubeadm](../evidence/image-kubernetes-provenance-2026-11-20.md#почему-tag-to-version-замена-не-принята).
+Все 12 имён есть в [реестре](../../scripts/image_kubernetes_aliases_registry.json)
+с путями `staging/src/k8s.io/...`. Ревизия реестра совпала с ревизией
+kubeadm. Само значение `(devel)` не доказывает замену. [Правило привязки](../../scripts/image_kubernetes_aliases.py)
+для конфигурации узла возвращает `None`. Версию `v0.36.4` этим строкам
+не присваиваем.
+
+### Контрольные суммы и повторение
+
+Для обоих бинарников сборщик указал `vcs_modified=false`. Ревизия runc
+`bb14dabeb7185bb72c8c86735d090dcb20f36587`, для kubeadm
+`bb826b1d48562f110659e64e8ec444327433db95`.
+
+| Что хешируется | SHA-256 runc | SHA-256 kubeadm |
+| --- | --- | --- |
+| Байты исполняемого файла | `cd10ed79df34b18565ab59e0f877ce2533b33d76f5e8321fb3afb960cf139e48` | `10d054585907f2c8bb823c84f6a66b3bd2a474c3d795475f04e9a44f78650fe6` |
+| Вывод `go version -m` без первой строки | `075b33d2c909a2697d8ca8a503e66cfc0f019f73cd82a9055c0e962dd67ea64d` | `98ea8478ac8c502b77da2e389811735db83e338963b3d7df3331d6a17d2cffae` |
+| Канонический массив `modules` | `d0fbdeaab1d7370ca1929cdaff168357c4419a6b6c9c2bcce31a42b52f420781` | `7fb964a6949f180ecb13611e11442dcb27fc13742fcc5281a1e26061910df04f` |
+| Полные строки Syft по пути, сортировка по `canonical` | `e9a8b35e07603098f1489c9a1ebbe4582dc0bf3e3864c4d79b9cf252bc838484` | `3d4a9d0e19c0e82340cb656964d43fa246d39cec2602cfc993b48d29f5ea258f` |
+
+В PowerShell из корня проекта передайте два сохранённых JSON. Команда
+проверяет хеш отчёта, пересчитывает две последние строки таблицы и выводит
+для каждого пути число записей, точных совпадений и расхождений.
+Хеши в первых двух строках взяты из отчёта. Для их пересчёта нужны
+исходные файлы и вывод Go.
+
+```powershell
+$GoEvidence = Read-Host 'Файл диагностики 51732398576'
+$Projection = Read-Host 'Файл проекции 51725386299'
+@'
+import sys
+from collections import Counter
+from mlsecops.contracts import bounded_read, canonical, decode, digest, read_json
+from scripts import image_kubernetes_aliases as aliases, image_node_openssl as node
+from scripts.image_node_observation_qualification import qualify
+
+def check(ok):
+    if not ok:
+        raise SystemExit("kind evidence mismatch")
+
+go, projection = map(read_json, sys.argv[1:])
+check(digest(canonical(go)) == "dedc5f5d691199944f7da57d5645896650137250707fe8a55e45f6614870e8fd")
+qualify("projection", projection)
+obs = projection["observations"]["kind"]
+check(go["node_config"] == obs["image_id"] == node.CONFIG)
+check(go["node_manifest"] == node.AMD64 and go["node_index"] == node.IMAGES["baseline"])
+check(go["diff_ids"] == list(node.LAYERS))
+raw = bounded_read("scripts/image_kubernetes_aliases_registry.json")
+check(digest(raw) == aliases.proof_digest())
+registry = decode(raw)
+staging = {m["module"] for m in registry["modules"]
+           if m["source_path"] == "staging/src/" + m["module"]}
+check(registry["source_revision"] == go["files"]["/usr/bin/kubeadm"]["revision"])
+check(aliases.resolve(obs, node.CONFIG) is None)
+for path, size, exact in (("/usr/local/sbin/runc", 25, 25), ("/usr/bin/kubeadm", 96, 84)):
+    f = go["files"][path]
+    rows = [r for r in obs["packages"] if path in r["paths"]]
+    check(len(rows) == len(f["modules"]) == size)
+    check(all(r["type"] == "go-module" and r["paths"] == [path] for r in rows))
+    check(digest(canonical(f["modules"])) == f["modules_sha256"])
+    a = Counter(map(tuple, f["modules"]))
+    b = Counter((r["name"], r["version"]) for r in rows)
+    check(len({k for k, v in a}) == len({k for k, v in b}) == size)
+    check((a & b).total() == exact)
+    left, right = a - b, b - a
+    check(all(v == "(devel)" and k in staging for k, v in left))
+    check(Counter((k, "UNKNOWN") for k, v in left.elements()) == right)
+    print(path, size, exact, left.total(), digest(canonical(sorted(rows, key=canonical))))
+    print(f["revision"], f["elf_sha256"], f["buildinfo_sha256"], f["modules_sha256"])
+'@ | python -B -W error - $GoEvidence $Projection
+if ($LASTEXITCODE -ne 0) { throw 'Сверка остановлена' }
+```
+
+В двух заданиях исследован один образ. Из 121 пары «имя, версия» дословно
+совпали 109. Для независимого подтверждения происхождения файлов нужна
+сверка с доверенными релизными файлами или воспроизводимой сборкой этих версий.
+Подпись [кандидата runc v1.4.4](../../scripts/image_node_runc.py)
+и [архив Kubernetes v1.36.8](../../scripts/image_node_candidate.py) к ним
+не относятся. Обе группы входят в те же 636 строк Go за пределами независимой
+сверки kubectl. Покрытие CP2 остаётся 12/14, выпуск закрыт.
 
 ## Чеклист недостающих материалов
 
@@ -224,7 +297,7 @@ Select-String -Path scripts/image_node_kubectl_inventory.py -Pattern '^(BINARY|C
   Для Go нужны метаданные сборки, ревизия, версия компилятора, основной модуль,
   стандартная библиотека, зависимости и замены. Начните с
   [kubeadm и kubelet](../evidence/cp2-system-images-2026-10-28.md#native-inventory-на-3393480)
-  и [штатного runc](#какие-материалы-нужны-для-runc-и-kubeadm). Определите все остальные
+  и [штатного runc](#сверка-runc-и-kubeadm-по-двум-заданиям). Определите все остальные
   пути по самому дереву. Сопоставьте записи в обоих направлениях по пути, типу,
   имени и версии с сохранением повторов. Отдельно запишите пропуски, лишние строки,
   неоднозначные пути и необъяснённые версии. Для `UNKNOWN`, `(devel)` и локальных
