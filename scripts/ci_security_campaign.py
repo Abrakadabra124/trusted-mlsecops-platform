@@ -21,7 +21,7 @@ def _pins(measured):
         object_id(pin)
 
 
-def start(root, *, isolation_pin):
+def start(root, *, isolation_pin, overlap=False):
     producer.hosted()
     state = root / ".runtime"
     final.need(
@@ -40,36 +40,50 @@ def start(root, *, isolation_pin):
         freeze[isolation.PROPOSAL],
         digest(canonical(keys)),
     )
-    measurement.mark("handoff")
-    delete, bootstrap = clusters.hooks(root, 1)
-    report = handoff.replace(
-        root,
-        state,
-        demo_pin=demo,
-        proposal_pin=proposal,
-        keys_pin=public,
-        delete=delete,
-        bootstrap=bootstrap,
-    )
+    inputs = dict(demo_pin=demo, proposal_pin=proposal, keys_pin=public)
+    reports = origin["upstream"] | {gate: origin["reports"][gate] for gate in ("M04", "M05", "M20")}
     expected = owner["expected"]
-    final.subset(
-        report,
-        dict(
-            status="pass",
-            release_ready=False,
-            keys=public,
-            demo_packet=demo,
-            proposal_packet=proposal,
-            candidate=expected["candidate_reference"],
-            evaluation=expected["evaluation_reference"],
-            reports=origin["upstream"]
-            | {gate: origin["reports"][gate] for gate in ("M04", "M05", "M20")},
-        ),
-        "security-handoff",
-    )
-    pin = digest(canonical(report) + b"\n")
-    final.pinned(safe_child(state, HANDOFF), pin)
-    measured = measurement.measure(root, owner=owner)
+    pin = None
+    attempted = False
+
+    def replace():
+        nonlocal pin, attempted
+        final.need(not attempted and not safe_child(state, HANDOFF).exists(), "security-repeat")
+        attempted = True
+        measurement.mark("handoff")
+        delete, bootstrap = clusters.hooks(root, 1)
+        report = handoff.replace(root, state, **inputs, delete=delete, bootstrap=bootstrap)
+        final.subset(
+            report,
+            dict(
+                status="pass",
+                release_ready=False,
+                keys=public,
+                demo_packet=demo,
+                proposal_packet=proposal,
+                candidate=expected["candidate_reference"],
+                evaluation=expected["evaluation_reference"],
+                reports=reports,
+            ),
+            "security-handoff",
+        )
+        pin = digest(canonical(report) + b"\n")
+        final.pinned(safe_child(state, HANDOFF), pin)
+        measurement.mark("handoff_ready")
+        return pin
+
+    from mlsecops import security_gate_sources as sources
+
+    if overlap is True and sources._capacity() == 4:
+        # Independently check every upstream report before any source process.
+        # replace() repeats reconciliation against the live original cluster.
+        live = handoff.reconcile(state, **inputs, revision=expected["source_revision"])
+        final.same(live, reports, "security-handoff-reports")
+        measured = measurement.measure(root, owner=owner, handoff=replace)
+        final.need(pin is not None, "security-handoff-missing")
+    else:
+        replace()
+        measured = measurement.measure(root, owner=owner)
     _pins(measured)
     final.pinned(safe_child(state, HANDOFF), pin)
     return producer.put(

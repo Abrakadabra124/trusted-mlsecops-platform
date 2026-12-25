@@ -72,19 +72,25 @@ def _trust_files(state):
 
 _PARALLEL = ContextVar("m23_parallel_sources", default=False)
 _PREPARE_SERVING = ContextVar("m23_prepare_serving", default=False)
+_BEFORE_PREPARE = ContextVar("m23_before_prepare", default=None)
+_CONSUMED = object()
 _OBSERVERS = dict(
     intake=intake_native, identity=identity_native, trust=trust_native, sequence=sequence
 )
 
 
 @contextmanager
-def parallel_observers(*, prepare_serving=False):
-    """Scope concurrency to one existing capture. Nothing can skip verification."""
+def parallel_observers(*, prepare_serving=False, before_prepare=None):
+    """Scope one capture and its optional, trusted parent-only handoff."""
+    if before_prepare is not None:
+        _require(prepare_serving is True and callable(before_prepare))
     token = _PARALLEL.set(True)
     setup = _PREPARE_SERVING.set(prepare_serving is True)
+    hook = _BEFORE_PREPARE.set(before_prepare)
     try:
         yield
     finally:
+        _BEFORE_PREPARE.reset(hook)
         _PREPARE_SERVING.reset(setup)
         _PARALLEL.reset(token)
 
@@ -127,7 +133,14 @@ def _collect():
     with isolated_environment():
         for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
             os.environ[key] = "1"
-        for batch in batched(_OBSERVERS, _capacity()):
+        before_prepare = _BEFORE_PREPARE.get()
+        capacity = _capacity()
+        if before_prepare is not None:
+            _require(before_prepare is not _CONSUMED)
+            _require(capacity == len(_OBSERVERS) == 4 and next(iter(_OBSERVERS)) == "intake")
+            # Claim this capture before spawning, including on reentry or failure.
+            _BEFORE_PREPARE.set(_CONSUMED)
+        for batch in batched(_OBSERVERS, capacity):
             with ExitStack() as stack:
                 # The first observer must exit before its slot can be reused.
                 with ExitStack() as first:
@@ -147,6 +160,8 @@ def _collect():
                         and intake.get("status") == "pass"
                         and intake.get("release_ready") is False
                     )
+                    if before_prepare is not None:
+                        _require(before_prepare() is True)
                     mark("setup_start")
                     _require(_worker(stack).submit(_prepare_serving).result() is True)
                     mark("setup_ready")

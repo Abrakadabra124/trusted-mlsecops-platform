@@ -27,7 +27,9 @@ class SecurityCampaign(unittest.TestCase):
             freeze_pin=digest(b"freeze"),
             run_owner=self.run,
             expected=dict(
-                candidate_reference=digest(b"candidate"), evaluation_reference=digest(b"evaluation")
+                source_revision=self.source["source_revision"],
+                candidate_reference=digest(b"candidate"),
+                evaluation_reference=digest(b"evaluation"),
             ),
         )
         reports = {k: digest(k.encode()) for k in ("M03", "M04", "M05", "M07", "M20")}
@@ -104,6 +106,71 @@ class SecurityCampaign(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.start()
         self.assertFalse((self.state / job.RECEIPT).exists())
+
+    def overlap(self, slots=4):
+        from mlsecops import security_gate_sources as sources
+
+        self.stub(sources, "_capacity", slots)
+        return job.start(self.root, isolation_pin=self.m05, overlap=True)
+
+    def test_wrong_original_reports_block_parallel_sources_before_first_observation(self):
+        self.stub(job.handoff, "reconcile", {**self.handoff["reports"], "M05": digest(b"wrong")})
+        with self.assertRaises(Rejected):
+            self.overlap()
+        self.measure.assert_not_called()
+        self.replace.assert_not_called()
+        self.assertFalse((self.state / job.RECEIPT).exists())
+
+    def test_missing_handoff_or_changed_reports_inside_sources_cannot_issue_receipt(self):
+        self.stub(job.handoff, "reconcile", self.handoff["reports"].copy())
+        with self.assertRaises(Rejected):
+            self.overlap()
+        self.replace.assert_not_called()
+        self.handoff["reports"]["M05"] = digest(b"other")
+        self.measure.side_effect = lambda *a, **kw: kw["handoff"]()
+        with self.assertRaises(Rejected):
+            self.overlap()
+        self.replace.assert_called_once()
+        self.assertFalse((self.state / job.RECEIPT).exists())
+
+    def test_parallel_handoff_is_one_shot_and_cannot_change_before_receipt(self):
+        self.stub(job.handoff, "reconcile", self.handoff["reports"])
+
+        def replace_twice(root, *, owner, handoff):
+            handoff()
+            handoff()
+            return self.pins
+
+        self.measure.side_effect = replace_twice
+        with self.assertRaises(Rejected):
+            self.overlap()
+        self.replace.assert_called_once()
+        self.assertFalse((self.state / job.RECEIPT).exists())
+
+    def test_parallel_handoff_pins_the_original_before_serving_preparation(self):
+        reconcile = self.stub(job.handoff, "reconcile", self.handoff["reports"])
+
+        def scheduled(root, *, owner, handoff):
+            self.assertEqual(owner, self.owner)
+            reconcile.assert_called_once()
+            self.replace.assert_not_called()
+            self.assertEqual(handoff(), digest((self.state / job.HANDOFF).read_bytes()))
+            return self.pins
+
+        self.measure.side_effect = scheduled
+        with job.measurement.timing() as elapsed:
+            receipt = self.overlap()
+        self.assertEqual(list(elapsed), ["handoff", "handoff_ready", "total"])
+        self.assertEqual(receipt, digest((self.state / job.RECEIPT).read_bytes()))
+        self.replace.assert_called_once()
+
+    def test_smaller_host_keeps_sequential_verified_replacement(self):
+        def sequential(root, *, owner):
+            self.replace.assert_called_once()
+            return self.pins
+
+        self.measure.side_effect = sequential
+        self.overlap(slots=3)
 
     def test_repeat_and_changed_handoff_rejected(self):
         pin = self.start()

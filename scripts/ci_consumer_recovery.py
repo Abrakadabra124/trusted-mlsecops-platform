@@ -45,13 +45,16 @@ def need(value):
         raise Rejected("consumer_recovery_rejected")
 
 
-def containers(*filters):
+def containers(*filters, recorded_ids=None):
     args = ["ps", "--all", "--quiet", "--no-trunc"]
     for value in filters:
         args += ["--filter", value]
-    ids = sql.docker(args).stdout.decode().splitlines()
+    ids = [hexadecimal(handle) for handle in sql.docker(args).stdout.decode().splitlines()]
     need(len(ids) == len(set(ids)))
-    return {hexadecimal(handle): sql.inspect("container", handle) for handle in ids}
+    # Validate the whole listing before excluding unrelated, short-lived containers.
+    if recorded_ids is not None:
+        ids = [handle for handle in ids if handle in recorded_ids]
+    return {handle: sql.inspect("container", handle) for handle in ids}
 
 
 def cluster_inventory():
@@ -227,7 +230,8 @@ class Recovery:
         else:
             need(entry["observed"] is True)
             # A recorded live ID must not disappear merely by changing its name/labels.
-            rows.update({k: v for k, v in containers().items() if k in entry["containers"]})
+            recorded_ids = entry["containers"].keys()
+            rows.update(containers(recorded_ids=recorded_ids))
             observed = identity(rows)
             expected = ordered_mounts(entry["containers"])
             need(all(expected.get(k) == v for k, v in observed.items()))
@@ -246,7 +250,7 @@ class Recovery:
                 sql.docker(["rm", "--force", handle])
             self._cleanup_stage = "post_absence"
             need(not cluster_inventory())
-            need(not (containers().keys() & entry["containers"].keys()))
+            need(not containers(recorded_ids=recorded_ids))
             for name, volume in entry["volumes"].items():
                 self._cleanup_stage = "volume_check"
                 if name in volumes():

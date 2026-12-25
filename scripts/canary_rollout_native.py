@@ -145,7 +145,9 @@ def traffic(root, state, *, inventory=False, campaign=None):
     print(canonical(dict(stage="stable-and-candidate-activation")).decode(), flush=True)
     with ExitStack() as stack:
         a, stable, a_binding = stack.enter_context(
-            stable_release(root, state, IMAGE, campaign, features)
+            stable_release(
+                root, state, IMAGE, campaign, features, **({"inventory": True} if inventory else {})
+            )
         )
         b, candidate, b_binding, revoke = stack.enter_context(
             actual_candidate(

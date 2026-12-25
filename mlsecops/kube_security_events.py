@@ -2,6 +2,7 @@
 
 import sys
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from mlsecops import kube_observer_profile, kube_resource_readback, kube_storage, kube_trust
@@ -102,7 +103,7 @@ def pod_spec(expected, observed):
 
 
 def cleanup(state, local, marker, documents):
-    failed = False
+    errors = []
     for document in reversed(documents):
         key = kube_storage.reference(document)
         if key not in marker["resources"]:
@@ -128,13 +129,16 @@ def cleanup(state, local, marker, documents):
                 raise Rejected("kube_security_cleanup_incomplete")
             del marker["resources"][key]
             save(local, marker)
-        except Exception:
-            failed = True
-    if failed:
-        raise Rejected("kube_security_cleanup_unconfirmed")
+        except Exception as error:
+            errors.append(error)
+    if errors:
+        raise Rejected("kube_security_cleanup_unconfirmed") from ExceptionGroup(
+            "provision cleanup", errors
+        )
 
 
-def provision(state, local, marker, owned, role):
+@contextmanager
+def _provision_job(state, local, marker, owned, role):
     namespace, _ = resources.identity(role)
     name = "audit-init-" + uuid.uuid4().hex
     value = owned.provision(role)
@@ -153,70 +157,89 @@ def provision(state, local, marker, owned, role):
     try:
         for document in documents:
             create(state, local, marker, document)
-        terminal, pod, _ = wait_job(state, namespace, name, 120)
-        pod_spec(spec, pod["spec"])
-        verify_running_image(pod, marker["profile"]["image_id"])
-        statuses = pod.get("status", {}).get("containerStatuses", [])
-        code = (
-            statuses[0].get("state", {}).get("terminated", {}).get("exitCode")
-            if len(statuses) == 1
-            else None
-        )
-        if (
-            terminal["type"] != "Complete"
-            or type(code) is not int
-            or code != 0
-            or pod["metadata"].get("ownerReferences", [{}])[0].get("uid")
-            != marker["resources"][kube_storage.reference(job)]
-        ):
-            raise Rejected("kube_security_provision_failed")
-        content = kubectl(
-            state,
-            [
-                "logs",
-                pod["metadata"]["name"],
-                "-c",
-                "worker",
-                "-n",
-                namespace,
-                "--limit-bytes=4097",
-            ],
-        ).stdout
-        report = decode(content, 4096)
-        from mlsecops import security_events as events
-
-        events.shape(
-            report,
-            (
-                "schema_version",
-                "role",
-                "producer_id",
-                "registry_sha256",
-                "state_sha256",
-                "release_ready",
-            ),
-        )
-        events.version(report["schema_version"])
-        pin = events.hexadecimal(report["state_sha256"])
-        if (
-            any(report[k] != value[k] for k in ("role", "producer_id", "registry_sha256"))
-            or report["release_ready"] is not False
-        ):
-            raise Rejected("kube_security_provision_receipt")
-        claim = next(
-            d
-            for d in resources.base_resources(marker["workspace_id"])
-            if d["kind"] == "PersistentVolumeClaim"
-            and d["metadata"]["namespace"] == namespace
-            and d["metadata"]["name"] == resources.claim_name(role)
-        )
-        marker["volumes"][role] = volume(
-            state, claim, marker["resources"][kube_storage.reference(claim)]
-        )
-        marker["pins"][role] = pin
-        save(local, marker)
+        yield role, job, value
     finally:
         cleanup(state, local, marker, documents)
+
+
+def _verify_provision(state, local, marker, role, job, value):
+    namespace, name = job["metadata"]["namespace"], job["metadata"]["name"]
+    spec = job["spec"]["template"]["spec"]
+    terminal, pod, _ = wait_job(state, namespace, name, 120)
+    pod_spec(spec, pod["spec"])
+    verify_running_image(pod, marker["profile"]["image_id"])
+    statuses = pod.get("status", {}).get("containerStatuses", [])
+    code = (
+        statuses[0].get("state", {}).get("terminated", {}).get("exitCode")
+        if len(statuses) == 1
+        else None
+    )
+    if (
+        terminal["type"] != "Complete"
+        or type(code) is not int
+        or code != 0
+        or pod["metadata"].get("ownerReferences", [{}])[0].get("uid")
+        != marker["resources"][kube_storage.reference(job)]
+    ):
+        raise Rejected("kube_security_provision_failed")
+    content = kubectl(
+        state,
+        [
+            "logs",
+            pod["metadata"]["name"],
+            "-c",
+            "worker",
+            "-n",
+            namespace,
+            "--limit-bytes=4097",
+        ],
+    ).stdout
+    report = decode(content, 4096)
+    from mlsecops import security_events as events
+
+    events.shape(
+        report,
+        (
+            "schema_version",
+            "role",
+            "producer_id",
+            "registry_sha256",
+            "state_sha256",
+            "release_ready",
+        ),
+    )
+    events.version(report["schema_version"])
+    pin = events.hexadecimal(report["state_sha256"])
+    if (
+        any(report[k] != value[k] for k in ("role", "producer_id", "registry_sha256"))
+        or report["release_ready"] is not False
+    ):
+        raise Rejected("kube_security_provision_receipt")
+    claim = next(
+        d
+        for d in resources.base_resources(marker["workspace_id"])
+        if d["kind"] == "PersistentVolumeClaim"
+        and d["metadata"]["namespace"] == namespace
+        and d["metadata"]["name"] == resources.claim_name(role)
+    )
+    marker["volumes"][role] = volume(
+        state, claim, marker["resources"][kube_storage.reference(claim)]
+    )
+    marker["pins"][role] = pin
+    save(local, marker)
+
+
+def provision(state, local, marker, owned, role, partner=None):
+    roles = (role,) if partner is None else (role, partner)
+    if len({resources.identity(r)[0] for r in roles}) != len(roles):
+        raise Rejected("kube_security_provision_namespace")
+    # Only Kubernetes runs the Jobs concurrently. One caller owns all marker writes.
+    with ExitStack() as stack:
+        pending = [
+            stack.enter_context(_provision_job(state, local, marker, owned, r)) for r in roles
+        ]
+        for current, job, value in pending:
+            _verify_provision(state, local, marker, current, job, value)
 
 
 def runtime(marker, role):
@@ -391,8 +414,10 @@ def bootstrap(root, state, *, environment, initial_root, policy, image="trusted-
         create(state, local, marker, document)
     marker["address"] = service_address(state, workspace, marker)
     save(local, marker)
-    for role in resources.ROLES:
-        provision(state, local, marker, owned, role)
+    # Each Job initializes only its own claim from the signed registry. Trust and
+    # serving share the ml-serving quota, so finish cleanup before the second pair.
+    provision(state, local, marker, owned, "collector", "trust")
+    provision(state, local, marker, owned, "promoter", "serving")
     for document in desired(marker, owned):
         create(state, local, marker, document)
     for role in ("collector", "trust"):

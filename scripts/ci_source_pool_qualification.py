@@ -7,7 +7,8 @@ import unittest
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from multiprocessing import active_children, get_start_method, parent_process
-from unittest.mock import MagicMock, Mock, patch
+from threading import get_ident
+from unittest.mock import MagicMock, Mock, call, patch
 
 from mlsecops import security_gate_sources as sources
 from mlsecops.contracts import Rejected, canonical
@@ -90,6 +91,170 @@ class SourcePool(unittest.TestCase):
             submit.assert_called_once_with(synthetic, role)
         if count == 5:
             submits[4].assert_called_once_with(synthetic_prepare)
+
+    def test_before_prepare_requires_explicit_true_and_a_callable(self):
+        for enabled, hook in ((False, Mock()), (1, Mock()), (True, False)):
+            with (
+                self.subTest(enabled=enabled, hook=hook),
+                self.assertRaises(Rejected),
+                sources.parallel_observers(prepare_serving=enabled, before_prepare=hook),
+            ):
+                self.fail("invalid hook configuration admitted")
+
+    def test_before_prepare_rechecks_capacity_once_before_any_spawn(self):
+        for width, roles in (
+            (1, ROLES),
+            (2, ROLES),
+            (3, ROLES),
+            (5, ROLES),
+            (4, ROLES[:-1]),
+            (4, (*ROLES, "extra")),
+            (4, tuple(reversed(ROLES))),
+        ):
+            hook = Mock(return_value=True)
+            with (
+                self.subTest(width=width, roles=roles),
+                self.scheduler(),
+                patch.object(sources, "_OBSERVERS", dict.fromkeys(roles)),
+                patch.object(sources, "_capacity", side_effect=[4, width]) as capacity,
+                patch.object(sources, "ProcessPoolExecutor") as pool,
+            ):
+                self.assertEqual(sources._capacity(), 4)  # Earlier coordinator check.
+                with (
+                    sources.parallel_observers(prepare_serving=True, before_prepare=hook),
+                    self.assertRaises(Rejected),
+                ):
+                    sources._collect()
+                self.assertEqual(capacity.call_count, 2)
+                pool.assert_not_called()
+                hook.assert_not_called()
+
+    def test_before_prepare_requires_successful_intake_and_explicit_non_release(self):
+        from scripts import ci_security_measure as measure
+
+        for report in (
+            [],
+            {"status": "fail", "release_ready": False},
+            {"status": "pass"},
+            {"status": "pass", "release_ready": True},
+            {"status": "pass", "release_ready": 0},
+        ):
+            hook = Mock(return_value=True)
+            with (
+                self.subTest(report=report),
+                self.fake_pools(4) as submits,
+                patch.object(measure, "mark") as mark,
+                sources.parallel_observers(prepare_serving=True, before_prepare=hook),
+            ):
+                submits[0].return_value.result.return_value = canonical(report)
+                with self.assertRaises(Rejected):
+                    sources._collect()
+                hook.assert_not_called()
+                mark.assert_not_called()
+
+    def test_before_prepare_failure_joins_observers_and_restores_mode(self):
+        from scripts import ci_security_measure as measure
+
+        failure = RuntimeError("handoff failed")
+        for outcome in (False, 1, None, failure):
+            with self.subTest(outcome=outcome):
+                hook = Mock(side_effect=[outcome])
+                error = RuntimeError if outcome is failure else Rejected
+                with (
+                    self.fake_pools(4),
+                    patch.object(measure, "mark") as mark,
+                    self.assertRaises(error) as caught,
+                    sources.parallel_observers(prepare_serving=True, before_prepare=hook),
+                ):
+                    sources._collect()
+                if outcome is failure:
+                    self.assertIs(caught.exception, failure)
+                hook.assert_called_once_with()
+                mark.assert_not_called()
+                self.assertFalse(sources._PARALLEL.get())
+                self.assertFalse(sources._PREPARE_SERVING.get())
+                with self.fake_pools(4):
+                    self.assertEqual(tuple(sources._collect()), ROLES)
+
+    def test_before_prepare_requires_completed_intake_shutdown(self):
+        from scripts import ci_security_measure as measure
+
+        workers = [MagicMock() for _ in ROLES]
+        intake = workers[0].__enter__.return_value.submit.return_value
+        intake.result.return_value = synthetic("intake")
+        failure = RuntimeError("intake shutdown failed")
+        workers[0].__exit__.side_effect = failure
+        hook = Mock(return_value=True)
+        with (
+            self.scheduler(),
+            patch.object(sources, "ProcessPoolExecutor", side_effect=workers),
+            patch.object(measure, "mark") as mark,
+            sources.parallel_observers(prepare_serving=True, before_prepare=hook),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            sources._collect()
+        self.assertIs(caught.exception, failure)
+        for worker in workers:
+            worker.__exit__.assert_called_once()
+        hook.assert_not_called()
+        mark.assert_not_called()
+
+    def test_before_prepare_cannot_be_reentered_or_retried_after_failure(self):
+        def reject():
+            with self.assertRaises(Rejected):
+                sources._collect()
+            return False
+
+        hook = Mock(side_effect=reject)
+        with (
+            self.fake_pools(4),
+            sources.parallel_observers(prepare_serving=True, before_prepare=hook),
+        ):
+            for _ in range(2):
+                with self.assertRaises(Rejected):
+                    sources._collect()
+        hook.assert_called_once_with()
+
+    def test_before_prepare_runs_once_in_parent_between_intake_exit_and_setup(self):
+        from scripts import ci_security_measure as measure
+
+        parent = os.getpid(), get_ident()
+        workers = [MagicMock() for _ in range(5)]
+        submits = [worker.__enter__.return_value.submit for worker in workers]
+        for role, submit in zip(ROLES, submits):
+            submit.return_value.result.return_value = synthetic(role)
+        submits[4].return_value.result.return_value = True
+
+        def handoff():
+            self.assertEqual((os.getpid(), get_ident()), parent)
+            workers[0].__exit__.assert_called_once()
+            for worker in workers[1:4]:
+                worker.__exit__.assert_not_called()
+            mark.assert_not_called()
+            submits[4].assert_not_called()
+            return True
+
+        hook = Mock(side_effect=handoff)
+        with (
+            self.scheduler(),
+            patch.object(sources, "ProcessPoolExecutor", side_effect=workers) as pool,
+            patch.object(measure, "mark") as mark,
+            sources.parallel_observers(prepare_serving=True, before_prepare=hook),
+        ):
+            with patch.object(sources, "_capacity", return_value=4) as capacity:
+                self.assertEqual(tuple(sources._collect()), ROLES)
+                capacity.assert_called_once_with()
+            with self.assertRaises(Rejected):
+                sources._collect()
+        hook.assert_called_once_with()
+        self.assertEqual(mark.call_args_list, [call("setup_start"), call("setup_ready")])
+        spawn = sources.get_context("spawn")
+        self.assertEqual(pool.call_args_list, [call(max_workers=1, mp_context=spawn)] * 5)
+        for worker in workers:
+            worker.__exit__.assert_called_once()
+        for role, submit in zip(ROLES, submits):
+            submit.assert_called_once_with(synthetic, role)
+        submits[4].assert_called_once_with(synthetic_prepare)
 
     def test_preparation_requires_opt_in_and_four_slots(self):
         for width in (1, 2, 3, 4):

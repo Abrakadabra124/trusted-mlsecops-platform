@@ -179,6 +179,7 @@ class AuditBootstrap(unittest.TestCase):
         self.root_key = signing.create_key(self.directory / "root.pem")
         self.context = dict(environment="local-cpu", initial_root=self.root_key, policy="c" * 64)
         self.bad_code = self.bad_owner = self.bad_report = self.fail_kind = False
+        self.denied_deletes = ()
         self.pods_override = None
 
         def lookup(document):
@@ -202,6 +203,9 @@ class AuditBootstrap(unittest.TestCase):
                 )
             operation = arguments[0]
             if operation == "create":
+                if document["kind"] == "Job":
+                    prefix = "Job/" + document["metadata"]["namespace"] + "/"
+                    self.assertFalse(any(key.startswith(prefix) for key in self.objects))
                 if document["kind"] == self.fail_kind:
                     raise Rejected("test_create_failure")
                 observed = copy.deepcopy(document)
@@ -240,6 +244,8 @@ class AuditBootstrap(unittest.TestCase):
             if operation == "delete":
                 key = "/".join((arguments[1], arguments[arguments.index("-n") + 1], arguments[2]))
                 self.deletes.append(key)
+                if key.startswith(self.denied_deletes):
+                    raise Rejected(key)
                 del self.objects[key]
             elif operation == "rollout":
                 pass
@@ -341,6 +347,69 @@ class AuditBootstrap(unittest.TestCase):
             changed(marker)
             write_json(path, marker)
         return marker
+
+    def test_provision_starts_disjoint_pairs_before_wait_and_serializes_receipts(self):
+        self.world()
+        roles = ("collector", "trust", "promoter", "serving")
+        wait_job = self.subject.wait_job
+        waited = []
+
+        def observe(state, namespace, name, timeout):
+            role = roles[len(waited)]
+            batch = roles[:2] if len(waited) < 2 else roles[2:]
+            jobs = [key for key in self.objects if key.startswith("Job/")]
+            self.assertEqual(
+                [key.split("/")[1] for key in jobs], [resources.identity(r)[0] for r in batch]
+            )
+            self.assertEqual(len(self.deletes), 0 if len(waited) < 2 else 4)
+            marker = self.state_marker()
+            self.assertEqual(set(marker["pins"]), set(waited))
+            self.assertEqual(set(marker["volumes"]), set(waited))
+            for key in jobs:
+                self.assertEqual(marker["resources"][key], self.objects[key]["metadata"]["uid"])
+            job = self.objects[f"Job/{namespace}/{name}"]
+            self.assertEqual((timeout, job["spec"]["activeDeadlineSeconds"]), (120, 120))
+            self.assertEqual(namespace, resources.identity(role)[0])
+            self.assertEqual(
+                job["spec"]["template"]["spec"],
+                resources.provision_spec(self.profile["image"], role, name),
+            )
+            result = wait_job(state, namespace, name, timeout)
+            self.assertEqual(self.report["role"], role)
+            waited.append(role)
+            return result
+
+        with (
+            patch.object(self.subject, "wait_job", observe),
+            patch.object(self.subject, "kubectl", wraps=self.subject.kubectl) as api,
+            patch.object(self.subject, "verify_running_image") as images,
+        ):
+            marker = self.bootstrap()
+        self.assertEqual(tuple(waited), roles)
+        self.assertEqual(len({v["uid"] for v in marker["volumes"].values()}), 4)
+        self.assertEqual(
+            [call.args[1] for call in api.call_args_list if call.args[1][0] == "logs"],
+            [
+                [
+                    "logs",
+                    "job-pod",
+                    "-c",
+                    "worker",
+                    "-n",
+                    resources.identity(r)[0],
+                    "--limit-bytes=4097",
+                ]
+                for r in roles
+            ],
+        )
+        self.assertEqual(
+            [
+                call.args[1]
+                for call in images.call_args_list
+                if call.args[0]["metadata"]["name"] == "job-pod"
+            ],
+            [self.profile["image_id"]] * 4,
+        )
 
     def test_bootstrap_records_real_materials_public_pins_owned_resources_and_exact_retry(self):
         self.world()
@@ -464,12 +533,140 @@ class AuditBootstrap(unittest.TestCase):
             self.bootstrap()
         self.assertEqual(self.creates, [])
 
+    def assert_batch_stopped(self, count, *, retained=()):
+        temporary = [key for key in self.creates if key.startswith(("Job/", "ConfigMap/"))]
+        self.assertEqual(len(temporary), count)
+        self.assertEqual(self.deletes, list(reversed(temporary)))
+        marker = self.state_marker()
+        self.assertFalse(marker["ready"])
+        for inventory in (marker["resources"], self.objects):
+            self.assertEqual(set(temporary).intersection(inventory), set(retained))
+        self.assertFalse(any(key.startswith(("Secret/", "Deployment/")) for key in self.creates))
+        return marker
+
+    def test_reject_two_jobs_in_same_namespace_before_create(self):
+        self.world()
+        with self.assertRaisesRegex(Rejected, "kube_security_provision_namespace"):
+            self.subject.provision(self.directory, self.directory, {}, None, "trust", "serving")
+        self.assertEqual(self.creates, [])
+
+    def test_second_job_quota_denial_cleans_config_and_first_job_before_wait(self):
+        self.world()
+        create = self.subject.create
+
+        def deny(state, local, marker, document):
+            if kube_storage.reference(document).startswith("Job/ml-serving/"):
+                raise Rejected("kubernetes_request_failed:create:quota")
+            return create(state, local, marker, document)
+
+        with (
+            patch.object(self.subject, "create", deny),
+            patch.object(self.subject, "wait_job", wraps=self.subject.wait_job) as wait,
+            self.assertRaisesRegex(Rejected, "kubernetes_request_failed:create:quota"),
+        ):
+            self.bootstrap()
+        wait.assert_not_called()
+        self.assertEqual(self.assert_batch_stopped(3)["pins"], {})
+
+    def test_partial_second_start_without_uid_never_deletes_by_name_alone(self):
+        self.world()
+        api = self.subject.kubectl
+
+        def lose_uid(state, arguments, document=None, **options):
+            result = api(state, arguments, document, **options)
+            if arguments[0] == "create" and kube_storage.reference(document).startswith(
+                "Job/ml-serving/"
+            ):
+                return SimpleNamespace(stdout=canonical(document))
+            return result
+
+        with (
+            patch.object(self.subject, "kubectl", lose_uid),
+            self.assertRaisesRegex(Rejected, "kube_security_resource_uid"),
+        ):
+            self.bootstrap()
+        temporary = [key for key in self.creates if key.startswith(("Job/", "ConfigMap/"))]
+        self.assertEqual(len(temporary), 4)
+        self.assertEqual(self.deletes, list(reversed(temporary[:-1])))
+        self.assertIn(temporary[-1], self.objects)
+        marker = self.state_marker()
+        self.assertFalse(marker["ready"])
+        self.assertFalse(set(temporary).intersection(marker["resources"]))
+
+    def test_first_wait_failure_propagates_original_diagnostic_after_cleanup(self):
+        self.world()
+        error = Rejected("kubernetes_job_wait_deadline")
+        with (
+            patch.object(self.subject, "wait_job", side_effect=error) as wait,
+            self.assertRaises(Rejected) as raised,
+        ):
+            self.bootstrap()
+        self.assertIs(raised.exception, error)
+        wait.assert_called_once()
+        self.assertEqual(self.assert_batch_stopped(4)["pins"], {})
+
+    def test_partial_second_start_after_uid_recorded_unwinds_both_jobs(self):
+        self.world()
+        save = self.subject.save
+
+        def fail_second_job_save(local, marker):
+            if any(key.startswith("Job/ml-serving/") for key in marker["resources"]):
+                raise OSError("marker_write_failed")
+            save(local, marker)
+
+        with (
+            patch.object(self.subject, "save", fail_second_job_save),
+            self.assertRaisesRegex(OSError, "marker_write_failed"),
+        ):
+            self.bootstrap()
+        self.assertEqual(self.assert_batch_stopped(4)["pins"], {})
+
+    def test_cleanup_failure_keeps_initial_error_and_still_cleans_other_job(self):
+        self.world()
+        self.bad_report = True
+        self.denied_deletes = ("Job/ml-serving/",)
+        with self.assertRaisesRegex(Rejected, "kube_security_cleanup_unconfirmed") as error:
+            self.bootstrap()
+        self.assertEqual(str(error.exception.__context__), "kube_security_provision_receipt")
+        failed = self.deletes[0]
+        self.assertEqual([str(e) for e in error.exception.__cause__.exceptions], [failed])
+        self.assertTrue(failed.startswith("Job/ml-serving/"))
+        marker = self.assert_batch_stopped(4, retained=[failed])
+        self.assertEqual(marker["resources"][failed], self.objects[failed]["metadata"]["uid"])
+
+    def test_cleanup_denied_for_both_jobs_preserves_all_diagnostics_and_blocks_next_pair(self):
+        self.world()
+        self.denied_deletes = ("Job/", "ConfigMap/")
+        with self.assertRaisesRegex(Rejected, "kube_security_cleanup_unconfirmed") as error:
+            self.bootstrap()
+        self.assert_batch_stopped(4, retained=self.deletes)
+        latest = error.exception
+        previous = latest.__context__
+        self.assertEqual(str(previous), "kube_security_cleanup_unconfirmed")
+        self.assertEqual(
+            [str(e) for failure in (previous, latest) for e in failure.__cause__.exceptions],
+            self.deletes,
+        )
+
+    def test_second_job_image_failure_preserves_only_verified_first_pin(self):
+        self.world()
+        with (
+            patch.object(
+                self.subject, "verify_running_image", side_effect=[None, Rejected("image")]
+            ),
+            self.assertRaisesRegex(Rejected, "image"),
+        ):
+            self.bootstrap()
+        marker = self.assert_batch_stopped(4)
+        self.assertEqual(list(marker["pins"]), ["collector"])
+        self.assertEqual(list(marker["volumes"]), ["collector"])
+
     def test_provisioning_failure_cleans_only_known_jobs_and_cannot_reinitialize(self):
         self.world()
         self.bad_report = True
         with self.assertRaisesRegex(Rejected, "provision_receipt"):
             self.bootstrap()
-        self.assertEqual(len(self.deletes), 2)
+        self.assert_batch_stopped(4)
         before = list(self.creates)
         self.bad_report = False
         with self.assertRaises(Rejected):
@@ -477,7 +674,7 @@ class AuditBootstrap(unittest.TestCase):
         self.assertEqual(self.creates, before)
         self.assertFalse(self.state_marker()["ready"])
 
-    def test_failed_job_wrong_owner_and_create_failure_are_not_adopted_as_success(self):
+    def provision_fixture(self):
         self.world()
         owned = self.subject.materials.create(
             self.directory / "materials", workspace=self.workspace, **self.context
@@ -485,6 +682,47 @@ class AuditBootstrap(unittest.TestCase):
         marker = dict(
             workspace_id=self.workspace, resources={}, profile=self.profile, pins={}, volumes={}
         )
+        return marker, owned
+
+    def test_provision_rejects_malformed_or_mismatched_receipts_without_pins(self):
+        marker, owned = self.provision_fixture()
+        api = self.subject.kubectl
+
+        def invalid_logs(state, arguments, *args, **options):
+            if arguments[0] == "logs":
+                return SimpleNamespace(
+                    stdout=content
+                    if isinstance(content, bytes)
+                    else canonical({**self.report, **content})
+                )
+            return api(state, arguments, *args, **options)
+
+        for content, reason in (
+            (b"x" * 4097, "document_too_large"),
+            (b"{", "invalid_json"),
+            ({"extra": True}, "security_shape"),
+            ({"schema_version": True}, "security_schema"),
+            ({"state_sha256": "bad"}, "security_identifier"),
+            ({"producer_id": "foreign"}, "provision_receipt"),
+            ({"registry_sha256": "foreign"}, "provision_receipt"),
+            ({"release_ready": 0}, "provision_receipt"),
+        ):
+            with (
+                self.subTest(
+                    reason=reason, field=tuple(content) if isinstance(content, dict) else None
+                ),
+                patch.object(self.subject, "kubectl", invalid_logs),
+                self.assertRaisesRegex(Rejected, reason),
+            ):
+                self.subject.provision(
+                    self.directory, self.directory, marker, owned, "promoter", "serving"
+                )
+            self.assertEqual(marker["resources"], {})
+            self.assertEqual(marker["pins"], {})
+            self.assertEqual(marker["volumes"], {})
+
+    def test_failed_job_wrong_owner_and_create_failure_are_not_adopted_as_success(self):
+        marker, owned = self.provision_fixture()
         for flag in ("bad_code", "bad_owner", "fail_kind"):
             setattr(self, flag, "Job" if flag == "fail_kind" else True)
             with self.assertRaises(Rejected):
@@ -511,6 +749,12 @@ class AuditBootstrap(unittest.TestCase):
                 self.subject.validate(self.directory)
             write_json(self.subject.directory(self.directory) / "resources.json", original)
         before = list(self.creates)
+        service = self.objects["Service/ml-audit/collector"]["spec"]
+        with (
+            patch.dict(service, clusterIP="10.96.0.11", clusterIPs=["10.96.0.11"]),
+            self.assertRaisesRegex(Rejected, "kube_security_service_changed"),
+        ):
+            self.bootstrap()
         claim_key = "PersistentVolumeClaim/ml-promoter/security-events"
         self.objects[claim_key]["metadata"]["uid"] = "replacement"
         with self.assertRaises(Rejected):

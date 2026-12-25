@@ -194,7 +194,7 @@ class Invocation(unittest.TestCase):
         run = self.stub(steps.security, "start")
         run.return_value = "c" * 64
         self.assertIn("::add-mask::" + "c" * 64, self.call("security", 0))
-        run.assert_called_once_with(self.root, isolation_pin="5" * 64)
+        run.assert_called_once_with(self.root, isolation_pin="5" * 64, overlap=True)
         self.assertEqual(self.output.read_text(encoding="utf-8").strip(), "pin=" + "c" * 64)
 
     def test_statistical_pair_never_exports_a_partial_or_malformed_receipt(self):

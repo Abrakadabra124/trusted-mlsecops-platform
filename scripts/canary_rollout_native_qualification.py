@@ -205,7 +205,7 @@ class Rollout(unittest.TestCase):
         observed.worker.image = "sha256:" + "a" * 64
         observed.reader.context = {"policy": {"environment": "local-cpu"}}
         self.source.update(source={}, methods="a" * 64, runner={})
-        self.stub(
+        stable = self.stub(
             canary_stable_native,
             "stable_release",
             return_value=nullcontext((observed, self.golden, {})),
@@ -232,6 +232,7 @@ class Rollout(unittest.TestCase):
                 observed.reader.load.side_effect = Rejected(reason) if reason else None
                 if reason == "trust_artifact_revoked":
                     result = native.traffic(self.state, self.state, inventory=True)
+                    self.assertEqual(stable.call_args.kwargs, {"inventory": True})
                     self.assertEqual(result["reader_refusal"], reason)
                     self.assertEqual(
                         result["observation"]["model_sha256"],

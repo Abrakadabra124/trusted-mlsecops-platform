@@ -324,6 +324,114 @@ class SecurityMeasure(unittest.TestCase):
         self.live.assert_called_once()
         self.switch.assert_not_called()
 
+    def schedule_swap(self, *, times=1):
+        from contextlib import contextmanager
+
+        from scripts.ci_campaign_guard import isolated_environment
+
+        @contextmanager
+        def scheduler(*, prepare_serving, before_prepare):
+            self.assertIs(prepare_serving, True)
+            self.assertTrue((self.state / job.CLAIM).is_dir())
+            with isolated_environment():
+                for _ in range(times):
+                    self.assertIs(before_prepare(), True)
+            yield
+
+        self.mock(gate, "parallel_observers", side_effect=scheduler)
+
+    def test_sources_cannot_skip_the_required_handoff_or_start_inventory(self):
+        self.schedule_swap(times=0)
+        with self.assertRaises(Rejected):
+            job.measure(self.root, owner=self.owner, handoff=Mock())
+        self.assertEqual(self.calls, ["sources"])
+        self.switch.assert_not_called()
+
+    def test_sources_cannot_repeat_or_recover_a_consumed_handoff(self):
+        self.schedule_swap(times=2)
+        replace = Mock(side_effect=lambda: self.put("evidence/controller-serving-handoff.json", {}))
+        with self.assertRaises(Rejected):
+            job.measure(self.root, owner=self.owner, handoff=replace)
+        replace.assert_called_once()
+        self.live.assert_not_called()
+        self.switch.assert_not_called()
+
+    def test_handoff_rechecks_the_workspace_before_preparing_any_service(self):
+        self.schedule_swap()
+
+        def corrupt():
+            self.put("workspace.json", {"wrong": True})
+            return self.put("evidence/controller-serving-handoff.json", {})
+
+        with self.assertRaises(Rejected):
+            job.measure(self.root, owner=self.owner, handoff=corrupt)
+        self.live.assert_not_called()
+        self.switch.assert_not_called()
+
+    def test_measured_handoff_must_stay_pinned_until_transition(self):
+        self.schedule_swap()
+        path = "evidence/controller-serving-handoff.json"
+
+        def capture(root, state, stage, env):
+            result = self.capture(root, state, stage, env)
+            if stage == "inventory":
+                self.put(path, {"changed": True})
+            return result
+
+        self.live.side_effect = capture
+        with self.assertRaises(Rejected):
+            job.measure(self.root, owner=self.owner, handoff=lambda: self.put(path, {}))
+        self.assertEqual(self.calls, ["sources", "inventory"])
+        self.switch.assert_not_called()
+
+    def test_measured_handoff_keeps_all_nine_pins_and_all_three_stages(self):
+        self.schedule_swap()
+        swap = Mock(side_effect=lambda: self.put("evidence/controller-serving-handoff.json", {}))
+        result = job.measure(self.root, owner=self.owner, handoff=swap)
+        self.assertEqual(len(result), 9)
+        self.assertEqual(self.calls, ["sources", "inventory", "outage", "transition"])
+        swap.assert_called_once()
+
+    def test_scheduler_waits_for_verified_handoff_before_preparation(self):
+        from concurrent.futures import Future
+
+        order = []
+        path = "evidence/controller-serving-handoff.json"
+
+        def submit(fn, *args):
+            # Complete synthetic futures without touching a cluster, SQL or the network.
+            future = Future()
+            if fn is gate._observation:
+                order.append(args[0])
+                future.set_result(canonical(dict(status="pass", release_ready=False)))
+            else:
+                self.assertIs(fn, job._prepare_serving)
+                self.assertEqual(read_json(self.state / path), {"verified": True})
+                order.append("prepare")
+                future.set_result(True)
+            return future
+
+        def replacement():
+            self.assertFalse(any(k.startswith("M23_") for k in os.environ))
+            self.assertEqual(os.environ["GITHUB_OUTPUT"], os.devnull)
+            order.append("replace")
+            return self.put(path, dict(verified=True))
+
+        def capture(root, state, stage, env):
+            if stage == "sources":
+                self.assertEqual(tuple(gate._collect()), tuple(gate._OBSERVERS))
+            return self.capture(root, state, stage, env)
+
+        pool = Mock()
+        pool.submit.side_effect = submit
+        self.mock(gate, "_worker", return_value=pool)
+        self.mock(gate, "hosted")
+        self.mock(gate, "_capacity", return_value=4)
+        self.live.side_effect = capture
+        result = job.measure(self.root, owner=self.owner, handoff=replacement)
+        self.assertEqual(order, [*gate._OBSERVERS, "replace", "prepare"])
+        self.assertEqual(set(result), set(self.paths))
+
     def test_interruption_is_quiet_and_no_second_attempt_is_allowed(self):
         def interrupted(*args):
             print("private")

@@ -6,10 +6,10 @@ import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from mlsecops import model as onnx_model
-from mlsecops import release_bundle, release_policy
+from mlsecops import release_bundle, release_policy, trust_session
 from mlsecops.contracts import Rejected, canonical, decode, digest
 from mlsecops.datasets import FEATURES
 from scripts import canary_stable_native as native
@@ -117,21 +117,126 @@ class StableReleaseContracts(unittest.TestCase):
         ):
             stack.enter_context(patch.object(module, fn))
 
-    def release(self):
+    def release(self, **options):
         self.hosted.side_effect = None
         self.hosted.return_value = None
-        return native.stable_release(self.root, self.state, self.image, "a", self.features)
+        return native.stable_release(
+            self.root, self.state, self.image, "a", self.features, **options
+        )
 
-    def assert_cleaned(self):
+    def assert_cleaned(self, *before_stores):
         self.assertEqual(
             self.events,
             [
                 ("open", "models", 15444),
                 ("open", "trust", 15445),
+                *before_stores,
                 ("closed", "trust"),
                 ("closed", "models"),
             ],
         )
+
+    def test_inventory_session_closes_on_initial_and_final_trust_refusal(self):
+        for refusal in ("initial", "final"):
+            self.events.clear()
+            with (
+                self.subTest(refusal=refusal),
+                patch.object(trust_session, "Session", autospec=True) as create,
+                patch.object(native.trust_authority, "read") as read,
+            ):
+                session = create.return_value
+                session.close.side_effect = lambda: self.events.append(("close", "session"))
+                error = Rejected("trust_artifact_revoked")
+                read.side_effect = [error] if refusal == "initial" else [object(), error]
+
+                def check(loaded):
+                    session.close.assert_not_called()
+                    native.release_reader.Reader.call_args.kwargs["trust_lease"].reader()
+
+                self.reader.check.side_effect = check
+                with self.assertRaisesRegex(Rejected, "^trust_artifact_revoked$"):
+                    with self.release(inventory=True):
+                        self.assertEqual(refusal, "final")
+                self.assertEqual(read.call_count, 1 if refusal == "initial" else 2)
+                create.assert_called_once_with()
+                session.close.assert_called_once_with()
+                self.assert_cleaned(("close", "session"))
+
+    def test_inventory_unconfirmed_close_rejects_and_still_removes_stores(self):
+        session = trust_session.Session()
+        session.current = Mock(closed=False)
+        session.current.close.side_effect = lambda: self.events.append(("close", "connection"))
+        with (
+            patch.object(trust_session, "Session", return_value=session),
+            self.assertRaisesRegex(Rejected, "^trust_session_cleanup_unconfirmed$"),
+        ):
+            with self.release(inventory=True):
+                self.assertFalse(session.closed)
+        self.assertTrue(session.closed)
+        session.current.close.assert_called_once_with()
+        self.assert_cleaned(("close", "connection"))
+
+    def test_inventory_failed_traffic_rechecks_before_closing_session(self):
+        with patch.object(trust_session, "Session", autospec=True) as create:
+            session = create.return_value
+            session.close.side_effect = lambda: self.events.append(("close", "session"))
+            self.reader.check.side_effect = lambda loaded: self.events.append(("check", "head"))
+            with self.assertRaisesRegex(RuntimeError, "traffic failed"):
+                with self.release(inventory=True):
+                    raise RuntimeError("traffic failed")
+            session.close.assert_called_once_with()
+            self.assert_cleaned(("check", "head"), ("check", "head"), ("close", "session"))
+
+    def test_inventory_requires_literal_true_and_keyword(self):
+        with self.assertRaises(TypeError):
+            with native.stable_release(self.root, self.state, self.image, "a", self.features, True):
+                self.fail("positional inventory flag accepted")
+        with patch.object(trust_session, "Session") as create:
+            for options in ({}, {"inventory": False}, {"inventory": 1}):
+                with (
+                    self.subTest(options=options),
+                    patch.object(native.trust_authority, "read") as read,
+                ):
+                    with self.release(**options):
+                        lease = native.release_reader.Reader.call_args.kwargs["trust_lease"]
+                        lease.reader()
+                        read.assert_called_once_with(
+                            self.state / "controlled-trust/storage-clients/serving",
+                            "local-cpu",
+                            lease.root,
+                        )
+                    create.assert_not_called()
+
+    def test_inventory_fresh_reads_and_separate_session_per_stable_engine(self):
+        sessions = [trust_session.Session(), trust_session.Session()]
+        with patch.object(trust_session, "Session", side_effect=sessions) as create:
+            for session in sessions:
+                self.events.clear()
+                with (
+                    patch.object(native.trust_authority, "read", autospec=True) as read,
+                    self.release(inventory=True) as (engine, _, _),
+                ):
+                    reader = native.release_reader.Reader.call_args
+                    self.assertEqual(
+                        reader.args, (self.state / "controlled-models/storage-clients/serving",)
+                    )
+                    self.assertNotIn("connection_factory", reader.kwargs)
+                    lease = reader.kwargs["trust_lease"]
+                    results = [({"version": 1}, 100), ({"version": 2}, 101)]
+                    read.side_effect = results
+                    self.assertEqual([lease.reader(), lease.reader()], results)
+                    expected = call(
+                        self.state / "controlled-trust/storage-clients/serving",
+                        "local-cpu",
+                        lease.root,
+                        connection_factory=session.connection,
+                    )
+                    self.assertEqual(read.call_args_list, [expected, expected])
+                    engine.close()
+                    self.assertFalse(session.closed)
+                self.assertTrue(session.closed)
+                self.assert_cleaned()
+            self.assertEqual(create.call_args_list, [call(), call()])
 
     def test_controlled_signed_release_and_independent_real_onnx_golden(self):
         self.variant.side_effect = native_variant

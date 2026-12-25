@@ -3,7 +3,7 @@
 import math
 import re
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -21,6 +21,7 @@ from mlsecops import (
     storage_restore,
     trust,
     trust_authority,
+    trust_session,
 )
 from mlsecops.contracts import (
     Rejected,
@@ -143,7 +144,10 @@ def actual_candidate(root, state, image, campaign, proposal_pin, features, *, re
         )
     )
     try:
-        with disposable(root, state, campaign, "canary-candidate-trust", 15446) as authority:
+        with (
+            disposable(root, state, campaign, "canary-candidate-trust", 15446) as authority,
+            ExitStack() as stack,
+        ):
             key = safe_child(authority, "keys/qualification.pem")
             public_root = signing.create_key(key)
             environment = context["policy"]["environment"]
@@ -174,6 +178,12 @@ def actual_candidate(root, state, image, campaign, proposal_pin, features, *, re
             )
             update = partial(_trust_update, authority, key, policy, public_root, environment, read)
             before, initial = update(1, [])
+            # Only M19 lease reads share a transport. Both update readbacks stay independent.
+            lease_read = read
+            if revoke_dataset is True:
+                session = trust_session.Session()
+                stack.callback(session.close)
+                lease_read = partial(read, connection_factory=session.connection)
             reader = CandidateReader(
                 client,
                 context=context,
@@ -184,7 +194,7 @@ def actual_candidate(root, state, image, campaign, proposal_pin, features, *, re
                 expected_permit=policy,
                 expected_campaign=campaign,
                 trust_lease=trust.Lease(
-                    read, trusted_root=public_root, environment=environment, minimum_version=1
+                    lease_read, trusted_root=public_root, environment=environment, minimum_version=1
                 ),
             )
             lineage = audit_lineage.from_verified_package(

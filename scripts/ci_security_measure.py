@@ -24,6 +24,7 @@ TRANSITION = "evidence/M23-delivery-transition.json"
 _TIMING = ContextVar("security_timing", default=None)
 _PHASES = (
     "handoff",
+    "handoff_ready",
     "sources",
     "setup_start",
     "setup_ready",
@@ -141,7 +142,7 @@ def _prepare_serving():
         raise Rejected("M23_preparation_failed") from None
 
 
-def measure(root, *, owner):
+def measure(root, *, owner, handoff=None):
     """Capture on live source SQL, then retire M23 authorities via the existing transition."""
     producer.hosted()
     final.need(not any(k.startswith("M23_") for k in os.environ), "security-inherited")
@@ -157,8 +158,28 @@ def measure(root, *, owner):
         values = _fresh(root, state, owner)
         pins, env, original = _original(state, owner, values)
         _claim(state)
+        handoff_pin = None
+        attempted = False
+
+        def replace_in_parent():
+            nonlocal attempted, handoff_pin
+            final.need(not attempted, "security-repeat")
+            attempted = True
+            # No command files, environment pins or replacement hooks enter the workers.
+            _fresh(root, state, owner)
+            inventory._unchanged(state, owner["freeze"], pins)
+            handoff_pin = delivery.schema.hexadecimal(handoff())
+            final.pinned(safe_child(state, "evidence/controller-serving-handoff.json"), handoff_pin)
+            _fresh(root, state, owner)
+            inventory._unchanged(state, owner["freeze"], pins)
+            return True
 
         def recheck(count):
+            if handoff is not None:
+                final.need(handoff_pin is not None, "security-handoff-missing")
+                final.pinned(
+                    safe_child(state, "evidence/controller-serving-handoff.json"), handoff_pin
+                )
             final.need("GITHUB_OUTPUT" not in os.environ, "security-output")
             final.same(
                 {k: v for k, v in os.environ.items() if k.startswith("M23_")},
@@ -173,9 +194,15 @@ def measure(root, *, owner):
         # Keep native source dependencies out of pre-proposal controller imports.
         from mlsecops.security_gate_sources import parallel_observers
 
+        options = {"before_prepare": replace_in_parent} if handoff is not None else {}
         for count, stage in enumerate(delivery.STAGES, 1):
             mark(stage)
-            with parallel_observers(prepare_serving=True) if stage == "sources" else nullcontext():
+            scope = (
+                parallel_observers(prepare_serving=True, **options)
+                if stage == "sources"
+                else nullcontext()
+            )
+            with scope:
                 result = delivery.capture(root, state, stage, os.environ)
             require_fields(result, ("sha256", "delivery"))
             for name, field in ((stage, "sha256"), (stage + "_delivery", "delivery")):

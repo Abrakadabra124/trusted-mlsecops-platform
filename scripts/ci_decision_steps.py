@@ -51,7 +51,9 @@ def execute(root, action):
                 )
             elif action == "security":
                 pin = object_id(
-                    security.start(root, isolation_pin=object_id(env["M05_ORIGINAL_RECEIPT"]))
+                    security.start(
+                        root, isolation_pin=object_id(env["M05_ORIGINAL_RECEIPT"]), overlap=True
+                    )
                 )
             elif action == "retire":
                 security.clusters.cleanup(root)

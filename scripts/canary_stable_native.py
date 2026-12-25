@@ -11,6 +11,7 @@ from mlsecops import (
     serving,
     trust,
     trust_authority,
+    trust_session,
 )
 from mlsecops.contracts import Rejected, canonical, digest
 from mlsecops.datasets import validate_features
@@ -42,7 +43,7 @@ def _check_head(reader, binding, expires):
 
 
 @contextmanager
-def stable_release(root, state, image, campaign, features):
+def stable_release(root, state, image, campaign, features, *, inventory=False):
     """Yield an inactive Engine, independent Golden and the five public binding fields.
 
     The caller must nest its HTTP lifespan inside this context. The signed positive
@@ -111,8 +112,15 @@ def stable_release(root, state, image, campaign, features):
         )
 
         trust_client = authority / "storage-clients/serving"
+        read_options = {}
+        if inventory is True:
+            # The final head check still needs fresh trust after the HTTP engine closes.
+            session = trust_session.Session()
+            cleanups.callback(session.close)
+            read_options["connection_factory"] = session.connection
+
         lease = trust.Lease(
-            lambda: trust_authority.read(trust_client, "local-cpu", public),
+            lambda: trust_authority.read(trust_client, "local-cpu", public, **read_options),
             trusted_root=public,
             environment="local-cpu",
             minimum_version=1,

@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from mlsecops import cluster, kube_storage, storage_bootstrap, storage_pki
 from mlsecops.contracts import Rejected, bounded_read, digest, read_json, write_json
@@ -17,6 +17,7 @@ from scripts.ci_consumer_native_qualification import DockerBoundary, workspace
 from scripts.ci_producer_cluster_qualification import OWNER, SOURCE
 
 PHASES = ("M13", "M14", "M15")
+ALL_IDS = ["ps", "--all", "--quiet", "--no-trunc"]
 SQL_ID = "1" * 64
 IDS = {phase: str(i + 2) * 64 for i, phase in enumerate(PHASES)}
 
@@ -246,6 +247,107 @@ class ServingRecoveryTests(unittest.TestCase):
             result = self.load().cleanup()
             self.assertFalse(result["M13"])
             self.assertFalse(any(action[0] == "rm" for action in self.docker.mutations))
+
+    def test_unrelated_container_vanishes_during_both_id_checks_on_transition(self):
+        pin = self.active()
+        transient = ["e" * 64, "f" * 64]
+        listed = []
+
+        def disappear(args, **kwargs):
+            if args != ALL_IDS:
+                return self.docker.docker(args, **kwargs)
+            handle = transient[len(listed)]
+            self.docker.add(handle, "temporary-trust", {})
+            result = self.docker.docker(args, **kwargs)
+            del self.docker.rows[handle]
+            listed.append(handle)
+            return result
+
+        with patch.object(storage_bootstrap, "docker", side_effect=disappear) as docker:
+            self.life.transition(self.state, "M13", pin)
+        self.assertEqual(listed, transient)
+        for handle in transient:
+            self.assertNotIn(
+                call(["container", "inspect", handle], check=False), docker.call_args_list
+            )
+        self.assertEqual(
+            self.docker.mutations, [("rm", "--force", IDS["M13"]), ("volume", "rm", "M13-volume")]
+        )
+        self.assertIn(IDS["M14"], self.docker.rows)
+        self.assertTrue(self.docker.rows[SQL_ID]["State"]["Running"])
+
+    def test_invalid_or_duplicate_unrelated_id_rejects_entire_list_before_inspect(self):
+        self.active()
+        witness = self.life._witness("M13")
+
+        def corrupt(args, **kwargs):
+            result = self.docker.docker(args, **kwargs)
+            if args == ALL_IDS:
+                result.stdout += b"\n" + bad.encode()
+            return result
+
+        for bad in ("f" * 12, "g" * 64, SQL_ID):
+            with (
+                self.subTest(bad=bad),
+                patch.object(storage_bootstrap, "docker", side_effect=corrupt) as docker,
+            ):
+                with self.assertRaises(Rejected):
+                    witness.delete_cluster()
+                self.assertEqual(docker.call_args, call(ALL_IDS))
+                self.assertFalse(self.docker.mutations)
+
+    def test_renamed_and_unlabelled_recorded_node_fails_identity_check(self):
+        self.active()
+        node = self.docker.rows[IDS["M13"]]
+        node["Name"] = "/renamed"
+        node["Config"]["Labels"] = {}
+        with patch.object(storage_bootstrap, "inspect", wraps=storage_bootstrap.inspect) as inspect:
+            with self.assertRaises(Rejected):
+                self.life._witness("M13").delete_cluster()
+            inspect.assert_called_once_with("container", IDS["M13"])
+        self.assertFalse(self.docker.mutations)
+
+    def test_changed_recorded_identity_blocks_deletion(self):
+        self.active()
+        record = self.record("M13")
+        record["cluster"]["containers"][IDS["M13"]]["id"] = "f" * 64
+        write_json(self.producer / self.module.DIRECTORY / "M13" / recovery.RECORD, record)
+        with self.assertRaises(Rejected):
+            self.load()._witness("M13").delete_cluster()
+        self.assertFalse(self.docker.mutations)
+        self.assertEqual(self.record("M13"), record)
+
+    def test_hidden_recorded_id_after_remove_blocks_volume_delete(self):
+        self.active()
+
+        def still_live(args, **kwargs):
+            result = self.docker.docker(args, **kwargs)
+            if args[0] == "rm":
+                self.docker.add(IDS["M13"], "renamed", {})
+            return result
+
+        with patch.object(storage_bootstrap, "docker", side_effect=still_live):
+            with self.assertRaises(Rejected):
+                self.life._witness("M13").delete_cluster()
+        self.assertEqual(self.docker.mutations, [("rm", "--force", IDS["M13"])])
+        self.assertIn("M13-volume", self.docker.volumes)
+
+    def test_new_unlabelled_volume_user_after_remove_blocks_volume_delete(self):
+        self.active()
+        foreign = "f" * 64
+
+        def attach(args, **kwargs):
+            result = self.docker.docker(args, **kwargs)
+            if args[0] == "rm":
+                self.docker.add(foreign, "unrelated", {})
+                self.docker.rows[foreign]["Mounts"] = [dict(Type="volume", Name="M13-volume")]
+            return result
+
+        with patch.object(storage_bootstrap, "docker", side_effect=attach):
+            with self.assertRaises(Rejected):
+                self.life._witness("M13").delete_cluster()
+        self.assertEqual(self.docker.mutations, [("rm", "--force", IDS["M13"])])
+        self.assertIn("M13-volume", self.docker.volumes)
 
     def test_out_of_order_duplicate_and_unknown_phases_fail_closed(self):
         with self.assertRaises(Rejected):

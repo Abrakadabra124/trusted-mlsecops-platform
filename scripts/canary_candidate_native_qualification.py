@@ -21,6 +21,7 @@ from mlsecops import (
     signing,
     storage,
     trust,
+    trust_session,
 )
 from mlsecops.contracts import Rejected, canonical, decode, digest, write_json
 from mlsecops.datasets import FEATURES
@@ -108,8 +109,17 @@ class ActualCandidate(unittest.TestCase):
         self.disposable = self.mock(candidate, "disposable", side_effect=self.open_trust)
         self.install = self.mock(candidate.trust_authority, "install")
         self.update = self.mock(candidate.trust_authority, "update", side_effect=self.update_trust)
+        self.authority_read = candidate.trust_authority.read
         self.read = self.mock(candidate.trust_authority, "read", side_effect=self.read_trust)
         self.versions = []
+        self.mock(storage, "connection_materials", return_value=({"user": "ml_serving"}, {}))
+        self.connect = self.mock(storage, "connect")
+        self.transport = self.connect.return_value
+        self.transport.closed = False
+        self.transport.close.side_effect = self.close_transport
+        self.mock(trust_session, "time", monotonic=Mock(return_value=0))
+        self.session = trust_session.Session()
+        self.new_session = self.mock(trust_session, "Session", return_value=self.session)
 
     def mock(self, target, name, **options):
         return self.enterContext(patch.object(target, name, **options))
@@ -124,6 +134,10 @@ class ActualCandidate(unittest.TestCase):
             yield self.authority
         finally:
             shutil.rmtree(self.authority)
+
+    def close_transport(self):
+        self.assertTrue(self.authority.is_dir(), "transport closed after storage teardown")
+        self.transport.closed = True
 
     def update_trust(self, state, policy_sha256, key, *, revoked_artifacts=()):
         self.assertEqual(state, self.authority)
@@ -147,10 +161,22 @@ class ActualCandidate(unittest.TestCase):
             "reused": False,
         }
 
-    def read_trust(self, client, environment, public):
+    def read_trust(self, client, environment, public, *, connection_factory=None):
         self.assertEqual(client, self.authority / "storage-clients/serving")
         self.install.assert_called_once_with(self.authority, environment, public)
-        return self.versions[-1], int(time.time())
+        if connection_factory is None:
+            return self.versions[-1], int(time.time())
+        content = canonical(self.versions[-1])
+        self.transport.execute.return_value.fetchone.return_value = (
+            public,
+            len(self.versions),
+            digest(content),
+            content,
+            int(time.time()),
+        )
+        return self.authority_read(
+            client, environment, public, connection_factory=connection_factory
+        )
 
     def predict(self, image, request, *, timeout):
         self.assertEqual(image, self.source["image_id"])
@@ -246,6 +272,9 @@ class ActualCandidate(unittest.TestCase):
         )
         with self.assertRaises(Rejected):
             revoke()
+        self.new_session.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertTrue(all(not call.kwargs for call in self.read.call_args_list))
         self.assertEqual(self.update.call_count, 2)
         self.assertEqual(set(proof), {"root", "before", "after"})
         self.assertEqual(proof["root"], binding["trust_root"])
@@ -309,6 +338,88 @@ class ActualCandidate(unittest.TestCase):
             create.assert_called_once_with(self.fixture.release["model"], self.source["image_id"])
             worker.start.assert_called_once()
             worker.close.assert_called_once()
+
+    def test_dataset_session_closes_on_reader_setup_failure_before_yield(self):
+        def fail_reader(*args, trust_lease, **kwargs):
+            trust_lease.refresh()
+            raise RuntimeError("reader failed")
+
+        with (
+            patch.object(candidate, "CandidateReader", side_effect=fail_reader),
+            self.assertRaisesRegex(RuntimeError, "reader failed"),
+            self.open(revoke_dataset=True),
+        ):
+            self.fail("unexpected yield")
+        self.new_session.assert_called_once_with()
+        self.transport.close.assert_called_once_with()
+        self.assertTrue(self.session.closed)
+        self.assertFalse(self.authority.exists())
+
+    def test_dataset_session_closes_on_caller_failure_after_yield(self):
+        with (
+            self.assertRaisesRegex(RuntimeError, "traffic stopped"),
+            self.open(revoke_dataset=True) as (engine, _, _, revoke),
+        ):
+            engine.reader.trust.refresh()
+            raise RuntimeError("traffic stopped")
+        self.transport.close.assert_called_once_with()
+        self.assertTrue(self.transport.closed)
+        self.assertFalse(self.authority.exists())
+        with self.assertRaisesRegex(Rejected, "canary_candidate_revocation_closed"):
+            revoke()
+
+    def test_dataset_unconfirmed_transport_close_rejects_cleanup(self):
+        self.transport.close.side_effect = None
+        with (
+            self.assertRaisesRegex(Rejected, "trust_session_cleanup_unconfirmed"),
+            self.open(revoke_dataset=True) as (engine, _, _, _),
+        ):
+            engine.reader.trust.refresh()
+        self.assertFalse(self.authority.exists())
+        self.assertEqual(self.ledger.call_count, 2)
+
+    def test_dataset_lease_sees_new_version_and_rejects_replay_on_same_transport(self):
+        with self.open(revoke_dataset=True) as (engine, _, _, _):
+            reader = engine.reader
+            loaded = reader.load()
+            self.assertEqual(reader.check(loaded)["version"], 1)
+            # Advance the synthetic authority independently of the one-shot revoke callback.
+            self.update_trust(*self.update.call_args.args)
+            self.assertEqual(reader.check(loaded)["version"], 2)
+            self.versions.pop()
+            with self.assertRaisesRegex(Rejected, "trust_version_replay"):
+                reader.check(loaded)
+            self.assertIsNone(reader.current)
+            self.assertEqual(self.connect.call_count, 1)
+            self.assertEqual(self.transport.execute.call_count, 5)
+
+    def test_dataset_lease_reuses_only_transport_and_observes_revocation(self):
+        with self.open(revoke_dataset=True) as (engine, _, _, revoke):
+            reader = engine.reader
+            loaded = reader.load()
+            for expected_reads in (3, 4):
+                self.assertEqual(reader.check(loaded)["version"], 1)
+                self.assertEqual(self.transport.execute.call_count, expected_reads)
+            proof = revoke()
+            self.assertEqual(self.transport.execute.call_count, 4)
+            with self.assertRaisesRegex(Rejected, "trust_artifact_revoked"):
+                reader.check(loaded)
+            self.assertEqual(reader.trust.floor, 2)
+            self.assertEqual(reader.trust.observed_digest, digest(canonical(proof["after"])))
+            self.assertIsNone(reader.current)
+            self.assertEqual(self.transport.execute.call_count, 5)
+            lease = {"connection_factory": self.session.connection}
+            self.assertEqual(
+                [call.kwargs for call in self.read.call_args_list],
+                [{}, lease, lease, lease, lease, {}, lease],
+            )
+            self.new_session.assert_called_once_with()
+            self.connect.assert_called_once_with(self.authority / "storage-clients/serving")
+            self.assertFalse(self.transport.closed)
+        self.transport.close.assert_called_once_with()
+        self.assertTrue(self.transport.closed)
+        with self.assertRaisesRegex(Rejected, "trust_session_closed"):
+            reader.trust.refresh()
 
     def test_dataset_ancestor_from_signed_projection_refuses_the_loaded_candidate(self):
         from mlsecops import inventory_gate
