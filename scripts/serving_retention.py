@@ -38,8 +38,11 @@ def window(values, clock, minimum=MINIMUM_SECONDS):
     """Reserve the existing maximum qualification window, without changing expiry."""
     current = math.ceil(time.time()) if clock is None else clock
     issued, expires = values["proposal_issued_at"], values["proposal_expires_at"]
-    delivery.require(type(current) is int and issued <= current < expires)
-    delivery.require(current >= values["captured_at"] and expires - current >= minimum)
+    # The public diagnostic retains only source locations. Keep distinct refusal sites.
+    delivery.require(type(current) is int and issued <= current)
+    delivery.require(current < expires)
+    delivery.require(current >= values["captured_at"])
+    delivery.require(expires - current >= minimum)
     return current
 
 

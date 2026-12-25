@@ -121,6 +121,50 @@ class Invocation(unittest.TestCase):
         self.call("retire", 1)
         self.assertFalse(self.output.exists())
 
+    def test_post_proposal_failures_preserve_refusal_and_only_report_public_sites(self):
+        calls = {
+            "security": self.stub(steps.security, "start"),
+            "capture": self.capture,
+            "inventory": self.stub(steps.inventory, "start"),
+            "retire": self.stub(steps.security.clusters, "cleanup"),
+        }
+
+        def refuse(*args, **kwargs):
+            raise Rejected("PRIVATE\n::error::not-a-receipt")
+
+        for action, mock in calls.items():
+            mock.side_effect = refuse
+            with self.subTest(action=action):
+                first, second = self.call(action, 1).splitlines()
+                self.assertEqual(first, "decision_" + action + "=failed")
+                data = json.loads(second)
+                sites = data.pop("failure_sites")
+                self.assertEqual(
+                    data,
+                    dict(scope="decision-diagnostic", stage=action, release_ready=False),
+                )
+                self.assertTrue(sites)
+                self.assertNotIn("::error::", second)
+                self.assertFalse(self.output.exists())
+
+    def test_pending_proposal_reserve_and_expiry_are_distinct_refusals(self):
+        from scripts import serving_retention as retention
+
+        packet = dict(proposal_issued_at=100, captured_at=110, proposal_expires_at=1900)
+        self.assertEqual(retention.window(packet, 1300), 1300)
+        start = self.stub(steps.security, "start")
+        locations = []
+        for moment in (109, 1301, 1900):
+            start.side_effect = lambda *args, clock=moment, **kwargs: retention.window(
+                packet, clock
+            )
+            _, row = self.call("security", 1).splitlines()
+            sites = json.loads(row)["failure_sites"]
+            (site,) = [s for s in sites if s["source_file"] == "scripts/serving_retention.py"]
+            locations.append(site["source_line"])
+        self.assertEqual(len(set(locations)), 3)
+        self.assertFalse(self.output.exists())
+
     def test_security_measurement_exports_only_its_masked_receipt(self):
         run = self.stub(steps.security, "start")
         run.return_value = "c" * 64

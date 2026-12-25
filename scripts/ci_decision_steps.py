@@ -123,6 +123,14 @@ def main(argv=None):
             details = _statistical_failure(error)
             print(canonical(details).decode())
             return 2 if details["cause"] == "unavailable" else 1
+        if action in ("security", "capture", "inventory", "retire"):
+            details = dict(
+                scope="decision-diagnostic",
+                stage=action,
+                failure_sites=failure_sites(error),
+                release_ready=False,
+            )
+            print(canonical(details).decode())
         return 1
     print("decision_" + action + "=pass")
     return 0
