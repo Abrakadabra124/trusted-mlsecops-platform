@@ -320,8 +320,10 @@ class StoragePreflight(unittest.TestCase):
 
 class StorageLiveState(unittest.TestCase):
     pvc_get = ["get", "pvc", "postgres-data", "-n", kube_storage.NAMESPACE, "-o", "json"]
+    claim_key = f"PersistentVolumeClaim/{kube_storage.NAMESPACE}/postgres-data"
 
     def setUp(self):
+        self.marker = {"resources": {self.claim_key: "claim-1"}, "ready": False}
         self.claim = {
             "metadata": {"uid": "claim-1"},
             "spec": {"volumeName": "data-42"},
@@ -386,13 +388,14 @@ class StorageLiveState(unittest.TestCase):
                 },
             ],
         }
-        marker = {}
+        marker = self.marker.copy()
         for uid in ("pod-1", "pod-2"):
             self.pod["metadata"]["uid"] = uid
             self.requests.clear()
             self.admin.reset_mock()
-            marker = kube_storage.live_state("state", marker)
-            self.assertEqual(marker, {"volume_uid": "volume-1", "pod_uid": uid})
+            live = kube_storage.live_state("state", marker)
+            self.assertEqual(live, {"volume_uid": "volume-1", "pod_uid": uid})
+            marker.update(live, ready=True)
             self.assertEqual(self.admin.call_count, 2)
             self.assertEqual(len(self.requests), 2)
             self.assertEqual(
@@ -401,7 +404,7 @@ class StorageLiveState(unittest.TestCase):
             )
 
     def test_replaced_claim_on_next_read_stops_before_admin(self):
-        marker = kube_storage.live_state("state", {})
+        marker = {**self.marker, **kube_storage.live_state("state", self.marker)}
         self.admin.reset_mock()
         self.claim["metadata"]["uid"] = "claim-2"
         with self.assertRaisesRegex(
@@ -410,9 +413,33 @@ class StorageLiveState(unittest.TestCase):
             kube_storage.live_state("state", marker)
         self.admin.assert_not_called()
 
+    def test_fresh_claim_and_matching_volume_must_still_have_the_recorded_uid(self):
+        for saved, current in (
+            ("claim-1", "replacement"),
+            ("claim-1", None),
+            (None, "claim-1"),
+            ("", ""),
+            (True, True),
+        ):
+            resources = {} if saved is None else {self.claim_key: saved}
+            metadata = {} if current is None else {"uid": current}
+            self.requests.clear()
+            self.admin.reset_mock()
+            self.admin.side_effect = [kube_storage.SERVER_VERSION_CHECKSUMS, "0"]
+            with (
+                self.subTest(saved=saved, current=current),
+                patch.dict(self.marker, resources=resources),
+                patch.dict(self.claim, metadata=metadata),
+                patch.dict(self.volume["spec"]["claimRef"], uid=current),
+            ):
+                self.assert_rejected_before_admin(
+                    "cluster_storage_volume_identity_or_retention_changed"
+                )
+                self.assertEqual(len(self.requests), 2)
+
     def assert_rejected_before_admin(self, reason):
         with self.assertRaisesRegex(Rejected, f"^{reason}$"):
-            kube_storage.live_state("state", {"volume_uid": "volume-1"})
+            kube_storage.live_state("state", {**self.marker, "volume_uid": "volume-1"})
         self.admin.assert_not_called()
 
     def test_unbound_or_unnamed_claim_stops_after_pvc(self):
@@ -448,7 +475,7 @@ class StorageLiveState(unittest.TestCase):
                 self.admin.reset_mock()
                 self.admin.side_effect = responses
                 with self.assertRaisesRegex(Rejected, f"^{reason}$"):
-                    kube_storage.live_state("state", {"volume_uid": "volume-1"})
+                    kube_storage.live_state("state", {**self.marker, "volume_uid": "volume-1"})
                 self.assertEqual(self.admin.call_count, len(responses))
 
     def test_pod_readiness_and_template_guard_admin(self):

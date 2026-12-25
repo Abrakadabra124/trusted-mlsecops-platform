@@ -229,12 +229,13 @@ def live(state, marker, *, target=Target.PRIMARY):
         raise Rejected("trust_volume_unbound")
     volume, pod = kube_storage.volume_and_pod(state, volume_name, target.namespace)
     spec = (volume or {}).get("spec", {})
+    binding = spec.get("claimRef", {})
     if (
         spec.get("persistentVolumeReclaimPolicy") != "Retain"
         or spec.get("storageClassName") != CLASS
-        or spec.get("claimRef", {}).get("uid") != claim["metadata"]["uid"]
-        or spec.get("claimRef", {}).get("namespace") != target.namespace
-        or spec.get("claimRef", {}).get("name") != "postgres-data"
+        or not kube_storage.postgres_claim_matches(marker, target.namespace, claim, binding)
+        or binding.get("namespace") != target.namespace
+        or binding.get("name") != "postgres-data"
         or (marker.get("volume_uid") and marker["volume_uid"] != volume["metadata"]["uid"])
     ):
         raise Rejected("trust_volume_binding_changed")

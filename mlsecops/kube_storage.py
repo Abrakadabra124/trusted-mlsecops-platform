@@ -189,6 +189,22 @@ def volume_and_pod(state, volume_name, namespace):
     )
 
 
+def postgres_claim_matches(marker, namespace, claim, binding):
+    # The current claim and volume can agree after a rebind. Require the original UID.
+    resources = marker.get("resources")
+    metadata = claim.get("metadata")
+    if not isinstance(resources, dict) or not isinstance(metadata, dict):
+        return False
+    uid = resources.get(f"PersistentVolumeClaim/{namespace}/postgres-data")
+    return (
+        type(uid) is str
+        and bool(uid)
+        and metadata.get("uid") == uid
+        and isinstance(binding, dict)
+        and binding.get("uid") == uid
+    )
+
+
 def live_state(state, marker):
     claim = decode(
         kubectl(state, ["get", "pvc", "postgres-data", "-n", NAMESPACE, "-o", "json"]).stdout
@@ -201,7 +217,7 @@ def live_state(state, marker):
     if (
         volume["spec"].get("persistentVolumeReclaimPolicy") != "Retain"
         or volume["spec"].get("storageClassName") != CLASS
-        or binding.get("uid") != claim["metadata"]["uid"]
+        or not postgres_claim_matches(marker, NAMESPACE, claim, binding)
         or binding.get("namespace") != NAMESPACE
         or binding.get("name") != "postgres-data"
         or (marker.get("volume_uid") and marker["volume_uid"] != volume["metadata"]["uid"])

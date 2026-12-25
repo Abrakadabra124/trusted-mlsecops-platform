@@ -301,7 +301,8 @@ class KubernetesTrustContracts(unittest.TestCase):
             "spec": postgres("a" * 32)["spec"]["template"]["spec"],
             "status": {"conditions": [{"type": "Ready", "status": "True"}]},
         }
-        return claim, volume, pod
+        key = f"PersistentVolumeClaim/{target.namespace}/postgres-data"
+        return claim, volume, pod, {"volume_uid": "pv", "resources": {key: "pvc"}}
 
     @contextmanager
     def live_transport(self, target, claim, items=None, *, responses=()):
@@ -351,7 +352,7 @@ class KubernetesTrustContracts(unittest.TestCase):
 
     def test_live_validation_requires_bound_owned_volume_restricted_ready_pod_and_sql(self):
         for target in kube_trust.Target:
-            claim, volume, pod = self.live_fixture(target)
+            claim, volume, pod, marker = self.live_fixture(target)
             with (
                 self.subTest(target=target),
                 self.live_transport(
@@ -359,13 +360,49 @@ class KubernetesTrustContracts(unittest.TestCase):
                 ),
             ):
                 self.assertEqual(
-                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target),
+                    kube_trust.live(self.state, marker, target=target),
+                    {"volume_uid": "pv", "pod_uid": "pod"},
+                )
+
+    def test_fresh_claim_must_match_saved_uid_in_the_selected_namespace(self):
+        for target in kube_trust.Target:
+            claim, volume, pod, marker = self.live_fixture(target)
+            other = next(t for t in kube_trust.Target if t != target)
+            foreign_key = f"PersistentVolumeClaim/{other.namespace}/postgres-data"
+            for saved, metadata in (
+                (marker, {"uid": "replacement"}),
+                (marker, {}),
+                (marker, None),
+                ({"volume_uid": "pv"}, {"uid": "pvc"}),
+                ({"resources": {foreign_key: "pvc"}}, {"uid": "pvc"}),
+            ):
+                with (
+                    self.subTest(target=target, saved=saved, metadata=metadata),
+                    patch.dict(claim, metadata=metadata),
+                    patch.dict(volume["spec"]["claimRef"], uid=(metadata or {}).get("uid")),
+                    self.live_transport(target, claim, [pod, volume]),
+                    self.assertRaisesRegex(Rejected, "^trust_volume_binding_changed$"),
+                ):
+                    kube_trust.live(self.state, saved, target=target)
+
+    def test_first_live_read_uses_claim_pin_before_volume_uid_is_saved(self):
+        for target in kube_trust.Target:
+            claim, volume, pod, marker = self.live_fixture(target)
+            first = {"ready": False, "resources": marker["resources"]}
+            with (
+                self.subTest(target=target),
+                self.live_transport(
+                    target, claim, [pod, volume], responses=["180007:on", "0", "f"]
+                ),
+            ):
+                self.assertEqual(
+                    kube_trust.live(self.state, first, target=target),
                     {"volume_uid": "pv", "pod_uid": "pod"},
                 )
 
     def test_live_rejects_unbound_claim_before_readback_or_sql(self):
         for target in kube_trust.Target:
-            claim, _, _ = self.live_fixture(target)
+            claim, _, _, marker = self.live_fixture(target)
             for invalid in (
                 None,
                 {**claim, "status": {"phase": "Pending"}},
@@ -376,11 +413,11 @@ class KubernetesTrustContracts(unittest.TestCase):
                     self.live_transport(target, invalid),
                     self.assertRaisesRegex(Rejected, "trust_volume_unbound"),
                 ):
-                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target)
+                    kube_trust.live(self.state, marker, target=target)
 
     def test_live_rejects_wrong_inventory_before_sql(self):
         for target in kube_trust.Target:
-            claim, volume, pod = self.live_fixture(target)
+            claim, volume, pod, marker = self.live_fixture(target)
             foreign = copy.deepcopy(pod)
             foreign["metadata"]["namespace"] = "foreign"
             for case, items in (
@@ -394,11 +431,11 @@ class KubernetesTrustContracts(unittest.TestCase):
                     self.live_transport(target, claim, items),
                     self.assertRaisesRegex(Rejected, "kube_resource_readback_inventory"),
                 ):
-                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target)
+                    kube_trust.live(self.state, marker, target=target)
 
     def test_live_rejects_resource_drift_before_sql(self):
         for target in kube_trust.Target:
-            claim, volume, pod = self.live_fixture(target)
+            claim, volume, pod, marker = self.live_fixture(target)
             binding = volume["spec"]["claimRef"]
             volume_error = "trust_volume_binding_changed"
             pod_error = "trust_pod_not_ready_or_changed"
@@ -420,7 +457,7 @@ class KubernetesTrustContracts(unittest.TestCase):
                     self.live_transport(target, claim, [pod, volume]),
                     self.assertRaisesRegex(Rejected, code),
                 ):
-                    kube_trust.live(self.state, {"volume_uid": "pv"}, target=target)
+                    kube_trust.live(self.state, marker, target=target)
 
     def test_live_rejects_sql_failures_after_readback(self):
         for responses, code in (
@@ -429,13 +466,13 @@ class KubernetesTrustContracts(unittest.TestCase):
             (["180007:on", "0", "t"], "trust_reader_has_model_storage_access"),
         ):
             for target in kube_trust.Target:
-                claim, volume, pod = self.live_fixture(target)
+                claim, volume, pod, marker = self.live_fixture(target)
                 with (
                     self.subTest(target=target, code=code),
                     self.live_transport(target, claim, [pod, volume], responses=responses),
                     self.assertRaisesRegex(Rejected, code),
                 ):
-                    kube_trust.live(self.state, {}, target=target)
+                    kube_trust.live(self.state, marker, target=target)
 
     def test_operator_execution_uses_only_trust_namespace_and_constant_cli_errors(self):
         with patch.object(kube_trust, "binary_command", return_value=b"1\n") as execute:
