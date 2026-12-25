@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mlsecops import signing
-from mlsecops.contracts import Rejected, canonical, digest
+from mlsecops.contracts import Rejected, canonical, decode, digest
 from scripts import ci_campaign_handoff_qualification as campaign
 from scripts import ci_campaign_journal_qualification as journal_fixture
 from scripts import ci_campaign_terminal_qualification as terminal
@@ -520,10 +520,9 @@ class EncryptedPair(unittest.TestCase):
         self.assertEqual(operator.capture(folder, api=reader, key=key, **pins), tip)
         return reader, folder, pins
 
-    def test_eight_reports_survive_both_encrypted_transfers_and_directory_removal(self):
+    def encrypted_pair(self):
         import shutil
 
-        from mlsecops.contracts import decode
         from scripts import ci_primary_draft as draft
         from scripts import ci_primary_handoff as handoff
         from scripts import ci_primary_store_qualification as remote
@@ -621,7 +620,7 @@ class EncryptedPair(unittest.TestCase):
             plan_sha256=fx.args["plan_pin"],
         )
 
-        def assemble():
+        def assemble(*, recovery_pins=None):
             self.assertFalse(fx.pair.exists())
             self.assertFalse(fx.six.exists())
             return draft.assemble(
@@ -631,8 +630,16 @@ class EncryptedPair(unittest.TestCase):
                 config=config,
                 key=key,
                 tip_folder=folder,
+                recovery_pins=recovery_pins,
             )
 
+        return fx, api, caller, assemble
+
+    def test_eight_reports_survive_both_encrypted_transfers_and_directory_removal(self):
+        from scripts import ci_primary_draft as draft
+        from scripts import m18_combined_retention_qualification as joint
+
+        fx, api, caller, assemble = self.encrypted_pair()
         with redirect_stdout(io.StringIO()) as output:
             pair = fx.runtime / draft.STORE / "123456-1"
             # A lone ciphertext must not create even the first retained role.
@@ -672,5 +679,76 @@ class EncryptedPair(unittest.TestCase):
             self.assertFalse(damaged.exists())
             self.assertFalse(list(fx.runtime.glob("primary-restore-*")))
         self.assertEqual(output.getvalue(), "")
+        self.assertEqual(api.uploads, [])
+        self.assertEqual(caller.private.mutations, [])
+
+    def test_foreign_originals_refused_after_both_encrypted_transfers(self):
+        """Three distinct candidates. Never relabel the packets to manufacture a ten-report pass."""
+        import shutil
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+
+        from mlsecops import final_evidence as final
+        from scripts import ci_primary_draft as draft
+        from scripts.m18_canary_retention_qualification import OriginalCanary
+        from scripts.m18_recovery_retention_qualification import Retention
+
+        groups = (
+            ("M16", draft.combined.canary, OriginalCanary),
+            ("M17", draft.combined.recovery, Retention),
+        )
+        pins = {}
+        # Close each producer and its controlled infrastructure before opening the next.
+        with TemporaryDirectory() as staging:
+            for gate, reader, fixture in groups:
+                with ExitStack() as stack:
+                    stack.callback(fixture.doClassCleanups)
+                    fixture.setUpClass()
+                    child = fixture()
+                    stack.callback(child.doCleanups)
+                    child.setUp()
+                    result = child.result if gate == "M16" else child.capture()
+                    source = child.folder if gate == "M16" else child.archive
+                    pins[gate] = child.owner["pins"].copy()
+                    self.assertEqual(result, {gate: pins[gate]["report"]})
+                    shutil.copytree(source, Path(staging) / reader.STORE)
+                    if gate == "M17":
+                        # Check loss against its own owner so M16 cannot mask this refusal.
+                        (source / draft.combined.transfer.CAS / pins[gate]["report"]).unlink()
+                        with self.assertRaisesRegex(final.Missing, "material-missing"):
+                            reader.replay(child.root, source, **child.owner)
+                self.assertFalse(source.exists())
+
+            fx, api, caller, assemble = self.encrypted_pair()
+            for _, reader, _ in groups:
+                shutil.copytree(Path(staging) / reader.STORE, fx.runtime / reader.STORE)
+
+        for phase in ("import", "reread"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(final.Invalid, "^header$"):
+                assemble(recovery_pins=pins)
+            self.assertFalse(fx.output.exists())
+        pair = fx.runtime / draft.STORE / "123456-1"
+        for role in ("shared", "serving"):
+            final.blob(pair / role, fx.args[role + "_index_pin"])
+        # The combined replay stops at M16. Check M17 against the very same signed closure.
+        owner = fx.args["serving_owner"]
+        values, _ = draft.combined._frozen_values(fx.root, pair / "serving", owner)
+        for gate, reader, _ in groups:
+            report = decode(final.blob(fx.runtime / reader.STORE, pins[gate]["report"]))
+            self.assertNotEqual(report["policy_digest"], values["policy"])
+            self.assertNotEqual(
+                report["input_digests"]["qualified_candidate_model"],
+                values["qualified_candidate_model"],
+            )
+            with self.subTest(gate=gate), self.assertRaisesRegex(final.Invalid, "^header$"):
+                reader.replay(
+                    fx.root,
+                    fx.runtime / reader.STORE,
+                    pins=pins[gate],
+                    values=values,
+                    freeze=owner["freeze"],
+                    run_owner=owner["run_owner"],
+                )
+        self.assertFalse(list(fx.runtime.glob("primary-restore-*")))
         self.assertEqual(api.uploads, [])
         self.assertEqual(caller.private.mutations, [])
