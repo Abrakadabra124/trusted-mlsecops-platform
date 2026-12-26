@@ -280,6 +280,7 @@ def publish(
             originals = _isolation_pins(root, state, pin=isolation_pin, **binding)
             m18_criteria.verify_campaign_producer(state, originals, plan)
             preparation["isolation_pin"] = isolation_pin
+            preparation["recovery_plan"] = plan
         descriptor = journal._binding(descriptor, binding["run_owner"], source, trusted_public)[
             "journal"
         ]

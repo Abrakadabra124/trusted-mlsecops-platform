@@ -661,6 +661,11 @@ class CampaignWorkflowTests(unittest.TestCase):
             scope["stop"](state, "{}", True)
         stop.assert_called_once()
         write_json(ready, dict(status="ready", container_id=marker["container_id"]))
-        scope["stop"](state, "{}", True)
-        self.assertEqual(stop.call_count, 2)
-        self.assertEqual(offline.call_count, 2)
+        with patch.object(scope["ci_producer_recovery"], "stop_target") as target:
+            scope["stop"](state, "{}", True)
+            target.assert_called_once_with(state / ".runtime", marker)
+            target.side_effect = Rejected("recovery_target")
+            with self.assertRaisesRegex(Rejected, "recovery_target"):
+                scope["stop"](state, "{}", True)
+        self.assertEqual(stop.call_count, 3)
+        self.assertEqual(offline.call_count, 3)

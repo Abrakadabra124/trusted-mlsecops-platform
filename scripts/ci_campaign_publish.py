@@ -11,23 +11,49 @@ from scripts import ci_candidate_transfer as bridge
 from scripts import ci_producer_cluster as cluster_owner
 from scripts import m17_recovery_native as recovery
 from scripts import shared_serving_receipt as receipt
+from scripts.ci_producer_recovery import capture_recovery, verify_recovery
 
 _UNSET = object()
 
 
+def _remaining(root, state, prepared):
+    values, current = bridge._fresh(root, state, prepared["owner"])
+    for name in control.PHASES:
+        context = prepared["sealed"][name]["context"]
+        bridge._window(context, values, current)
+        if context["expires_at"] - current < 600:
+            raise Rejected("campaign_producer_remaining_window")
+
+
 def publish_original(
-    root, state, *, api, source_api, key, run_owner, source, checkpoint, isolation_pin=_UNSET
+    root,
+    state,
+    *,
+    api,
+    source_api,
+    key,
+    run_owner,
+    source,
+    checkpoint,
+    isolation_pin=_UNSET,
+    recovery_plan=_UNSET,
 ):
     """Return the verification key and a private cleanup receipt only after readback.
 
-    Only omission of isolation_pin permits a new proposal. An explicit pin requires M05.
+    Only omission of both inputs permits a new proposal. An explicit M05 pin
+    requires the plan already bound to the independent criteria inventory.
     source_api reads public run metadata. Only the private store receives api.
     The caller owns durable private checkpointing and cleanup on every exit.
     """
     if type(key) is not bytes or len(key) != 32 or not callable(checkpoint):
         raise Rejected("campaign_producer_inputs")
-    if isolation_pin is not _UNSET:
+    isolated = isolation_pin is not _UNSET
+    if isolated:
         object_id(isolation_pin)
+        if type(recovery_plan) is not dict or not recovery_plan:
+            raise Rejected("campaign_recovery_plan")
+    elif recovery_plan is not _UNSET:
+        raise Rejected("campaign_unexpected_recovery_plan")
 
     def authorize():
         guard.authorize(
@@ -37,7 +63,7 @@ def publish_original(
     authorize()
     marker = storage_bootstrap.validate(state)
     cluster_owner.cleanup(state)
-    if isolation_pin is _UNSET:
+    if not isolated:
         prepared = producer.prepare(root, state, key=key)
     else:
         prepared = producer.prepare_from_isolation(
@@ -49,11 +75,19 @@ def publish_original(
         or {k: owner["expected"][k] for k in source} != source
     ):
         raise Rejected("campaign_frozen_identity")
+    if isolated:
+        recovery_inputs = dict(owner=owner, plan=recovery_plan, isolation_pin=isolation_pin)
+        pin = capture_recovery(root, state, **recovery_inputs)
     recovery.stop_owned(state)
     if storage_bootstrap.validate(state) != marker:
         raise Rejected("campaign_producer_storage_changed")
     offline = receipt.offline_pin(state)
     origin = {k: marker[k] for k in ("workspace_id", "container_id")} | {"offline_pin": offline}
+    if isolated:
+        recovery_inputs.update(receipt_pin=object_id(pin), offline_pin=offline)
+        verify_recovery(root, state, **recovery_inputs)
+        # Restore can consume a significant part of the original qualification window.
+        _remaining(root, state, prepared)
     authorize()
     result = handoff.publish(
         api,
@@ -66,11 +100,8 @@ def publish_original(
     )
     if receipt.offline_pin(state) != offline:
         raise Rejected("campaign_producer_readback")
+    if isolated:
+        verify_recovery(root, state, **recovery_inputs)
     authorize()
-    values, current = bridge._fresh(root, state, owner)
-    for name in control.PHASES:
-        context = prepared["sealed"][name]["context"]
-        bridge._window(context, values, current)
-        if context["expires_at"] - current < 600:
-            raise Rejected("campaign_producer_remaining_window")
+    _remaining(root, state, prepared)
     return result

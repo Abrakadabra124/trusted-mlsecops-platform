@@ -8,6 +8,7 @@ from itertools import combinations
 from mlsecops import acceptance
 from mlsecops import final_evidence as final
 from mlsecops.contracts import canonical, decode, digest, require_fields, safe_child
+from mlsecops.storage import object_id
 from scripts import canary_rollout_native as rollout
 from scripts import ci_campaign_producer as producer
 from scripts import ci_candidate_transfer as bridge
@@ -110,6 +111,66 @@ def capture(root, state, owner, progress):
         publish("M17", result)
         retain("M17")
     return pins
+
+
+def verify_archives(root, state, *, owner, pins, values, plan) -> dict[str, int]:
+    """Replay both original archives against the producer's fresh identity before handoff."""
+    # The criteria module imports READERS to build its full campaign inventory.
+    from scripts import m18_criteria
+
+    final.same(producer.run_owner(), owner["run_owner"], "recovery-current-attempt")
+    require_fields(owner["expected"], bridge.transfer.IDENTITY)
+    final.subset(values, owner["expected"], "recovery-identity")
+    m18_criteria._campaign_source(values, plan)
+
+    # Validate both groups before either replay. Keep the caller's report pins
+    # independent of the mappings given to the readers and their return values.
+    require_fields(pins, READERS)
+    groups = {}
+    seen = set()
+    for gate, reader in READERS.items():
+        require_fields(pins[gate], reader.FIELDS)
+        groups[gate] = {k: object_id(pins[gate][k]) for k in reader.FIELDS}
+        for pin in groups[gate].values():
+            final.need(pin not in seen, "recovery-reused-pin")
+            seen.add(pin)
+
+    archives = {
+        gate: combined.serving.location(root, state / reader.STORE)
+        for gate, reader in READERS.items()
+    }
+    a, b = archives.values()
+    final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "recovery-overlap")
+
+    counts = {}
+    for gate, reader in READERS.items():
+        group = groups[gate]
+        pin = group["report"]
+        verified = reader.replay(
+            root,
+            archives[gate],
+            pins=group.copy(),
+            values=values,
+            freeze=owner["freeze"],
+            run_owner=owner["run_owner"],
+        )
+        final.same(verified, {gate: pin}, "recovery-replay")
+        live = final.pinned(safe_child(state, reader.REPORT), pin, final.LIMIT)
+        archived = final.blob(archives[gate], pin, final.LIMIT)
+        final.need(live == archived, "recovery-original")
+        report = decode(live)
+        counts[gate] = m18_criteria.compare(gate, report, plan)
+        final.subset(
+            report["input_digests"],
+            {k: values[k] for k in final.BINDINGS[gate].split()},
+            "recovery-candidate",
+        )
+        packets = {k: group[k] for k in reader.FIELDS if k != "report"}
+        packets["proposal_packet"] = owner["freeze"][reader.PROPOSAL]
+        if gate == "M17":
+            packets["demo"] = owner["freeze"][reader.DEMO]
+        final.subset(report["artifact_hashes"], packets, "recovery-packets")
+    return counts
 
 
 def join(root, state, owner, pins, destination, index_pin, arguments, replay):

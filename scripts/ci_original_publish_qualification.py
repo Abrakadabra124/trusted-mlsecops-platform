@@ -10,7 +10,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from mlsecops import signing
 from mlsecops.contracts import Rejected, canonical, digest, write_json
@@ -24,6 +24,7 @@ from scripts import ci_origin_backup as origin_backup
 from scripts import ci_origin_backup_qualification as origins
 from scripts import ci_original_publish as cli
 from scripts import ci_private_assets_qualification as working
+from scripts import ci_tip_witness as tip_witness
 from scripts import m18_criteria
 from scripts import m18_intake_retention_qualification as fixtures
 
@@ -161,13 +162,11 @@ class PublisherTests(unittest.TestCase):
         )
         write_json(self.witness_path, self.witness)
         self.api = PrivateAPI()
-        self.plan = object()
+        self.plan = {k: fx.source[k] for k in ("source_revision", "source_fingerprint")}
         self.bound = self.enterContext(
-            patch.object(m18_criteria, "bound_campaign", create=True, return_value=self.plan)
+            patch.object(m18_criteria, "bound_campaign", return_value=self.plan)
         )
-        self.verify = self.enterContext(
-            patch.object(m18_criteria, "verify_campaign_producer", create=True)
-        )
+        self.verify = self.enterContext(patch.object(m18_criteria, "verify_campaign_producer"))
         self.copies = {}
         self.copy = Mock(side_effect=self.copy_originals)
         self.witness_bytes = None
@@ -434,6 +433,18 @@ class PublisherTests(unittest.TestCase):
         self.isolated = self.enterContext(
             patch.object(producer, "prepare_from_isolation", wraps=producer.prepare_from_isolation)
         )
+        campaign = cli.campaign
+        self.capture = self.enterContext(
+            patch.object(
+                campaign, "capture_recovery", create=True, return_value=digest(b"M16/M17 receipt")
+            )
+        )
+        self.verify_recovery = self.enterContext(
+            patch.object(campaign, "verify_recovery", create=True, return_value=None)
+        )
+        self.handoff = self.enterContext(
+            patch.object(campaign.handoff, "publish", wraps=campaign.handoff.publish)
+        )
         self.addCleanup(self.prepare.assert_not_called)
         return put(isolation.RECEIPT, self.receipt)
 
@@ -448,6 +459,9 @@ class PublisherTests(unittest.TestCase):
         writer.assert_not_called()
         self.assertFalse((self.state / "ci-original-publish-claim").exists())
         self.isolated.assert_not_called()
+        self.capture.assert_not_called()
+        self.verify_recovery.assert_not_called()
+        self.handoff.assert_not_called()
         self.stop.assert_not_called()
         self.cluster.assert_not_called()
 
@@ -466,6 +480,7 @@ class PublisherTests(unittest.TestCase):
             **{f"evidence/{gate}.json": value for gate, value in reports.items()},
         }
         self.verify.assert_called_once_with(self.state, originals, self.plan)
+        self.assertIs(self.verify.call_args.args[2], self.plan)
 
     def test_unbound_criteria_refuse_before_journal_or_store(self):
         pin = self.isolation()
@@ -654,12 +669,78 @@ class PublisherTests(unittest.TestCase):
         (self.state / producer.ISOLATION_CLAIM).mkdir()
         self.refuse_before_store(pin)
 
+    def assert_no_handoff(self, stops):
+        self.handoff.assert_not_called()
+        self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
+        self.assertEqual(self.cluster.call_args_list, [call(self.state)] * 2)
+        self.assertEqual(self.stop.call_args_list, [call(self.state)] * stops)
+        self.assertEqual(self.offline.call_args_list, [call(self.state)] * stops)
+        self.assertTrue((self.state / producer.ISOLATION_CLAIM).is_dir())
+        self.copy.assert_not_called()
+        self.put_witness.assert_not_called()
+
+    def test_foreign_export_owner_refuses_before_recovery_capture(self):
+        pin = self.isolation()
+        # Only the synthetic export changes. The resumed M05 owner on disk stays intact.
+        self.fx.owner["run_owner"] = self.fx.run | dict(run_attempt=3)
+        with self.assertRaisesRegex(Rejected, "campaign_frozen_identity"):
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+        self.capture.assert_not_called()
+        self.verify_recovery.assert_not_called()
+        self.assert_no_handoff(stops=1)
+
+    def test_recovery_capture_failure_cleans_up_without_handoff(self):
+        pin = self.isolation()
+        failure = Rejected("private capture failure")
+        self.capture.side_effect = failure
+        with self.assertRaises(Rejected) as caught:
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+        self.assertIs(caught.exception, failure)
+        self.capture.assert_called_once()
+        self.verify_recovery.assert_not_called()
+        self.assert_no_handoff(stops=1)
+
+    def test_recovery_verification_failure_cleans_up_without_handoff(self):
+        pin = self.isolation()
+        failure = Rejected("private verification failure")
+        self.verify_recovery.side_effect = failure
+        with self.assertRaises(Rejected) as caught:
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+        self.assertIs(caught.exception, failure)
+        self.capture.assert_called_once()
+        self.verify_recovery.assert_called_once()
+        self.assert_no_handoff(stops=2)
+
+    def test_recovery_recheck_failure_after_handoff_withholds_tip_and_key(self):
+        pin = self.isolation()
+        os.environ.update(CANDIDATE_ISOLATION_PIN=pin, M18_CRITERIA_SHA256=CRITERIA)
+        self.verify_recovery.side_effect = [None, Rejected("private readback failure")]
+        with (
+            patch.object(cli.journal, "recover", wraps=cli.journal.recover) as recover,
+            patch.object(tip_witness, "seal", wraps=tip_witness.seal) as seal,
+        ):
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        self.capture.assert_called_once()
+        self.assertEqual(self.verify_recovery.call_count, 2)
+        self.handoff.assert_called_once()
+        self.assertEqual(len(self.api.working.contents), 5)
+        self.assertEqual(len(self.api.journal.uploads), 8)
+        recover.assert_not_called()
+        self.copy.assert_not_called()
+        seal.assert_not_called()
+        self.put_witness.assert_not_called()
+        self.assertEqual(self.cluster.call_args_list, [call(self.state)] * 2)
+        self.assertEqual(self.stop.call_args_list, [call(self.state)] * 2)
+
     def test_isolation_shutdown_failure_consumes_claim_without_handoff(self):
         pin = self.isolation()
         self.stop.side_effect = Rejected("shutdown")
         with self.assertRaisesRegex(Rejected, "shutdown") as caught:
             self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
         self.assertEqual(caught.exception.__notes__, ["producer_sql_cleanup_unconfirmed"])
+        self.capture.assert_called_once()
+        self.verify_recovery.assert_not_called()
+        self.handoff.assert_not_called()
         self.assertEqual(self.cluster.call_count, 2)
         self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
         with self.assertRaises(Rejected):
@@ -676,8 +757,32 @@ class PublisherTests(unittest.TestCase):
             self.root, self.state, key=control.KEY, isolation_pin=pin
         )
         self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
+        self.capture.assert_not_called()
+        self.verify_recovery.assert_not_called()
+        self.handoff.assert_not_called()
         self.stop.assert_called_once_with(self.state)
         self.copy.assert_not_called()
+
+    def assert_recovery_sequence(self, pin, order):
+        steps = [name for name, _, _ in order.method_calls]
+        self.assertEqual(steps[:6], ["bound", "criteria", "prepare", "capture", "stop", "offline"])
+        self.assertEqual(steps[6:8], ["verify", "handoff"])
+        # Both readbacks must succeed before the tip can be archived.
+        self.assertCountEqual(steps[8:-1], ["offline", "verify"])
+        self.assertEqual(steps[-1], "witness")
+        inputs = dict(owner=self.fx.owner, plan=self.plan, isolation_pin=pin)
+        self.capture.assert_called_once_with(self.root, self.state, **inputs)
+        self.assertIs(self.capture.call_args.kwargs["plan"], self.plan)
+        check = call(
+            self.root,
+            self.state,
+            **inputs,
+            receipt_pin=self.capture.return_value,
+            offline_pin=self.fx.origin["offline_pin"],
+        )
+        self.assertEqual(self.verify_recovery.call_args_list, [check, check])
+        for verification in self.verify_recovery.call_args_list:
+            self.assertIs(verification.kwargs["plan"], self.plan)
 
     def test_isolated_cli_consumes_external_pin_once_and_closes_journal(self):
         pin = self.isolation()
@@ -689,9 +794,42 @@ class PublisherTests(unittest.TestCase):
             self.assertNotIn("M18_CRITERIA_SHA256", os.environ)
             return private()
 
-        with patch.object(cli, "private_process", side_effect=enter):
+        order = Mock()
+        for name, step in (
+            ("bound", self.bound),
+            ("criteria", self.verify),
+            ("prepare", self.isolated),
+            ("capture", self.capture),
+            ("stop", self.stop),
+            ("offline", self.offline),
+            ("verify", self.verify_recovery),
+            ("handoff", self.handoff),
+            ("witness", self.put_witness),
+        ):
+            order.attach_mock(step, name)
+        with (
+            patch.object(cli, "private_process", side_effect=enter),
+            patch.object(
+                cli.campaign, "publish_original", wraps=cli.campaign.publish_original
+            ) as publish,
+        ):
             code, lines = self.invoke("publish-isolated")
+        publish.assert_called_once_with(
+            self.root,
+            self.state,
+            source_api=self.public_api,
+            api=self.api,
+            key=control.KEY,
+            checkpoint=ANY,
+            run_owner=self.fx.run,
+            source=self.fx.source,
+            isolation_pin=pin,
+            recovery_plan=self.plan,
+        )
+        self.assertIs(publish.call_args.kwargs["recovery_plan"], self.plan)
+        self.assertTrue(callable(publish.call_args.kwargs["checkpoint"]))
         self.assertEqual(code, 0)
+        self.assert_recovery_sequence(pin, order)
         self.assertEqual(len(lines), 2)
         public = cli.journal._public(lines[1].removeprefix("producer_public="))
         self.assertEqual(lines, ["original_publish=pass", "producer_public=" + public])
@@ -717,7 +855,7 @@ class PublisherTests(unittest.TestCase):
             self.root, self.state, key=control.KEY, isolation_pin=pin
         )
         self.stop.assert_called_once_with(self.state)
-        self.assertEqual(self.offline.call_count, 2)
+        self.assertEqual(self.offline.call_args_list, [call(self.state)] * 2)
         with self.assertRaises(Rejected):
             self.publish()
         with self.assertRaises(Rejected):

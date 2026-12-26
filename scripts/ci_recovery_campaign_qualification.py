@@ -385,3 +385,230 @@ class Campaign(unittest.TestCase):
                 self.join(pins, **options)
         self.assertEqual(self.events.count("replay-M16"), 1)
         self.assertFalse((self.state / joint.RECEIPT).exists())
+
+
+class ArchiveVerification(unittest.TestCase):
+    """Original producer evidence, two private stores and the pre-measurement plan."""
+
+    @classmethod
+    def setUpClass(cls):
+        from scripts import m18_delivery_plan
+
+        inventory = m18_delivery_plan.criteria(Path(__file__).resolve().parents[1])
+        cls.entries = {g: inventory[g] for g in joint.READERS}
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.state = self.root / ".runtime"
+        for target in ("subprocess.Popen", "socket.socket"):
+            self.enterContext(patch(target, side_effect=AssertionError("offline only")))
+        for module, name in (
+            (joint.bridge, "_fresh"),
+            (joint.producer.storage, "get"),
+            (joint.producer.storage, "connect"),
+            (joint.acceptance, "report"),
+        ):
+            self.enterContext(patch.object(module, name, side_effect=AssertionError(name)))
+        self.run = self.enterContext(patch.object(joint.producer, "run_owner", return_value=OWNER))
+        transfer = joint.bridge.transfer
+        expected = {k: digest(k.encode()) for k in transfer.IDENTITY} | SOURCE
+        freeze = {k: digest(k.encode()) for k in transfer.delivery.FILES}
+        self.owner = dict(run_owner=OWNER, expected=expected, freeze=freeze, freeze_pin="1" * 64)
+        self.values = dict(
+            **expected,
+            qualified_candidate_model=expected["model_sha256"],
+            qualified_candidate_subject=expected["subject_sha256"],
+            dataset_reference="2" * 64,
+        )
+        self.plan = dict(
+            schema_version=1,
+            source_revision=SOURCE["source_revision"],
+            source_fingerprint=SOURCE["source_fingerprint"],
+            rejections={"M02": {}, "M03": {}},
+            cases={},
+            artifacts={},
+        )
+        self.pins, self.replays, self.checks = {}, {}, {}
+        for gate, reader in joint.READERS.items():
+            names, artifacts = self.entries[gate]
+            self.plan["cases"][gate] = reader.EXPECTED
+            self.plan["artifacts"][gate] = digest(canonical(sorted(artifacts)))
+            refs = {k: digest(k.encode()) for k in artifacts}
+            refs["proposal_packet"] = freeze[reader.PROPOSAL]
+            if gate == "M17":
+                refs["demo"] = freeze[reader.DEMO]
+            cases = [dict(id=name, status="pass", expected=True, actual=True) for name in names]
+            report = dict(
+                gate=gate,
+                schema_version=1,
+                status="pass",
+                exit_code=0,
+                release_ready=False,
+                source_dirty=False,
+                source_revision=SOURCE["source_revision"],
+                input_digests={
+                    k: self.values[k] for k in ("source_fingerprint", *final.BINDINGS[gate].split())
+                },
+                artifact_hashes=refs,
+                cases=cases,
+                metrics=dict(checks=len(cases)),
+            )
+            self.pins[gate] = {k: refs[k] for k in reader.FIELDS if k != "report"}
+            # Run the archive readers and their readbacks. Only native evidence is synthetic.
+            self.checks[gate] = self.enterContext(patch.object(reader, "_verify"))
+            self.replays[gate] = self.enterContext(
+                patch.object(reader, "replay", wraps=reader.replay)
+            )
+            self.publish(gate, report)
+
+    def publish(self, gate, report):
+        reader = joint.READERS[gate]
+        pin = joint.producer.put(self.state, reader.REPORT, report)
+        raw = bounded_read(self.state / reader.REPORT)
+        self.assertEqual(final.retain(self.state / reader.STORE, raw), pin)
+        self.pins[gate]["report"] = pin
+        objects = {pin: raw}
+        self.checks[gate].return_value = objects if gate == "M16" else (objects, None, None)
+
+    def verify(self, **changes):
+        args = dict(owner=self.owner, pins=self.pins, values=self.values, plan=self.plan)
+        return joint.verify_archives(self.root, self.state, **(args | changes))
+
+    def test_refuse_foreign_attempt_candidate_and_plan_before_replay(self):
+        for field in ("run_id", "run_attempt", "producer_job"):
+            self.run.return_value = OWNER | {field: 99}
+            with self.subTest(field=field), self.assertRaises(Rejected):
+                self.verify()
+        self.run.return_value = OWNER
+        for field in ("source_revision", "source_fingerprint"):
+            with self.subTest(field=field), self.assertRaises(Rejected):
+                self.verify(plan=self.plan | {field: "0" * len(SOURCE[field])})
+        with self.assertRaises(Rejected):
+            self.verify(values=self.values | {"candidate_reference": "0" * 64})
+        for replay in self.replays.values():
+            replay.assert_not_called()
+
+    def test_refuse_missing_extra_invalid_and_reused_pins_before_replay(self):
+        a, b = self.pins.values()
+        for pins in (
+            {"M16": a},
+            self.pins | {"M15": a},
+            dict(M16=b, M17=a),
+            self.pins | {"M16": dict(report=a["report"])},
+            self.pins | {"M17": b | {"extra": "a" * 64}},
+            self.pins | {"M17": b | {"recovery_packet": "X" * 64}},
+            self.pins | {"M17": b | {"report": a["report"]}},
+            self.pins | {"M16": a | {"traffic_packet": b["recovery_packet"]}},
+        ):
+            with self.subTest(fields=list(pins)), self.assertRaises(Rejected):
+                self.verify(pins=pins)
+        for replay in self.replays.values():
+            replay.assert_not_called()
+
+    def test_refuse_identical_nested_or_external_stores_before_replay(self):
+        for store in (joint.canary.STORE, joint.canary.STORE + "/nested", "../outside"):
+            with patch.object(joint.recovery, "STORE", store), self.assertRaises(Rejected):
+                self.verify()
+        with patch.object(joint.canary, "STORE", joint.recovery.STORE + "/nested"):
+            with self.assertRaises(Rejected):
+                self.verify()
+        for replay in self.replays.values():
+            replay.assert_not_called()
+
+    def test_no_fallback_to_other_archive_or_shared_objects_for_equal_json(self):
+        for gate, reader in joint.READERS.items():
+            live = self.state / reader.REPORT
+            raw = bounded_read(live)
+            pin = self.pins[gate]["report"]
+            for base in (
+                self.state,
+                self.state / joint.canary.STORE,
+                self.state / joint.recovery.STORE,
+            ):
+                final.retain(base, raw)
+            archived = self.state / reader.STORE / "evidence/M18-objects" / pin
+            for path in (live, archived):
+                with self.subTest(gate=gate, path=path):
+                    path.write_bytes(raw.rstrip())
+                    with self.assertRaises(Rejected):
+                        self.verify()
+                    path.unlink()
+                    with self.assertRaises(Rejected):
+                        self.verify()
+                    path.write_bytes(raw)
+
+    def test_refuse_different_readback_even_with_successful_reader(self):
+        raw = bounded_read(self.state / joint.canary.REPORT)
+        with (
+            patch.object(joint.canary, "replay", return_value={"M16": self.pins["M16"]["report"]}),
+            patch.object(final, "blob", return_value=raw.rstrip()),
+            self.assertRaisesRegex(Rejected, "recovery-original"),
+        ):
+            self.verify()
+
+    def test_reader_cannot_redirect_the_original_report_pin(self):
+        original = self.pins["M16"]["report"]
+
+        def redirect(*args, pins, **kwargs):
+            pins["report"] = self.pins["M17"]["report"]
+            return {"M16": pins["report"]}
+
+        with patch.object(joint.canary, "replay", side_effect=redirect):
+            with self.assertRaisesRegex(Rejected, "recovery-replay"):
+                self.verify()
+        self.assertEqual(self.pins["M16"]["report"], original)
+
+    def test_refuse_mixed_recovery_demo(self):
+        freeze = self.owner["freeze"] | {joint.recovery.DEMO: "0" * 64}
+        with self.assertRaisesRegex(Rejected, "recovery-packets"):
+            self.verify(owner=self.owner | {"freeze": freeze})
+
+    def test_refuse_mixed_replay_results_or_reader_failure(self):
+        for gate, replay in self.replays.items():
+            other = "M17" if gate == "M16" else "M16"
+            for result in (
+                {gate: self.pins[other]["report"]},
+                {other: self.pins[gate]["report"]},
+                {g: p["report"] for g, p in self.pins.items()},
+            ):
+                with patch.object(joint.READERS[gate], "replay", return_value=result):
+                    with self.assertRaises(Rejected):
+                        self.verify()
+            replay.side_effect = Rejected("reader")
+            with self.assertRaisesRegex(Rejected, "reader"):
+                self.verify()
+            replay.side_effect = None
+
+    def test_repinned_packet_mix_and_invalid_criteria_are_rejected(self):
+        for gate, reader in joint.READERS.items():
+            original = decode(bounded_read(self.state / reader.REPORT))
+            for section, key, value in (
+                ("artifact_hashes", reader.FIELDS[1], "0" * 64),
+                ("artifact_hashes", "proposal_packet", "0" * 64),
+                ("input_digests", "candidate_reference", "0" * 64),
+                ("metrics", "checks", 0),
+                ("metrics", "skipped", 1),
+            ):
+                with self.subTest(gate=gate, key=key):
+                    self.publish(gate, original | {section: original[section] | {key: value}})
+                    with self.assertRaises(Rejected):
+                        self.verify()
+            self.publish(gate, original)
+            for field in ("cases", "artifacts"):
+                changed = self.plan[field] | {gate: "0" * 64}
+                with self.assertRaisesRegex(Rejected, gate + " criteria-" + field):
+                    self.verify(plan=self.plan | {field: changed})
+
+    def test_replay_each_original_with_its_own_authority_and_return_only_counts(self):
+        self.assertEqual(self.verify(), {"M16": 8, "M17": 10})
+        for gate, replay in self.replays.items():
+            self.checks[gate].assert_called_once()
+            replay.assert_called_once_with(
+                self.root,
+                self.state / joint.READERS[gate].STORE,
+                pins=self.pins[gate],
+                values=self.values,
+                freeze=self.owner["freeze"],
+                run_owner=OWNER,
+            )
+        self.assertFalse((self.state / joint.RECEIPT).exists())

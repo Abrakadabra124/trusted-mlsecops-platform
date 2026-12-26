@@ -525,7 +525,7 @@ jobs:
           from pathlib import Path
           from mlsecops.contracts import decode, read_json, safe_child
           from mlsecops import storage_bootstrap, storage_pki
-          from scripts import ci_campaign_producer, ci_producer_cluster, m17_recovery_native
+          from scripts import ci_campaign_producer, ci_producer_cluster, ci_producer_recovery, m17_recovery_native
           from scripts import ci_source_image_native as image, shared_serving_receipt
           from scripts.ci_serving_job import private_process
 
@@ -542,9 +542,12 @@ jobs:
               ready = safe_child(state, "evidence/storage-bootstrap.json")
               if prepared or ready.exists():
                   image.same(read_json(ready), dict(status="ready", container_id=marker["container_id"]))
-              m17_recovery_native.stop_owned(state)
-              shared_serving_receipt.offline_pin(state)
-              image.need(storage_bootstrap.validate(state) == marker)
+              try:
+                  ci_producer_recovery.stop_target(state, marker)
+              finally:
+                  m17_recovery_native.stop_owned(state)
+                  shared_serving_receipt.offline_pin(state)
+                  image.need(storage_bootstrap.validate(state) == marker)
 
           try:
               # private_process strips non-runner inputs from children. Keep the receipt in memory.

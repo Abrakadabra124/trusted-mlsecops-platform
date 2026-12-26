@@ -59,6 +59,9 @@ class PublishOriginalTests(unittest.TestCase):
             self.prepare = isolated
             self.addCleanup(original.assert_not_called)
         self.stop = observe(campaign.recovery, "stop_owned", None)
+        self.capture = observe(campaign, "capture_recovery", "9" * 64, create=True)
+        self.verify = observe(campaign, "verify_recovery", None, create=True)
+        self.plan = {"source_revision": self.source["source_revision"]}
         self.observe = observe(campaign.receipt, "offline_pin", "f" * 64)
         self.publish = observe(campaign.handoff, "publish", ("public", {"private": "receipt"}))
         self.checkpoint = Mock()
@@ -77,6 +80,8 @@ class PublishOriginalTests(unittest.TestCase):
             source=self.source,
             checkpoint=self.checkpoint,
         )
+        if self.prepare_args:
+            args["recovery_plan"] = self.plan
         return campaign.publish_original("root", "state", **(args | self.prepare_args | changes))
 
     def test_single_prepare_stop_observation_and_signed_publication(self):
@@ -88,12 +93,15 @@ class PublishOriginalTests(unittest.TestCase):
                 "validate",
                 "cleanup",
                 self.prepare_name,
+                *(["capture_recovery"] if self.prepare_args else []),
                 "stop_owned",
                 "validate",
                 "offline_pin",
+                *(["verify_recovery", "fresh"] if self.prepare_args else []),
                 "run_metadata",
                 "publish",
                 "offline_pin",
+                *(["verify_recovery"] if self.prepare_args else []),
                 "run_metadata",
                 "fresh",
             ],
@@ -109,7 +117,25 @@ class PublishOriginalTests(unittest.TestCase):
         self.assertIs(self.publish.call_args.kwargs["checkpoint"], self.checkpoint)
         self.assertIs(self.publish.call_args.args[0], self.writer)
         self.assertEqual(self.metadata.requests.count(("GET", self.metadata.run_path)), 3)
-        self.fresh.assert_called_once_with("root", "state", self.prepared["owner"])
+        self.fresh.assert_called_with("root", "state", self.prepared["owner"])
+        self.assertEqual(self.fresh.call_count, 2 if self.prepare_args else 1)
+        if not self.prepare_args:
+            self.capture.assert_not_called()
+            self.verify.assert_not_called()
+
+    def test_plan_must_match_the_publication_mode(self):
+        for plan in (
+            None,
+            False,
+            {},
+            "not-a-plan",
+            campaign._UNSET if self.prepare_args else self.plan,
+        ):
+            with self.subTest(plan=plan), self.assertRaises(Rejected):
+                self.run_campaign(recovery_plan=plan)
+        self.assertEqual(self.events, [])
+        self.capture.assert_not_called()
+        self.publish.assert_not_called()
 
     def test_only_explicit_argument_selects_the_preparation_and_pin(self):
         self.metadata.env["M05_ORIGINAL_RECEIPT"] = "e" * 64
@@ -187,7 +213,7 @@ class PublishOriginalTests(unittest.TestCase):
             self.run_campaign()
         self.prepare.assert_called_once()
         self.publish.assert_called_once()
-        self.fresh.assert_not_called()
+        self.assertEqual(self.fresh.call_count, int(bool(self.prepare_args)))
 
     def test_cleanup_receipt_is_checkpointed_but_no_success_output_on_readback_drift(self):
         self.observe.side_effect = ["f" * 64, "0" * 64]
@@ -239,7 +265,9 @@ class PublishOriginalTests(unittest.TestCase):
         self.publish.assert_called_once()
 
     def test_standard_frozen_state_and_window_readers_can_refuse_after_upload(self):
-        self.fresh.side_effect = Rejected("frozen_state_changed")
+        self.fresh.side_effect = ([(self.values, self.now)] if self.prepare_args else []) + [
+            Rejected("frozen_state_changed")
+        ]
         with self.assertRaises(Rejected):
             self.run_campaign()
         self.publish.assert_called_once()
@@ -252,6 +280,41 @@ class PublishOriginalTests(unittest.TestCase):
 class PublishFromIsolationTests(PublishOriginalTests):
     prepare_name = "prepare_from_isolation"
     prepare_args = {"isolation_pin": "5" * 64}
+
+    def test_same_recovery_receipt_is_mandatory_on_both_sides_of_handoff(self):
+        self.run_campaign()
+        binding = dict(owner=self.prepared["owner"], plan=self.plan, **self.prepare_args)
+        self.capture.assert_called_once_with("root", "state", **binding)
+        self.assertEqual(self.verify.call_count, 2)
+        for call in self.verify.call_args_list:
+            self.assertEqual(call.args, ("root", "state"))
+            self.assertEqual(
+                call.kwargs, dict(**binding, receipt_pin="9" * 64, offline_pin="f" * 64)
+            )
+
+    def test_capture_refusal_never_publishes(self):
+        self.capture.side_effect = Rejected("recovery-failed")
+        with self.assertRaisesRegex(Rejected, "recovery-failed"):
+            self.run_campaign()
+        self.verify.assert_not_called()
+        self.publish.assert_not_called()
+        self.checkpoint.assert_not_called()
+
+    def test_recovery_leaving_599_seconds_stops_before_first_upload(self):
+        self.now = 2201
+        with self.assertRaisesRegex(Rejected, "remaining_window"):
+            self.run_campaign()
+        self.verify.assert_called_once()
+        self.publish.assert_not_called()
+        self.checkpoint.assert_not_called()
+
+    def test_corrupt_archive_before_or_after_publication_never_returns_success(self):
+        for after in (False, True):
+            self.publish.reset_mock()
+            self.verify.side_effect = [None] * int(after) + [Rejected("recovery-readback")]
+            with self.subTest(after=after), self.assertRaisesRegex(Rejected, "recovery-readback"):
+                self.run_campaign()
+            self.assertEqual(self.publish.call_count, int(after))
 
     def test_explicit_invalid_pin_never_selects_a_producer(self):
         for pin in (None, False, b"5" * 64, "", "5" * 63, "5" * 65, "A" * 64, "g" * 64):
