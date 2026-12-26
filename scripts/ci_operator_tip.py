@@ -47,9 +47,14 @@ def _local(folder):
     return raw
 
 
+def read_record(folder, *, key, **context):
+    """Read the signed tip and any original evidence pins from the same retained bytes."""
+    return witness.open_record(_local(Path(folder)), key=key, **context)
+
+
 def read_pin(folder, *, key, **context):
     """Read the operator's authenticated tip offline for terminal replay."""
-    return witness.open_witness(_local(Path(folder)), key=key, **context)
+    return read_record(folder, key=key, **context)[0]
 
 
 def capture(

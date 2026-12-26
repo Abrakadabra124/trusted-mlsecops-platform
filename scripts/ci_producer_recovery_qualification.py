@@ -3,6 +3,7 @@
 import copy
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,12 @@ class RecoveryHandoff(unittest.TestCase):
     """One real coordinator call. Native observations and private HTTP are synthetic."""
 
     def test_original_archives_must_survive_remote_handoff(self):
+        self.run_handoff(substitute=True)
+
+    def test_verified_originals_match_both_archives_and_local_copy(self):
+        self.run_handoff(substitute=False)
+
+    def run_handoff(self, *, substitute):
         from scripts import ci_campaign_publish as publish
         from scripts.ci_recovery_campaign_qualification import ArchiveVerification
 
@@ -52,8 +59,9 @@ class RecoveryHandoff(unittest.TestCase):
         def upload(*args, **kwargs):
             for replay in fx.replays.values():
                 replay.assert_called_once()
-            write_json(fx.state / job.campaign.recovery.REPORT, {"substituted": True})
-            return "never returned", {}
+            if substitute:
+                write_json(fx.state / job.campaign.recovery.REPORT, {"substituted": True})
+            return "public", {}
 
         context = dict(issued_at=1000, expires_at=2800)
         prepared = dict(
@@ -62,6 +70,10 @@ class RecoveryHandoff(unittest.TestCase):
             sealed={k: dict(context=context) for k in publish.control.PHASES},
         )
         values = fx.values | dict(proposal_issued_at=900, captured_at=999, proposal_expires_at=4000)
+        received = []
+        outcome = (
+            self.assertRaisesRegex(Rejected, "digest-mismatch") if substitute else nullcontext()
+        )
         with (
             patch.object(publish.guard, "authorize"),
             patch.object(publish.cluster_owner, "cleanup"),
@@ -79,13 +91,14 @@ class RecoveryHandoff(unittest.TestCase):
             ),
             patch.object(job.bridge, "_fresh", return_value=(values, 2200)),
             patch.object(job.campaign, "capture", side_effect=simulate) as capture,
-            patch("scripts.ci_original_security.finish", return_value={"receipt_pin": "4" * 64}),
-            patch("scripts.ci_original_statistical.capture"),
-            patch("scripts.ci_original_statistical.recheck"),
+            patch.object(publish.security, "finish", return_value={"receipt_pin": "4" * 64}),
+            patch.object(publish.security, "recheck"),
+            patch.object(publish.statistical, "capture", return_value={"receipt_pin": "5" * 64}),
+            patch.object(publish.statistical, "recheck"),
             patch.object(publish.handoff, "publish", side_effect=upload) as mutation,
         ):
-            with self.assertRaisesRegex(Rejected, "digest-mismatch"):
-                publish.publish_original(
+            with outcome:
+                result = publish.publish_original(
                     fx.root,
                     fx.state,
                     api=object(),
@@ -100,10 +113,19 @@ class RecoveryHandoff(unittest.TestCase):
                     security_pin=digest(b"security original"),
                     statistical_pin=digest(b"statistical original"),
                     recovery_plan=fx.plan,
+                    on_originals=received.append,
                 )
             capture.assert_called_once()
             mutation.assert_called_once()
             self.assertEqual([reader.call_count for reader in fx.replays.values()], [2, 2])
+        if substitute:
+            self.assertFalse(received)
+        else:
+            self.assertEqual(result, ("public", {}))
+            self.assertEqual(len(received), 1)
+            self.assertTrue(received[0]["recovery_pins"] == fx.pins)
+            bundle_pin = digest((fx.state / job.bundle.FILE).read_bytes())
+            self.assertTrue(received[0]["bundle_pin"] == bundle_pin)
 
 
 def synthetic_copy(root, state, **kwargs):
@@ -206,6 +228,16 @@ class StoppedPair(unittest.TestCase):
             **(self.binding | dict(receipt_pin=pin, offline_pin="7" * 64) | overrides),
         )
 
+    def test_receipt_replaced_during_replay_withholds_verified_pins(self):
+        pin = self.capture()
+
+        def replace_receipt(*args, **kwargs):
+            write_json(self.state / job.RECEIPT, {"changed": True})
+
+        self.read.side_effect = replace_receipt
+        with self.assertRaisesRegex(Rejected, "digest-mismatch"):
+            self.verify(pin)
+
     def test_two_stops_bound_to_recovery_and_independent_receipt(self):
         pin = self.capture()
         raw = (self.state / job.RECEIPT).read_bytes()
@@ -214,8 +246,9 @@ class StoppedPair(unittest.TestCase):
         self.assertIs(row["release_ready"], False)
         self.assertEqual(row["pins"], self.pins)
         self.assertEqual(row["criteria_sha256"], digest(canonical(self.binding["plan"])))
-        self.verify(pin)
-        self.verify(pin)
+        expected = dict(recovery_pins=row["pins"], bundle_pin=row["bundle_pin"])
+        for _ in range(2):
+            self.assertTrue(self.verify(pin) == expected)
         self.probe.assert_called_once()
         self.assertGreaterEqual(self.read.call_count, 2)
         with self.assertRaises(Rejected):

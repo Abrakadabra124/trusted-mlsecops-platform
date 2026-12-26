@@ -75,6 +75,10 @@ on:
       - 'scripts/kube_promotion_native_qualification.py'
       - 'scripts/ci_primary_draft.py'
       - 'scripts/ci_primary_draft_qualification.py'
+      - 'scripts/ci_tip_witness.py'
+      - 'scripts/ci_tip_witness_qualification.py'
+      - 'scripts/ci_operator_tip.py'
+      - 'scripts/ci_operator_tip_qualification.py'
       - 'scripts/ci_terminal_primary.py'
       - 'scripts/ci_terminal_primary_qualification.py'
       - 'scripts/ci_primary_job.py'
@@ -141,6 +145,7 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.ci_producer_recovery_qualification scripts.ci_recovery_bundle_qualification
           uv run --locked python -B -W error -m unittest scripts.m18_canary_retention_qualification scripts.m18_recovery_retention_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_original_publish_qualification scripts.ci_campaign_workflow_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_tip_witness_qualification scripts.ci_operator_tip_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_primary_job_qualification scripts.ci_primary_handoff_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_terminal_primary_qualification
       - name: Refuse missing private owner inputs on a clean checkout

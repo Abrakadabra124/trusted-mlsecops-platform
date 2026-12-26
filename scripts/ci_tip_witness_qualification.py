@@ -21,6 +21,21 @@ MAGIC = b"MLSTIP\x01"
 KIND = "campaign-journal-tip"
 TIP = dict(step=8, asset_id=1007, sha256="a" * 64)
 ORIGIN = fixture.PIN | {"name": "ci-origin-123-1", "release_id": 701}
+ORIGINALS = dict(
+    schema_version=1,
+    release_ready=False,
+    freeze_pin="1" * 64,
+    isolation_pin="2" * 64,
+    criteria_sha256="3" * 64,
+    offline_pin="4" * 64,
+    recovery_pins={
+        "M16": dict(report="5" * 64, traffic_packet="6" * 64, rollback_packet="7" * 64),
+        "M17": dict(report="8" * 64, recovery_packet="9" * 64),
+    },
+    bundle_pin="b" * 64,
+    security_pin=digest(b"security archive receipt"),
+    statistical_pin=digest(b"statistical archive receipt"),
+)
 
 
 class TipWitnessTests(unittest.TestCase):
@@ -59,6 +74,127 @@ class TipWitnessTests(unittest.TestCase):
     def wrap(self, plain):
         nonce = secrets.token_bytes(12)
         return MAGIC + nonce + self.cipher.encrypt(nonce, plain, self.aad)
+
+    def test_reject_malformed_originals_before_signing_and_after_verification(self):
+        recovery = ORIGINALS["recovery_pins"]
+        m16, m17 = recovery["M16"], recovery["M17"]
+        cases = [
+            False,
+            [],
+            {},
+            ORIGINALS | {"schema_version": True},
+            ORIGINALS | {"schema_version": 1.0},
+            ORIGINALS | {"schema_version": 2},
+            ORIGINALS | {"release_ready": 0},
+            ORIGINALS | {"release_ready": True},
+            ORIGINALS | {"extra": 1},
+            ORIGINALS | {"statistical_pin": ORIGINALS["security_pin"]},
+            ORIGINALS | {"bundle_pin": m16["report"]},
+        ]
+        for field, value in ORIGINALS.items():
+            cases.append({k: v for k, v in ORIGINALS.items() if k != field})
+            if type(value) is str:
+                cases.append(ORIGINALS | {field: "A" * 64})
+        for invalid in (None, 1, [], "a" * 63, "a" * 65, "g" * 64, "a" * 63 + "\n"):
+            cases.append(ORIGINALS | {"freeze_pin": invalid})
+        for invalid in (
+            None,
+            {"M16": m16},
+            {"M17": m17},
+            recovery | {"M18": {}},
+            recovery | {"M16": None},
+            recovery | {"M17": []},
+            recovery | {"M16": m16 | {"extra": 1}},
+            recovery | {"M17": m17 | {"extra": 1}},
+            recovery | {"M16": m16 | {"traffic_packet": m16["rollback_packet"]}},
+            recovery | {"M17": m17 | {"report": m16["report"]}},
+        ):
+            cases.append(ORIGINALS | {"recovery_pins": invalid})
+        for gate, pins in recovery.items():
+            for name in pins:
+                missing = {k: v for k, v in pins.items() if k != name}
+                for bad in (missing, pins | {name: "X" * 64}):
+                    cases.append(ORIGINALS | {"recovery_pins": recovery | {gate: bad}})
+        for index, invalid in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaises(Rejected):
+                    witness.validate_originals(invalid)
+                with patch.object(signing, "sign") as sign, self.assertRaises(Rejected):
+                    self.seal(originals=invalid)
+                sign.assert_not_called()
+                self.assert_record_refused(dict(binding=self.binding, tip=TIP, originals=invalid))
+
+    def assert_record_refused(self, record):
+        signed = signing.sign(record, KIND, self.signer)
+        raw = self.wrap(canonical(signed))
+        with self.assertRaises(Rejected):
+            witness.open_record(raw, **self.inputs)
+        with self.assertRaises(Rejected):
+            self.read(raw)
+
+    def test_null_originals_and_record_extensions_are_not_legacy_records(self):
+        with self.assertRaises(Rejected):
+            witness.validate_originals(None)
+        record = dict(binding=self.binding, tip=TIP, originals=ORIGINALS)
+        self.assert_record_refused(record | {"originals": None})
+        self.assert_record_refused(record | {"extra": True})
+        self.assert_record_refused(dict(binding=self.binding, originals=ORIGINALS))
+        self.assert_record_refused(dict(tip=TIP, originals=ORIGINALS))
+
+    def test_originals_cannot_be_replaced_added_or_stripped_by_the_transfer_key_holder(self):
+        legacy = dict(binding=self.binding, tip=TIP)
+        record = legacy | {"originals": ORIGINALS}
+        changed = record | {"originals": ORIGINALS | {"security_pin": "c" * 64}}
+        for before, after in ((record, changed), (legacy, record), (record, legacy)):
+            signed = signing.sign(before, KIND, self.signer)
+            altered = signed | {"payload": signing.encode64(canonical(after))}
+            raw = self.wrap(canonical(altered))
+            with self.assertRaises(Rejected):
+                witness.open_record(raw, **self.inputs)
+            with self.assertRaises(Rejected):
+                self.read(raw)
+
+    def test_originals_require_matching_signed_and_transport_bindings(self):
+        foreign = ORIGIN | {"release_id": 777}
+        record = dict(binding=self.binding | {"origin": foreign}, tip=TIP, originals=ORIGINALS)
+        self.assert_record_refused(record)
+        raw = self.seal(originals=ORIGINALS)
+        with self.assertRaises(Rejected):
+            witness.open_record(raw, **(self.inputs | {"origin_release": foreign}))
+        other_signed = signing.sign(record | {"binding": self.binding}, KIND, self.other)
+        with self.assertRaises(Rejected):
+            witness.open_record(self.wrap(canonical(other_signed)), **self.inputs)
+
+    def test_validated_originals_are_an_independent_canonical_copy(self):
+        source = dict(reversed(list(ORIGINALS.items())))
+        checked = witness.validate_originals(source)
+        self.assertEqual(checked, ORIGINALS)
+        self.assertIsNot(checked, source)
+        self.assertIsNot(checked["recovery_pins"], source["recovery_pins"])
+        for gate in ("M16", "M17"):
+            self.assertIsNot(checked["recovery_pins"][gate], source["recovery_pins"][gate])
+        self.assertEqual(list(checked), list(decode(canonical(ORIGINALS))))
+
+    def test_legacy_signed_bytes_and_new_record_round_trip_without_private_key(self):
+        legacy = dict(binding=self.binding, tip=TIP)
+        legacy_plain = canonical(signing.sign(legacy, KIND, self.signer))
+        current = legacy | {"originals": ORIGINALS}
+        current_plain = canonical(signing.sign(current, KIND, self.signer))
+        cases = (
+            (self.wrap(legacy_plain), legacy_plain, None),
+            (self.seal(), legacy_plain, None),
+            (self.seal(originals=None), legacy_plain, None),
+            (self.seal(originals=ORIGINALS), current_plain, ORIGINALS),
+        )
+        self.signer.unlink()
+        offset = len(MAGIC) + 12
+        for raw, expected, originals in cases:
+            self.assertTrue(raw.startswith(MAGIC))
+            self.assertLessEqual(len(raw), 16384)
+            plain = self.cipher.decrypt(raw[len(MAGIC) : offset], raw[offset:], self.aad)
+            self.assertEqual(plain, expected)
+            self.assertEqual(witness.open_record(raw, **self.inputs), (TIP, originals))
+            self.assertEqual(self.read(raw), TIP)
 
     def test_actual_publisher_tip_survives_without_the_signer(self):
         remote = fixture.JournalAPI()
@@ -201,15 +337,25 @@ class TipWitnessTests(unittest.TestCase):
                 self.read(self.wrap(canonical(envelope)))
 
     def test_reject_noncanonical_signed_and_encrypted_json(self):
-        record = dict(binding=self.binding, tip=TIP)
+        for fields in ({}, {"originals": ORIGINALS}):
+            with self.subTest(fields=tuple(fields)):
+                self.check_noncanonical(dict(binding=self.binding, tip=TIP, **fields))
+
+    def check_noncanonical(self, record):
         signed = signing.sign(record, KIND, self.signer)
-        noncanonical = canonical(record) + b" "
         private = signing.load_key(self.signer)
-        signature = private.sign(signing.pae(signed["payloadType"], noncanonical))
-        altered = signed | {
-            "payload": signing.encode64(noncanonical),
-            "signatures": [signed["signatures"][0] | {"sig": signing.encode64(signature)}],
-        }
+        payload = canonical(record)
+        member = b'"release_ready":false' if "originals" in record else b'"step":8'
+        duplicate = payload.replace(member, member + b"," + member)
+        self.assertNotEqual(duplicate, payload)
+        for noncanonical in (payload + b" ", duplicate):
+            signature = private.sign(signing.pae(signed["payloadType"], noncanonical))
+            altered = signed | {
+                "payload": signing.encode64(noncanonical),
+                "signatures": [signed["signatures"][0] | {"sig": signing.encode64(signature)}],
+            }
+            with self.assertRaises(Rejected):
+                self.read(self.wrap(canonical(altered)))
         # A 64-byte Ed25519 signature has four unused bits before its final "==".
         signature_text = signed["signatures"][0]["sig"]
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -217,7 +363,7 @@ class TipWitnessTests(unittest.TestCase):
         alias = signature_text[:-3] + alternate + "=="
         self.assertEqual(signing.decode64(alias), signing.decode64(signature_text))
         aliased = signed | {"signatures": [signed["signatures"][0] | {"sig": alias}]}
-        for plain in (canonical(signed) + b"\n", canonical(altered), canonical(aliased)):
+        for plain in (canonical(signed) + b"\n", canonical(aliased)):
             with self.assertRaises(Rejected):
                 self.read(self.wrap(plain))
 

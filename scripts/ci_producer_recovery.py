@@ -90,6 +90,7 @@ def verify_recovery(root, state, *, owner, plan, isolation_pin, receipt_pin, off
     final.pinned(safe_child(state, bundle.FILE), record["bundle_pin"], bundle.LIMIT)
     final.same(_stopped(state, pins), record["stopped"], "producer-recovery-after")
     final.pinned(path, receipt_pin)
+    return dict(recovery_pins=pins, bundle_pin=record["bundle_pin"])
 
 
 def stop_target(state, source):

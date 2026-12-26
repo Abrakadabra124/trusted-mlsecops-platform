@@ -65,6 +65,41 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             operator.read_pin(self.folder, key=bytes(32), **self.context)
 
+    def test_signed_originals_can_be_read_offline_after_the_publisher_disappears(self):
+        from mlsecops.contracts import digest
+
+        pins = iter(digest(str(i).encode()) for i in range(12))
+        originals = dict(
+            schema_version=1,
+            release_ready=False,
+            freeze_pin=next(pins),
+            isolation_pin=next(pins),
+            criteria_sha256=next(pins),
+            offline_pin=next(pins),
+            recovery_pins=dict(
+                M16=dict(report=next(pins), traffic_packet=next(pins), rollback_packet=next(pins)),
+                M17=dict(report=next(pins), recovery_packet=next(pins)),
+            ),
+            bundle_pin=next(pins),
+            security_pin=next(pins),
+            statistical_pin=next(pins),
+        )
+        self.get.return_value = witness.seal(
+            self.tip, key=self.key, key_path=self.signer, originals=originals, **self.context
+        )
+        self.assertEqual(self.capture(), self.tip)
+        self.signer.unlink()
+        self.get.side_effect = AssertionError("no remote reads")
+        self.api.data.clear()
+        sealed = self.folder / operator.FILE
+        self.assertNotIn(originals["bundle_pin"].encode(), sealed.read_bytes())
+        self.assertEqual(
+            operator.read_record(self.folder, key=self.key, **self.context), (self.tip, originals)
+        )
+        self.assertEqual(operator.read_pin(self.folder, key=self.key, **self.context), self.tip)
+        with self.assertRaises(Rejected):
+            operator.read_record(self.folder, key=bytes(32), **self.context)
+
     def test_untrusted_witness_or_truncated_chain_leaves_no_pin(self):
         self.get.return_value = self.raw[:-1]
         with self.assertRaises(Rejected):
@@ -93,6 +128,21 @@ class OperatorTests(unittest.TestCase):
     def test_name_only_platform_publication(self):
         with patch.object(operator, "_parent", return_value=nullcontext((self.folder, {}))):
             self.assertEqual(self.capture(), self.tip)
+
+    def test_failed_directory_sync_withholds_success_and_preserves_the_retained_copy(self):
+        self.assertEqual(self.capture(), self.tip)
+        path = self.folder / operator.FILE
+        # Exercise the descriptor-based retry on Windows too, without an actual fd.
+        parent = (self.folder, {"dir_fd": 723})
+        with (
+            patch.object(operator, "_parent", return_value=nullcontext(parent)),
+            patch.object(operator.os, "fsync", side_effect=OSError("sync failed")) as sync,
+            self.assertRaisesRegex(OSError, "sync failed"),
+        ):
+            self.capture()
+        sync.assert_called_once_with(parent[1]["dir_fd"])
+        self.assertEqual(path.read_bytes(), self.raw)
+        self.assertEqual(self.capture(), self.tip)
 
     def test_conflicting_and_successful_publication_races(self):
         rename = os.rename

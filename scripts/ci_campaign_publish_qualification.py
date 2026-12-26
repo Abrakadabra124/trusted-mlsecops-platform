@@ -1,9 +1,11 @@
 """Hosted producer orchestration checked with explicit synthetic observations and no infrastructure."""
 
 import unittest
+from copy import deepcopy
+from io import StringIO
 from unittest.mock import Mock, patch
 
-from mlsecops.contracts import Rejected
+from mlsecops.contracts import Rejected, canonical, digest
 from scripts import ci_campaign_publish as campaign
 from scripts import ci_candidate_transfer as bridge
 from scripts.ci_campaign_guard_qualification import SourceRun
@@ -136,6 +138,16 @@ class PublishOriginalTests(unittest.TestCase):
             self.verify.assert_not_called()
             self.m23.assert_not_called()
             self.read_security.assert_not_called()
+
+    def test_originals_require_isolation_and_callable_before_authorization(self):
+        callback = Mock()
+        invalid = (False, object()) if self.prepare_args else (False, callback)
+        for value in invalid:
+            with self.assertRaises(Rejected):
+                self.run_campaign(on_originals=value)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.metadata.requests, [])
+        callback.assert_not_called()
 
     def test_wrong_or_duplicate_statistical_pins_stop_before_authorization(self):
         invalid = (None, self.security_pin, "5" * 64, "bad")
@@ -316,6 +328,145 @@ class PublishOriginalTests(unittest.TestCase):
 class PublishFromIsolationTests(PublishOriginalTests):
     prepare_name = "prepare_from_isolation"
     prepare_args = {"isolation_pin": "5" * 64}
+
+    def setUp(self):
+        super().setUp()
+        self.prepared["owner"]["freeze_pin"] = "1" * 64
+        self.recovered = dict(
+            recovery_pins=dict(
+                M16=dict(report="a" * 64, traffic_packet="b" * 64, rollback_packet="c" * 64),
+                M17=dict(report="d" * 64, recovery_packet="e" * 64),
+            ),
+            bundle_pin="2" * 64,
+        )
+        self.callback = Mock()
+
+    def test_missing_or_changed_recovery_result_withholds_originals(self):
+        changed = deepcopy(self.recovered)
+        changed["recovery_pins"]["M17"]["recovery_packet"] = "0" * 64
+        for second in (None, {}, changed, self.recovered | dict(bundle_pin="0" * 64)):
+            self.verify.reset_mock()
+            self.verify.side_effect = [self.recovered, second]
+            with self.assertRaises(Rejected):
+                self.run_campaign(on_originals=self.callback)
+            self.assertEqual(self.verify.call_count, 2)
+            self.callback.assert_not_called()
+        for first in (None, {}):
+            self.verify.side_effect = [first, self.recovered]
+            with self.assertRaises(Rejected):
+                self.run_campaign(on_originals=self.callback)
+            self.callback.assert_not_called()
+
+    def test_readback_cannot_overwrite_first_recovery_observation(self):
+        self.verify.side_effect = None
+        self.verify.return_value = self.recovered
+
+        def publish(*args, **kwargs):
+            self.recovered["recovery_pins"]["M16"]["report"] = "0" * 64
+            return "public", {"private": "receipt"}
+
+        self.publish.side_effect = publish
+        with self.assertRaises(Rejected):
+            self.run_campaign(on_originals=self.callback)
+        self.assertEqual(self.verify.call_count, 2)
+        self.callback.assert_not_called()
+
+    def test_incomplete_or_reused_pins_never_reach_callback(self):
+        incomplete = deepcopy(self.recovered)
+        del incomplete["recovery_pins"]["M16"]["traffic_packet"]
+        for result in (
+            None,
+            incomplete,
+            self.recovered | dict(extra=True),
+            self.recovered | dict(bundle_pin=self.proof["receipt_pin"]),
+            self.recovered | dict(bundle_pin="A" * 64),
+        ):
+            self.verify.side_effect = [result, deepcopy(result)]
+            with self.assertRaises(Rejected):
+                self.run_campaign(on_originals=self.callback)
+            self.callback.assert_not_called()
+
+    def test_archive_receipts_must_be_distinct_from_measurements_and_each_other(self):
+        self.verify.side_effect = None
+        self.verify.return_value = self.recovered
+        for proof in (self.proof, self.statistical_proof):
+            for pin in (None, self.security_pin, self.statistical_pin, "bad"):
+                with patch.dict(proof, clear=True), self.assertRaises(Rejected):
+                    if pin is not None:
+                        proof["receipt_pin"] = pin
+                    self.run_campaign(on_originals=self.callback)
+                self.callback.assert_not_called()
+        with (
+            patch.dict(self.statistical_proof, self.proof),
+            self.assertRaises(Rejected),
+        ):
+            self.run_campaign(on_originals=self.callback)
+        self.callback.assert_not_called()
+
+    def test_refusals_before_and_after_handoff_withhold_originals(self):
+        self.verify.side_effect = None
+        self.verify.return_value = self.recovered
+        for module, name, effects in (
+            (campaign, "capture_recovery", [Rejected("capture")]),
+            (campaign, "verify_recovery", [Rejected("recovery")]),
+            (campaign, "verify_recovery", [self.recovered, Rejected("readback")]),
+            (campaign.handoff, "publish", [Rejected("store")]),
+            (campaign.receipt, "offline_pin", ["f" * 64, "0" * 64]),
+            (campaign.security, "finish", [None]),
+            (campaign.statistical, "capture", [None]),
+            (campaign.security, "recheck", [Rejected("security")]),
+            (campaign.statistical, "recheck", [None, Rejected("statistics")]),
+            (campaign.guard, "authorize", [None, None, Rejected("attempt")]),
+            (bridge, "_fresh", [(self.values, self.now), (self.values, self.now + 1)]),
+        ):
+            with (
+                self.subTest(module=module.__name__, step=name),
+                patch.object(module, name, side_effect=effects),
+                self.assertRaises(Rejected),
+            ):
+                self.run_campaign(on_originals=self.callback)
+            self.callback.assert_not_called()
+
+    def test_callback_refusal_is_never_retried(self):
+        self.verify.side_effect = [self.recovered, deepcopy(self.recovered)]
+        self.callback.side_effect = Rejected("refused")
+        with self.assertRaisesRegex(Rejected, "^refused$"):
+            self.run_campaign(on_originals=self.callback)
+        self.callback.assert_called_once()
+        self.publish.assert_called_once()
+
+    def test_originals_sent_once_after_last_window_with_only_verified_archive_pins(self):
+        self.verify.side_effect = [self.recovered, deepcopy(self.recovered)]
+        expected = dict(
+            schema_version=1,
+            release_ready=False,
+            freeze_pin=self.prepared["owner"]["freeze_pin"],
+            isolation_pin=self.prepare_args["isolation_pin"],
+            criteria_sha256=digest(canonical(self.plan)),
+            offline_pin="f" * 64,
+            recovery_pins=self.recovered["recovery_pins"],
+            bundle_pin=self.recovered["bundle_pin"],
+            security_pin=self.proof["receipt_pin"],
+            statistical_pin=self.statistical_proof["receipt_pin"],
+        )
+
+        def receive(originals):
+            self.events.append("originals")
+            self.assertTrue(canonical(originals) == canonical(expected))
+            return "ignored"
+
+        output = StringIO()
+        with patch("sys.stdout", output), patch("sys.stderr", output):
+            result = self.run_campaign(on_originals=receive)
+        self.assertFalse(output.getvalue())
+        self.assertEqual(self.events.count("originals"), 1)
+        self.assertEqual(self.events[-3:], ["run_metadata", "fresh", "originals"])
+        self.assertEqual(self.verify.call_count, 2)
+        self.assertEqual(self.read_statistics.call_count, 2)
+        self.read_security.assert_called_once()
+        self.assertEqual(result, ("public", {"private": "receipt"}))
+        self.assertNotIn("on_originals", self.publish.call_args.kwargs)
+        self.assertNotIn("originals", self.publish.call_args.kwargs)
 
     def test_original_security_joins_the_stopped_producer_and_survives_handoff(self):
         self.run_campaign()

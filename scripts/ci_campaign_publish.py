@@ -1,7 +1,7 @@
 """Produce a single candidate from the prepared hosted source, then hand it to the private store."""
 
 from mlsecops import storage_bootstrap
-from mlsecops.contracts import Rejected, canonical
+from mlsecops.contracts import Rejected, canonical, digest, require_fields
 from mlsecops.storage import object_id
 from scripts import ci_campaign_control as control
 from scripts import ci_campaign_guard as guard
@@ -11,6 +11,7 @@ from scripts import ci_candidate_transfer as bridge
 from scripts import ci_original_security as security
 from scripts import ci_original_statistical as statistical
 from scripts import ci_producer_cluster as cluster_owner
+from scripts import ci_tip_witness as witness
 from scripts import m17_recovery_native as recovery
 from scripts import shared_serving_receipt as receipt
 from scripts.ci_producer_recovery import capture_recovery, verify_recovery
@@ -27,6 +28,13 @@ def _remaining(root, state, prepared):
             raise Rejected("campaign_producer_remaining_window")
 
 
+def _archive_pin(proof, measurement_pins):
+    pin = proof.get("receipt_pin") if isinstance(proof, dict) else None
+    if pin is None or pin in measurement_pins:
+        raise Rejected("campaign_archive_receipt")
+    return pin
+
+
 def publish_original(
     root,
     state,
@@ -41,6 +49,7 @@ def publish_original(
     security_pin=_UNSET,
     statistical_pin=_UNSET,
     recovery_plan=_UNSET,
+    on_originals=None,
 ):
     """Return the verification key and a private cleanup receipt only after readback.
 
@@ -49,10 +58,13 @@ def publish_original(
     and the pre-registered criteria inventory.
     source_api reads public run metadata. Only the private store receives api.
     The caller owns durable private checkpointing and cleanup on every exit.
+    The isolated caller may collect verified originals once in memory, without I/O.
     """
     if type(key) is not bytes or len(key) != 32 or not callable(checkpoint):
         raise Rejected("campaign_producer_inputs")
     isolated = isolation_pin is not _UNSET
+    if on_originals is not None and (not isolated or not callable(on_originals)):
+        raise Rejected("campaign_originals_callback")
     if isolated:
         object_id(isolation_pin)
         if len({object_id(security_pin), object_id(statistical_pin), isolation_pin}) != 3:
@@ -95,7 +107,10 @@ def publish_original(
     origin = {k: marker[k] for k in ("workspace_id", "container_id")} | {"offline_pin": offline}
     if isolated:
         recovery_inputs.update(receipt_pin=object_id(pin), offline_pin=offline)
-        verify_recovery(root, state, **recovery_inputs)
+        verified = verify_recovery(root, state, **recovery_inputs)
+        if on_originals is not None:
+            require_fields(verified, ("recovery_pins", "bundle_pin"))
+            recovery_snapshot = canonical(verified)
         proof = security.finish(
             root,
             state,
@@ -121,9 +136,28 @@ def publish_original(
     if receipt.offline_pin(state) != offline:
         raise Rejected("campaign_producer_readback")
     if isolated:
-        verify_recovery(root, state, **recovery_inputs)
+        rechecked = verify_recovery(root, state, **recovery_inputs)
         security.recheck(root, state, owner=owner, proof=proof, offline_pin=offline)
         statistical.recheck(root, state, owner=owner, proof=statistics)
+        if on_originals is not None:
+            if canonical(rechecked) != recovery_snapshot:
+                raise Rejected("campaign_recovery_readback")
+            measurement_pins = (security_pin, statistical_pin)
+            originals = witness.validate_originals(
+                dict(
+                    schema_version=1,
+                    release_ready=False,
+                    freeze_pin=owner.get("freeze_pin"),
+                    isolation_pin=isolation_pin,
+                    criteria_sha256=digest(canonical(recovery_plan)),
+                    offline_pin=offline,
+                    security_pin=_archive_pin(proof, measurement_pins),
+                    statistical_pin=_archive_pin(statistics, measurement_pins),
+                    **rechecked,
+                )
+            )
     authorize()
     _remaining(root, state, prepared)
+    if on_originals is not None:
+        on_originals(originals)
     return result

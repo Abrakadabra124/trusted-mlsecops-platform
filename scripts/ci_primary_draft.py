@@ -25,6 +25,16 @@ from scripts.ci_serving_job import private_process
 STORE = "m18-pair"
 FIELDS = (*operator.FIELDS, "primary_release", "receiver_keys", "expected_jobs", "plan_sha256")
 REQUIRED = {"contracts", "image", "producer", "shared", "serving", "image_cleanup"}
+MANUAL_PINS = {
+    "M16_REPORT_SHA256",
+    "T19_PRIMARY_SHA256",
+    "T19_ROLLBACK_SHA256",
+    "M17_REPORT_SHA256",
+    "M17_PRIMARY_SHA256",
+    "CANDIDATE_RECOVERY_SHA256",
+    "CANDIDATE_SECURITY_ARCHIVE_SHA256",
+    "CANDIDATE_STATISTICAL_ARCHIVE_SHA256",
+}
 
 
 def _need(condition):
@@ -211,6 +221,27 @@ def _join(
     return result
 
 
+def _from_witness(root, views, plan_pin, *, key, originals):
+    # The ordinary bundle reader checks the signed receiver pair. Its security reader
+    # then reopens these exact bytes against the owner, pre-registered plan and stop.
+    path = safe_child(root / ".runtime", security.ARCHIVE_RECEIPT)
+    record = decode(final.pinned(path, originals["security_pin"]))
+    context = {
+        k: originals[k] for k in ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
+    }
+    final.subset(record, context, "witness-producer-binding")
+    return _from_bundle(
+        root,
+        views,
+        plan_pin,
+        key=key,
+        pins=originals["recovery_pins"],
+        bundle_pin=originals["bundle_pin"],
+        security_pin=originals["security_pin"],
+        statistical_pin=originals["statistical_pin"],
+    )
+
+
 def assemble(
     root,
     *,
@@ -223,8 +254,12 @@ def assemble(
     bundle_pin=None,
     security_pin=None,
     statistical_pin=None,
+    from_witness=False,
 ):
     """Check independent job IDs, journal witness and the pre-registered plan before joining."""
+    _need(type(from_witness) is bool)
+    if from_witness:
+        _need(all(v is None for v in (recovery_pins, bundle_pin, security_pin, statistical_pin)))
     if statistical_pin is not None:
         _need(object_id(statistical_pin) != object_id(security_pin))
         recovery_pins = _recovery_pins(recovery_pins)
@@ -253,7 +288,10 @@ def assemble(
     _need(observed["conclusion"] == "success")
     for name, row in observed["jobs"].items():
         _need(row["conclusion"] == ("success" if name in REQUIRED else "skipped"))
-    tip = operator.read_pin(tip_folder, key=key, **{k: cfg[k] for k in operator.FIELDS})
+    witness_context = {k: cfg[k] for k in operator.FIELDS}
+    tip, retained = operator.read_record(tip_folder, key=key, **witness_context)
+    # No downgrade to a shorter draft, or manual replacement of a signed inventory.
+    _need(from_witness == (retained is not None))
 
     def recover(**expectations):
         return journal.recover(
@@ -279,6 +317,10 @@ def assemble(
     with restore(terminal=observed, **context) as views:
         _need(terminal._public_observation(source_api, run, sha, names) == before)
         final.pinned(plan, plan_pin)
+        if from_witness:
+            again = operator.read_record(tip_folder, key=key, **witness_context)
+            final.same(list(again), [tip, retained], "witness-readback")
+            return _from_witness(root, views, plan_pin, key=key, originals=retained)
         if bundle_pin is not None:
             return _from_bundle(
                 root,
@@ -304,10 +346,13 @@ def main(arguments=None):
                 ["assemble-with-bundle"],
                 ["assemble-with-security"],
                 ["assemble-with-statistics"],
+                ["assemble-from-witness"],
             )
         )
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
+        from_witness = args == ["assemble-from-witness"]
+        _need(not from_witness or MANUAL_PINS.isdisjoint(env))
         statistics = args == ["assemble-with-statistics"]
         secured = args == ["assemble-with-security"] or statistics
         _need(statistics == ("CANDIDATE_STATISTICAL_ARCHIVE_SHA256" in env))
@@ -333,7 +378,7 @@ def main(arguments=None):
             if args == ["assemble-with-bundle"] or secured
             else None
         )
-        if args != ["assemble"]:
+        if args != ["assemble"] and not from_witness:
             recovery_pins = dict(
                 M16=dict(
                     report=object_id(env.pop("M16_REPORT_SHA256")),
@@ -353,6 +398,7 @@ def main(arguments=None):
                 key=key,
                 tip_folder=tip_folder,
                 config=record,
+                from_witness=from_witness,
                 recovery_pins=recovery_pins,
                 bundle_pin=bundle_pin,
                 security_pin=security_pin,

@@ -63,7 +63,7 @@ class ParallelRead(unittest.TestCase):
             config=self.config,
         )
         self.tip = self.enterContext(
-            patch.object(draft.operator, "read_pin", return_value=terminal.TIP)
+            patch.object(draft.operator, "read_record", return_value=(terminal.TIP, None))
         )
         self.journal = self.enterContext(
             patch.object(
@@ -311,6 +311,101 @@ class ParallelRead(unittest.TestCase):
         if errors.getvalue():
             self.fail("unexpected primary draft stderr")
         return code, output.strip()
+
+    def test_witness_command_is_read_only_and_never_accepts_manual_hashes(self):
+        args = ["assemble-from-witness"]
+        with (
+            patch.object(self.draft, "PrivateClient") as private,
+            patch.object(self.draft, "assemble") as operation,
+        ):
+            for name, pin in self._statistics_env().items():
+                for value in ("", pin):
+                    with self.subTest(name=name, empty=not value):
+                        self.assertEqual(
+                            self._command({name: value}, args), (1, "primary_draft=refused")
+                        )
+            self.assertFalse(operation.called or private.called)
+            self.assertEqual(self._command({}, args), (0, "primary_draft=inconclusive"))
+            private.assert_called_once_with("reader", write=False)
+            self.assertIs(operation.call_args.kwargs["from_witness"], True)
+            for field in self._statistics_options():
+                self.assertIsNone(operation.call_args.kwargs[field])
+
+    def test_signed_originals_require_the_explicit_mode_and_one_source(self):
+        self.tip.return_value = (terminal.TIP, None)
+        for field, value in self._statistics_options().items():
+            with self.subTest(field=field), self.assertRaises(Rejected):
+                self.draft.assemble(self.root, from_witness=True, **self.opts, **{field: value})
+        with self.assertRaises(Rejected):
+            self.draft.assemble(self.root, from_witness=1, **self.opts)
+        self.tip.assert_not_called()
+        with self.assertRaises(Rejected):
+            self.draft.assemble(self.root, from_witness=True, **self.opts)
+        self.tip.return_value = (terminal.TIP, self._witness())
+        for options in ({}, self._statistics_options()):
+            with self.assertRaises(Rejected):
+                self.draft.assemble(self.root, **self.opts, **options)
+        self.journal.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def _witness(self):
+        return dict(
+            schema_version=1,
+            release_ready=False,
+            freeze_pin=digest(b"frozen"),
+            isolation_pin=digest(b"isolation"),
+            criteria_sha256=digest(b"inventory"),
+            offline_pin=digest(b"stopped"),
+            **self._statistics_options(),
+        )
+
+    def test_witness_is_checked_again_after_both_receivers(self):
+        before = self._witness()
+        for change in (
+            (terminal.TIP, None),
+            (terminal.TIP, dict(before, bundle_pin=digest(b"other"))),
+        ):
+            self.fx.replayed.clear()
+            self.tip.side_effect = [(terminal.TIP, before), change]
+            with patch.object(self.draft, "_from_bundle") as read, self.assertRaises(Rejected):
+                self.draft.assemble(self.root, from_witness=True, **self.opts)
+            self.assertEqual(self.fx.replayed, ["shared", "serving"])
+            read.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_witness_has_to_match_all_four_producer_bindings(self):
+        proof = self._witness()
+        fields = ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
+        path = self.root / ".runtime" / self.draft.security.ARCHIVE_RECEIPT
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(path.unlink, missing_ok=True)
+        path.write_bytes(canonical({k: proof[k] for k in fields}) + b"\n")
+        proof["security_pin"] = digest(path.read_bytes())
+        with patch.object(self.draft, "_from_bundle") as read:
+            for field in (*fields, "security_pin"):
+                with self.subTest(field=field), self.assertRaises(Rejected):
+                    self.draft._from_witness(
+                        self.root,
+                        {},
+                        self.config["plan_sha256"],
+                        key=campaign.KEY,
+                        originals=proof | {field: digest(b"wrong")},
+                    )
+            read.assert_not_called()
+            self.tip.return_value = (terminal.TIP, proof)
+            result = self.draft.assemble(self.root, from_witness=True, **self.opts)
+            self.assertIs(result, read.return_value)
+            self.assertEqual(self.fx.replayed, ["shared", "serving"])
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(
+                read.call_args.kwargs,
+                dict(
+                    key=campaign.KEY,
+                    pins=proof["recovery_pins"],
+                    **{k: proof[k] for k in ("bundle_pin", "security_pin", "statistical_pin")},
+                ),
+            )
+        self.assertFalse(self.output.exists())
 
     def test_statistics_command_requires_eight_hashes_and_separate_receipts(self):
         env = self._statistics_env()
@@ -809,6 +904,37 @@ class RecoveryJoin(unittest.TestCase):
         joined, receipt = fx.read_draft(result)
         self.assertEqual(len(joined["reports"]), 10 + int(secured) + 2 * int(statistics))
         if statistics:
+            from scripts.ci_tip_witness import validate_originals
+
+            # Feed the same synthetic archives into the journal-backed path. All
+            # twelve digests have to satisfy the real signed inventory schema.
+            retained = validate_originals(
+                dict(
+                    schema_version=1,
+                    release_ready=False,
+                    freeze_pin=owner["freeze_pin"],
+                    isolation_pin=record["isolation_pin"],
+                    criteria_sha256=record["criteria_sha256"],
+                    offline_pin=record["offline_pin"],
+                    recovery_pins=self.pins,
+                    bundle_pin=copy_pin,
+                    **options,
+                )
+            )
+
+            def read_record(**updates):
+                return self.draft._from_witness(
+                    fx.root,
+                    self.views,
+                    fx.args["plan_pin"],
+                    key=campaign.KEY,
+                    originals=retained | updates,
+                )
+
+            self.assertEqual(read_record(), result)
+            for field in ("bundle_pin", "security_pin", "statistical_pin"):
+                with self.subTest(replaced=field), self.assertRaises(Rejected):
+                    read_record(**{field: digest(b"substituted")})
             self.assertEqual(receipt["adversarial_reports"], group)
             for gate, pin in group.items():
                 self.assertEqual(joined["reports"][gate], pin)
@@ -817,6 +943,8 @@ class RecoveryJoin(unittest.TestCase):
                 source.unlink()
                 with self.subTest(missing=gate), self.assertRaises(Rejected):
                     assemble()
+                with self.subTest(witness_missing=gate), self.assertRaises(Rejected):
+                    read_record()
                 self.assertFalse(source.exists())
                 source.write_bytes(original)
         if secured:

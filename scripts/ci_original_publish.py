@@ -283,8 +283,8 @@ def publish(
     # Closing normally restores fds/env without replacing the original failure or its cleanup notes.
     with closing(ExitStack()) as scope:
         scope.enter_context(private_process())
+        from scripts import ci_tip_witness
         from scripts.ci_origin_backup import copy_originals, put_witness
-        from scripts.ci_tip_witness import seal
 
         root = Path(root)
         _need(os.environ["GITHUB_JOB"] == "producer")
@@ -300,6 +300,7 @@ def publish(
         _tools(state)
         preparation = {}
         originals = {}
+        witness_inputs = {}
         if isolation_pin is _UNSET:
             campaign.producer.require_unproposed(state)
         else:
@@ -337,6 +338,17 @@ def publish(
             preparation["isolation_pin"] = isolation_pin
             preparation["security_pin"] = security_pin
             preparation["recovery_plan"] = plan
+            calls = 0
+            snapshot = None
+
+            def on_originals(value):
+                nonlocal calls, snapshot
+                # Count attempts even if the caller catches a rejected delivery.
+                calls += 1
+                _need(calls == 1)
+                snapshot = ci_tip_witness.validate_originals(value)
+
+            preparation["on_originals"] = on_originals
         descriptor = journal._binding(descriptor, binding["run_owner"], source, trusted_public)[
             "journal"
         ]
@@ -376,6 +388,16 @@ def publish(
                 **binding,
                 **preparation,
             )
+            if isolation_pin is not _UNSET:
+                _need(calls == 1 and snapshot is not None)
+                _need(snapshot["isolation_pin"] == isolation_pin)
+                _need(snapshot["criteria_sha256"] == criteria_pin)
+                # The archive receipts are independent of the preflight measurements.
+                _need(
+                    {snapshot["security_pin"], snapshot["statistical_pin"]}.isdisjoint(
+                        (security_pin, statistical_pin)
+                    )
+                )
             image.same(tip, dict(step=len(journal.STAGES)))
             recovered = journal.recover(api, expected_tip=tip.copy(), **params)
             _need(canonical(campaign.storage_bootstrap.validate(state)) == canonical(marker))
@@ -384,13 +406,19 @@ def publish(
                 len({origin_release["release_id"], descriptor["release_id"], storage["release_id"]})
                 == 3
             )
+            if isolation_pin is not _UNSET:
+                _need(snapshot["offline_pin"] == campaign.receipt.offline_pin(state))
+                freeze = campaign.producer.transfer.RECEIPT
+                _need(snapshot["freeze_pin"] == originals.get(freeze))
+                _recheck(state, {freeze: snapshot["freeze_pin"]})
+                witness_inputs["originals"] = snapshot
             # copy_originals returns only after comparing every retained byte and
             # rechecking full membership in the independently pinned release.
             _need(
                 copy_originals(api, release=origin_release, checkpoint=closed, key=key, **binding)
                 is None
             )
-            witness = seal(
+            witness = ci_tip_witness.seal(
                 tip,
                 journal_release=descriptor,
                 origin_release=origin_release,
@@ -398,6 +426,7 @@ def publish(
                 key=key,
                 key_path=signer,
                 **binding,
+                **witness_inputs,
             )
             put_witness(api, witness, release=origin_release, checkpoint=closed, **binding)
             _live(root, source_api, api, closed, public, key, binding)
