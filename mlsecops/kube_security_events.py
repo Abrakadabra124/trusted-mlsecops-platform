@@ -396,14 +396,15 @@ def bootstrap(root, state, *, environment, initial_root, policy, image="trusted-
     materials.context(workspace, **context)
     kube_storage.validate(state)
     kube_trust.validate(state)
-    profile = image_profile(root, state, image)
     local = directory(state)
-    if local.exists():
+    base = None if local.exists() else resources.base_resources(workspace)
+    if base is not None and kube_storage.any_present(state, base):
+        raise Rejected("kube_security_unowned_profile")
+    # Image preparation can tag and load images. Recheck for a concurrent bootstrap afterwards.
+    profile = image_profile(root, state, image)
+    if base is None or local.exists():
         materials.load(safe_child(local, "materials"), workspace=workspace, **context)
         return validate(state, profile=profile, environment=environment, initial_root=initial_root)
-    base = resources.base_resources(workspace)
-    if any(kube_storage.get(state, d) is not None for d in base):
-        raise Rejected("kube_security_unowned_profile")
     marker = dict(
         schema_version=1,
         workspace_id=workspace,

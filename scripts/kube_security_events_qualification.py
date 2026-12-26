@@ -193,6 +193,13 @@ class AuditBootstrap(unittest.TestCase):
             return lookup(document)
 
         def kubectl(state, arguments, document=None, **options):
+            if arguments == ["get", "-f", "-", "-o", "name", "--ignore-not-found"]:
+                names = [
+                    f"{item['kind']}/{item['metadata']['name']}\n"
+                    for item in document["items"]
+                    if kube_storage.reference(item) in self.objects
+                ]
+                return SimpleNamespace(stdout="".join(names).encode())
             if arguments == ["get", "-f", "-", "-o", "json"]:
                 requested = document["items"]
                 self.reads.append({kube_storage.reference(item) for item in requested})
@@ -600,6 +607,200 @@ class AuditBootstrap(unittest.TestCase):
             self.bootstrap()
         self.assertEqual(created, self.creates)
         self.assertNotIn(key, self.objects)
+
+    def assert_preflight_rejected(self, diagnostic):
+        with (
+            patch.object(self.subject, "image_profile", return_value=self.profile) as image,
+            patch.object(
+                self.subject, "save", side_effect=AssertionError("premature save")
+            ) as save,
+            patch.object(self.subject.materials, "create") as materials,
+            patch.object(self.subject, "create") as create,
+            patch.object(self.subject, "provision") as provision,
+            patch.object(self.subject, "kubectl") as api,
+            patch.object(kube_storage, "get", wraps=kube_storage.get) as single,
+            self.assertRaisesRegex(Rejected, f"^{diagnostic}$") as stopped,
+        ):
+            self.bootstrap()
+        for operation in (image, save, materials, create, provision, api, single):
+            operation.assert_not_called()
+        self.assertFalse(self.subject.directory(self.directory).exists())
+        return stopped.exception
+
+    def test_preflight_last_conflict_or_unexpected_output_blocks_all_mutations(self):
+        self.world()
+        last = resources.base_resources(self.workspace)[-1]
+        self.objects[kube_storage.reference(last)] = last
+        self.assert_preflight_rejected("kube_security_unowned_profile")
+        self.objects.clear()
+        for output in (b"\n", b"unexpected/name\n"):
+            with (
+                self.subTest(output=output),
+                patch.object(
+                    kube_resource_readback, "kubectl", return_value=SimpleNamespace(stdout=output)
+                ),
+            ):
+                self.assert_preflight_rejected("kube_security_unowned_profile")
+
+    def test_preflight_invalid_last_address_stops_before_dispatch(self):
+        self.world()
+        base = resources.base_resources(self.workspace)
+        for extra, error in (
+            (base[0], "kube_resource_readback_duplicate_request"),
+            ({**base[-1], "apiVersion": ""}, "kube_resource_readback_identity"),
+            (
+                {**base[-1], "metadata": {"name": "x", "namespace": 1}},
+                "kube_resource_readback_identity",
+            ),
+            (None, "kube_resource_readback_identity"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(resources, "base_resources", return_value=[*base, extra]),
+                patch.object(kube_resource_readback, "kubectl") as batch,
+            ):
+                self.assert_preflight_rejected(error)
+                batch.assert_not_called()
+
+    def test_preflight_last_request_error_survives_another_batch_conflict(self):
+        self.world()
+        base = resources.base_resources(self.workspace)
+        first, last = (kube_resource_readback.identity(base[i]) for i in (0, -1))
+        error = Rejected("kubernetes_request_failed:get:forbidden")
+
+        def read(state, arguments, request):
+            addresses = kube_resource_readback.identities(request["items"])
+            if last in addresses:
+                raise error
+            return SimpleNamespace(stdout=b"namespace/ml-audit\n" if first in addresses else b"")
+
+        with patch.object(kube_resource_readback, "kubectl", read):
+            self.assertIs(self.assert_preflight_rejected(str(error)), error)
+
+    def test_preflight_joins_all_readers_on_first_failure(self):
+        self.world()
+        first = kube_resource_readback.identity(self.document)
+        error = Rejected("kubernetes_request_failed:get:timeout")
+        started = threading.Barrier(4, timeout=5)
+        draining = threading.Barrier(4, timeout=5)
+        shutdown = ThreadPoolExecutor.shutdown
+        workers = []
+        lock = threading.Lock()
+
+        def read(state, keys):
+            with lock:
+                workers.append(threading.current_thread())
+            started.wait()
+            if first in keys:
+                raise error
+            # Keep all three peers in flight until the failing caller starts shutdown.
+            draining.wait()
+            return False
+
+        def join(pool, wait=True, **options):
+            try:
+                draining.wait()
+            finally:
+                shutdown(pool, wait=wait, **options)
+            self.assertTrue(wait)
+
+        with (
+            patch.object(kube_resource_readback, "present", read),
+            patch.object(ThreadPoolExecutor, "shutdown", join),
+        ):
+            self.assertIs(self.assert_preflight_rejected(str(error)), error)
+        self.assertEqual(len(set(workers)), 4)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
+
+    def test_preflight_maps_only_base_addresses_once_before_image_preparation(self):
+        self.world()
+        base = resources.base_resources(self.workspace)
+        expected = []
+        for document in base:
+            self.assertNotEqual(document["kind"], "Secret")
+            metadata = document["metadata"]
+            expected.append(
+                {
+                    "apiVersion": document["apiVersion"],
+                    "kind": document["kind"],
+                    "metadata": {k: metadata[k] for k in ("name", "namespace") if k in metadata},
+                }
+            )
+
+        with (
+            patch.object(kube_storage, "get") as single,
+            patch.object(
+                kube_resource_readback, "present", wraps=kube_resource_readback.present
+            ) as workers,
+            patch.object(
+                kube_resource_readback, "kubectl", wraps=kube_resource_readback.kubectl
+            ) as api,
+            patch.object(self.subject, "image_profile", side_effect=Rejected("image_failed")),
+            self.assertRaisesRegex(Rejected, "^image_failed$"),
+        ):
+            self.bootstrap()
+        single.assert_not_called()
+        self.assertFalse(self.subject.directory(self.directory).exists())
+        self.assertEqual(workers.call_count, 4)
+        addresses = []
+        for call in workers.call_args_list:
+            state, keys = call.args
+            self.assertEqual(state, self.directory)
+            self.assertIs(type(keys), tuple)
+            for key in keys:
+                self.assertIs(type(key), tuple)
+                self.assertTrue(all(type(field) is str for field in key))
+            addresses.extend(keys)
+        self.assertCountEqual(addresses, kube_resource_readback.identities(base))
+        self.assertEqual(api.call_count, 4)
+        seen = []
+        for call in api.call_args_list:
+            state, arguments, request = call.args
+            self.assertEqual(state, self.directory)
+            self.assertEqual(arguments, ["get", "-f", "-", "-o", "name", "--ignore-not-found"])
+            self.assertEqual(
+                request, {"apiVersion": "v1", "kind": "List", "items": request["items"]}
+            )
+            seen.extend(request["items"])
+        self.assertCountEqual(seen, expected)
+
+    def test_preflight_profile_appearing_during_image_load_is_never_overwritten(self):
+        self.world()
+        local = self.subject.directory(self.directory)
+
+        def prepare(*args):
+            local.mkdir()
+            return self.profile
+
+        with (
+            patch.object(self.subject, "image_profile", prepare),
+            patch.object(self.subject, "save") as save,
+            patch.object(self.subject.materials, "create") as create,
+            self.assertRaises(Rejected),
+        ):
+            self.bootstrap()
+        save.assert_not_called()
+        create.assert_not_called()
+        self.assertEqual(self.creates, [])
+
+    def test_preflight_late_conflict_still_requires_a_fresh_get_before_create(self):
+        self.world()
+        base = resources.base_resources(self.workspace)
+        last = kube_storage.reference(base[-1])
+
+        def prepare(*args):
+            self.objects[last] = base[-1]
+            return self.profile
+
+        with (
+            patch.object(self.subject, "image_profile", prepare),
+            patch.object(kube_storage, "get", wraps=kube_storage.get) as fresh,
+            self.assertRaisesRegex(Rejected, "^kube_security_unowned_resource$"),
+        ):
+            self.bootstrap()
+        self.assertEqual([call.args[1] for call in fresh.call_args_list], base)
+        self.assertEqual(self.creates, [kube_storage.reference(d) for d in base[:-1]])
+        self.assertNotIn(last, self.state_marker()["resources"])
 
     def test_foreign_profile_or_existing_incomplete_directory_never_creates_or_rekeys(self):
         self.world()

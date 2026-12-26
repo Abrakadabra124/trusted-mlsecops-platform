@@ -53,21 +53,72 @@ class ServiceWindowContracts(unittest.TestCase):
                 services.verify_window(self.before, self.after, start, end, needles)
 
     def test_settings_readback_is_exact_and_role_database_overrides_are_rejected(self):
-        module = Mock()
-        module.admin.side_effect = [canonical(services.SETTINGS).decode(), "0"]
-        self.assertEqual(services.settings(Path("owned"), module), services.SETTINGS)
+        state = Path("owned")
+        snapshot = {"settings": services.SETTINGS, "overrides": 0}
+
+        def reject(raw, reason="privacy_service_settings"):
+            module = Mock()
+            module.admin.return_value = raw
+            with self.assertRaisesRegex(Rejected, f"^{reason}$"):
+                services.settings(state, module)
+            module.admin.assert_called_once()
+
+        for raw in (None, 0, b"{}", snapshot):
+            with self.subTest(raw_type=type(raw)):
+                reject(raw)
+        for value in (
+            None,
+            [],
+            {},
+            services.SETTINGS,
+            {"settings": services.SETTINGS},
+            {"overrides": 0},
+            {**snapshot, "extra": 0},
+        ):
+            with self.subTest(envelope=value):
+                reject(canonical(value).decode())
         for value in (
             None,
             {},
             {**services.SETTINGS, "log_destination": "syslog"},
+            {**services.SETTINGS, "log_duration": False},
             {**services.SETTINGS, "unexpected": "value"},
         ):
-            module.admin.side_effect = [canonical(value).decode(), "0"]
-            with self.subTest(value=value), self.assertRaises(Rejected):
-                services.settings(Path("owned"), module)
-        module.admin.side_effect = [canonical(services.SETTINGS).decode(), "1"]
-        with self.assertRaisesRegex(Rejected, "privacy_service_settings"):
-            services.settings(Path("owned"), module)
+            with self.subTest(settings=value):
+                reject(canonical({**snapshot, "settings": value}).decode())
+        for count in (1, -1, False, True, 0.0, "0", None, [], {}):
+            with self.subTest(overrides=count):
+                reject(canonical({**snapshot, "overrides": count}).decode())
+
+        raw = canonical(snapshot).decode()
+        reject(raw + raw, "invalid_json")
+        reject('{"overrides":1,' + raw[1:], "invalid_json")
+        reject(raw.replace('"settings":{', '"settings":{"log_duration":"on",'), "invalid_json")
+        reject(raw.ljust(65537), "document_too_large")
+        module = Mock()
+        module.admin.return_value = raw
+        self.assertEqual(services.settings(state, module), services.SETTINGS)
+        module.admin.assert_called_once()
+        observed_state, statement = module.admin.call_args.args
+        self.assertIs(observed_state, state)
+        self.assertEqual(module.admin.call_args.kwargs, {})
+        names = ",".join(f"'{name}'" for name in sorted(services.SETTINGS))
+        self.assertTrue(statement.startswith("SELECT json_build_object('settings', (SELECT "))
+        self.assertIn("'overrides', (SELECT count(*)", statement)
+        self.assertEqual(statement.count(";"), 1)
+        self.assertIn(
+            f"json_object_agg(name,setting) FROM pg_settings WHERE name IN ({names})", statement
+        )
+        self.assertIn(
+            "count(*) FROM pg_db_role_setting CROSS JOIN LATERAL unnest(setconfig)", statement
+        )
+        self.assertIn(f"split_part(value,'=',1) IN ({names})", statement)
+
+        module.admin.reset_mock()
+        module.admin.side_effect = Rejected("admin_failed")
+        with self.assertRaisesRegex(Rejected, "^admin_failed$"):
+            services.settings(state, module)
+        module.admin.assert_called_once_with(state, statement)
 
     def test_marker_injection_uses_only_generated_literal_and_session_local_client_filter(self):
         module = Mock()
@@ -90,6 +141,19 @@ class ServiceWindowContracts(unittest.TestCase):
         ):
             services.Windows(Path("owned"), Path("private"))
         inspect.assert_not_called()
+
+        root = Path.cwd().resolve()
+        with (
+            patch.object(services, "hosted"),
+            patch.object(services, "inspect", side_effect=Rejected("storage")) as inspect,
+            patch.object(Path, "mkdir") as mkdir,
+            patch.object(services, "mark") as mark,
+            self.assertRaisesRegex(Rejected, "^storage$"),
+        ):
+            services.Windows(root, root / "private")
+        inspect.assert_called_once_with(root, services.kube_storage)
+        mkdir.assert_not_called()
+        mark.assert_not_called()
 
     def test_destination_cannot_escape_owned_state_or_replace_existing_private_directory(self):
         with tempfile.TemporaryDirectory() as directory:

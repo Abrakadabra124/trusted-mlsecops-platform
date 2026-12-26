@@ -36,24 +36,28 @@ MARKER = rb"tml-privacy-(?:start|end|control)-[a-f0-9]{32}"
 
 def settings(state, module):
     names = ",".join("'" + name + "'" for name in sorted(SETTINGS))
-    value = decode(
-        module.admin(
-            state,
-            "SELECT json_object_agg(name,setting) FROM pg_settings WHERE name IN (" + names + ");",
-        ).encode(),
-        65536,
+    # Both aggregates see one statement snapshot. Keep JSON duplicate keys visible to decode.
+    raw = module.admin(
+        state,
+        "SELECT json_build_object("
+        "'settings', (SELECT json_object_agg(name,setting) FROM pg_settings "
+        f"WHERE name IN ({names})), "
+        "'overrides', (SELECT count(*) FROM pg_db_role_setting "
+        "CROSS JOIN LATERAL unnest(setconfig) AS value "
+        f"WHERE split_part(value,'=',1) IN ({names})));",
     )
+    if type(raw) is not str:
+        raise Rejected("privacy_service_settings")
+    snapshot = decode(raw.encode(), 65536)
     if (
-        value != SETTINGS
-        or module.admin(
-            state,
-            "SELECT count(*) FROM pg_db_role_setting CROSS JOIN LATERAL unnest(setconfig) AS value "
-            "WHERE split_part(value,'=',1) IN (" + names + ");",
-        )
-        != "0"
+        type(snapshot) is not dict
+        or set(snapshot) != {"settings", "overrides"}
+        or snapshot["settings"] != SETTINGS
+        or type(snapshot["overrides"]) is not int
+        or snapshot["overrides"] != 0
     ):
         raise Rejected("privacy_service_settings")
-    return value
+    return snapshot["settings"]
 
 
 def inspect(state, module):

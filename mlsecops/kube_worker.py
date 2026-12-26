@@ -3,6 +3,7 @@ import re
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from mlsecops.cluster import NAME, NODE, kubectl, validate_cluster
 from mlsecops.contracts import Rejected, canonical, decode, digest
@@ -10,6 +11,8 @@ from mlsecops.inventory import command
 from mlsecops.sandbox import MAX_PROTOCOL, resolve_image
 from mlsecops.signing import encode64
 from mlsecops.worker_transport import unwrap
+
+_IMAGE_DIGEST = r"sha256:[0-9a-f]{64}"
 
 
 def load_image(state, image):
@@ -117,7 +120,7 @@ def wait_job(state, namespace, name, timeout, *, observe=None):
 
 
 def image_document(identifier):
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", identifier):
+    if not re.fullmatch(_IMAGE_DIGEST, identifier):
         raise Rejected("invalid_image_descriptor")
     result = subprocess.run(
         ["docker", "exec", NODE, "ctr", "-n", "k8s.io", "content", "get", identifier],
@@ -185,11 +188,18 @@ def verify_running_image(pod, image_id):
     if len(statuses) != 1:
         raise Rejected("worker_image_not_observed")
     runtime_id = statuses[0].get("imageID", "")
-    match = re.search(r"sha256:[0-9a-f]{64}$", runtime_id)
+    match = re.search(_IMAGE_DIGEST + "$", runtime_id) if isinstance(runtime_id, str) else None
     if not match:
         raise Rejected("invalid_runtime_image_digest")
-    if image_config(match.group()) != image_config(image_id):
-        raise Rejected("runtime_image_config_mismatch")
+    if not isinstance(image_id, str) or not re.fullmatch(_IMAGE_DIGEST, image_id):
+        raise Rejected("invalid_image_descriptor")
+
+    # Always read both, even for identical digests. Join on failure and report runtime first.
+    with ThreadPoolExecutor(max_workers=2) as readers:
+        runtime = readers.submit(image_config, match.group())
+        expected = readers.submit(image_config, image_id)
+        if runtime.result() != expected.result():
+            raise Rejected("runtime_image_config_mismatch")
     return runtime_id
 
 
