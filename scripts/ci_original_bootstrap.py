@@ -2,14 +2,14 @@
 
 Run `python -B -m scripts.ci_original_bootstrap prepare` after image receipt.
 Supply CANDIDATE_PUBLIC_TOKEN, CANDIDATE_TRUST_FILE and SOURCE_IMAGE_RECEIPT.
-Only use prepare-isolated over the private CI pipe. Its stdout includes the
-original M05 receipt pin required by publish_original for this proposal.
+Only use prepare-isolated over the private CI pipe. Its stdout includes both
+the M05 and M23 receipt pins for the same proposal.
 In a separate publish or recovery step, prepend "$GITHUB_WORKSPACE/.runtime/bin"
 to PATH. A CLI process cannot export its PATH to the next step.
 
-If cluster cleanup is unconfirmed, retain .runtime and use the ordinary
-`python -B -m scripts.ci_producer_cluster cleanup` on the same hosted producer.
-It reopens the durable witness, verifies ownership and checks actual absence.
+If cluster cleanup is unconfirmed, retain .runtime on the same hosted producer.
+After an M23 attempt, recovery must verify the generation witnesses newest
+first. The original producer witness alone cannot certify their absence.
 """
 
 import os
@@ -59,6 +59,12 @@ ERROR_CLASSES = (
 def _need(condition):
     if not condition:
         raise Rejected("original_bootstrap_refused")
+
+
+def _security_pin(value, isolation_pin):
+    pin = hexadecimal(value)
+    _need(pin != isolation_pin)
+    return pin
 
 
 def _report(state, gate, source):
@@ -194,7 +200,7 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
         cluster_cleanup_unconfirmed=False,
         sql_cleanup_unconfirmed=False,
     )
-    cluster_pending, sql_pending = False, False
+    cluster_pending, sql_pending, security_pending = False, False, False
     marker = None
     try:
         capacity = read_json(safe_child(state, "inventory.json"))
@@ -224,6 +230,18 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
             # M05 freezes the only proposal and needs the original running cluster.
             progress["stage"] = "M05"
             prepared["isolation_pin"] = hexadecimal(isolation.start(root, intake_pin=intake_pin))
+
+            progress["stage"] = "M23"
+            from scripts import ci_security_campaign as security
+            from scripts import ci_security_clusters as security_clusters
+
+            # M23 can replace the live cluster before it returns a receipt.
+            security_pending = True
+            pin = security.start(root, isolation_pin=prepared["isolation_pin"], overlap=True)
+            prepared["security_pin"] = _security_pin(pin, prepared["isolation_pin"])
+            progress["stage"] = "security_cluster_cleanup"
+            security_pending = False
+            security_clusters.cleanup(root)
         progress["stage"] = "cluster_cleanup"
         cluster_pending = False  # A failed deletion acknowledgement goes to owned recovery.
         cluster_owner.cleanup(state)
@@ -242,7 +260,16 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
             producer.require_unproposed(state)
         return prepared
     except BaseException as primary:
-        progress["cluster_cleanup_unconfirmed"] = progress["stage"] == "cluster_cleanup"
+        progress["cluster_cleanup_unconfirmed"] = progress["stage"] in (
+            "security_cluster_cleanup",
+            "cluster_cleanup",
+        )
+        if security_pending:
+            try:
+                security_clusters.cleanup(root)
+            except BaseException:
+                progress["cluster_cleanup_unconfirmed"] = True
+        # The original owner independently verifies exact IDs, never a cluster name.
         if cluster_pending:
             try:
                 cluster_owner.cleanup(state)
@@ -276,7 +303,7 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
 
 
 def prepare(root, *, source_api, trust_key_path, image_receipt, with_isolation=False):
-    """Return publish_original bindings, including the required pin if M05 already ran."""
+    """Return live SQL bindings and, in isolated mode, both original receipt pins."""
     _need(type(with_isolation) is bool)
     # Close the isolation scope normally: the trusted caller retains the original
     # exception and cleanup notes, while inherited environment and fds stay private.
@@ -309,7 +336,9 @@ def main(arguments=None):
         )
         message = "original_bootstrap=pass"
         if isolated:
-            message += "\nisolation_pin=" + hexadecimal(prepared["isolation_pin"])
+            isolation_pin = hexadecimal(prepared["isolation_pin"])
+            security_pin = _security_pin(prepared["security_pin"], isolation_pin)
+            message += f"\nisolation_pin={isolation_pin}\nsecurity_pin={security_pin}"
     except (Exception, KeyboardInterrupt, SystemExit):
         print("original_bootstrap=refused")
         return 1

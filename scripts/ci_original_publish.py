@@ -1,7 +1,7 @@
 """Publish once from the original producer via publish or publish-isolated.
 
-Only publish-isolated takes CANDIDATE_ISOLATION_PIN from the trusted M05 step
-and M18_CRITERIA_SHA256 from the independent criteria inventory.
+Only publish-isolated takes CANDIDATE_ISOLATION_PIN from the trusted M05 step,
+CANDIDATE_SECURITY_PIN from M23 and M18_CRITERIA_SHA256 from the independent inventory.
 
 The operator supplies CANDIDATE_JOURNAL_RELEASE (descriptor JSON),
 CANDIDATE_JOURNAL_PUBLIC, CANDIDATE_JOURNAL_KEY_FILE and the separate
@@ -40,6 +40,7 @@ from scripts.ci_serving_job import private_process
 
 _UNSET = object()
 _ISOLATION_ENV = "CANDIDATE_ISOLATION_PIN"
+_SECURITY_ENV = "CANDIDATE_SECURITY_PIN"
 _CRITERIA_ENV = "M18_CRITERIA_SHA256"
 
 
@@ -132,6 +133,19 @@ def _isolation_pins(root, state, *, pin, run_owner, source):
         intake.REPORT: pins["report"],
         **report_files,
     }
+
+
+def _with_security_files(state, originals, files):
+    """Keep the verified criteria inputs intact and the additional pins local."""
+    _need(type(files) is dict and files)
+    paths = {state / name for name in originals}
+    for name, pin in files.items():
+        _need(type(name) is str and "\x00" not in name)
+        path = safe_child(state, name)
+        _need(path != state and path.relative_to(state).as_posix() == name and path not in paths)
+        paths.add(path)
+        hexadecimal(pin)
+    return originals | files
 
 
 def _recheck(state, originals):
@@ -244,13 +258,15 @@ def publish(
     key_path,
     isolation_pin=_UNSET,
     criteria_pin=_UNSET,
+    security_pin=_UNSET,
 ):
-    """Only omission of both pins permits issuing a proposal."""
+    """Only omission of all three pins permits issuing a proposal."""
     if isolation_pin is _UNSET:
-        _need(criteria_pin is _UNSET)
+        _need(criteria_pin is _UNSET and security_pin is _UNSET)
     else:
         hexadecimal(isolation_pin)
         hexadecimal(criteria_pin)
+        _need(hexadecimal(security_pin) != isolation_pin)
     # Closing normally restores fds/env without replacing the original failure or its cleanup notes.
     with closing(ExitStack()) as scope:
         scope.enter_context(private_process())
@@ -279,7 +295,19 @@ def publish(
             plan = m18_criteria.bound_campaign(root, expected=criteria_pin, source=source)
             originals = _isolation_pins(root, state, pin=isolation_pin, **binding)
             m18_criteria.verify_campaign_producer(state, originals, plan)
+            from scripts import ci_original_security as security
+
+            files = security.preflight(
+                root,
+                state,
+                isolation_pin=isolation_pin,
+                security_pin=security_pin,
+                run_owner=binding["run_owner"],
+                source=source,
+            )
+            originals = _with_security_files(state, originals, files)
             preparation["isolation_pin"] = isolation_pin
+            preparation["security_pin"] = security_pin
             preparation["recovery_plan"] = plan
         descriptor = journal._binding(descriptor, binding["run_owner"], source, trusted_public)[
             "journal"
@@ -359,8 +387,13 @@ def main(arguments=None):
         if args == ["publish-isolated"]:
             preparation["isolation_pin"] = hexadecimal(env.pop(_ISOLATION_ENV))
             preparation["criteria_pin"] = hexadecimal(env.pop(_CRITERIA_ENV))
+            preparation["security_pin"] = hexadecimal(env.pop(_SECURITY_ENV))
+            _need(preparation["security_pin"] != preparation["isolation_pin"])
         else:
-            _need(args == ["publish"] and _ISOLATION_ENV not in env and _CRITERIA_ENV not in env)
+            _need(
+                args == ["publish"]
+                and env.keys().isdisjoint((_ISOLATION_ENV, _CRITERIA_ENV, _SECURITY_ENV))
+            )
         _need("CANDIDATE_STORE_READ" not in env and env.get("GITHUB_JOB") == "producer")
         public_token, private_token = (
             env.pop("CANDIDATE_PUBLIC_TOKEN"),

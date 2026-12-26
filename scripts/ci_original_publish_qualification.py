@@ -29,6 +29,8 @@ from scripts import m18_criteria
 from scripts import m18_intake_retention_qualification as fixtures
 
 CRITERIA = digest(b"synthetic M18 inventory")
+SECURITY = digest(b"synthetic M23 receipt")
+SECURITY_FILE = "evidence/security-input.json"
 M02 = "evidence/M02.json"
 ORIGIN = journal.PIN | {"release_id": 701, "name": "ci-origin-31-2"}
 
@@ -276,6 +278,12 @@ class PublisherTests(unittest.TestCase):
             for changes in (
                 dict(isolation_pin="a" * 64),
                 dict(criteria_pin=CRITERIA),
+                dict(security_pin=SECURITY),
+                dict(security_pin=None),
+                dict(isolation_pin="a" * 64, criteria_pin=CRITERIA),
+                dict(isolation_pin="a" * 64, security_pin=SECURITY),
+                dict(criteria_pin=CRITERIA, security_pin=SECURITY),
+                dict(isolation_pin=SECURITY, criteria_pin=CRITERIA, security_pin=SECURITY),
                 dict(isolation_pin=None),
                 dict(criteria_pin=None),
                 dict(isolation_pin=None, criteria_pin=None),
@@ -295,9 +303,11 @@ class PublisherTests(unittest.TestCase):
                 "a" * 64 + "\n",
             ):
                 with self.subTest(field="isolation", value=value), self.assertRaises(Rejected):
-                    self.publish(isolation_pin=value, criteria_pin=CRITERIA)
+                    self.publish(isolation_pin=value, criteria_pin=CRITERIA, security_pin=SECURITY)
                 with self.subTest(field="criteria", value=value), self.assertRaises(Rejected):
-                    self.publish(isolation_pin="a" * 64, criteria_pin=value)
+                    self.publish(isolation_pin="a" * 64, criteria_pin=value, security_pin=SECURITY)
+                with self.subTest(field="security", value=value), self.assertRaises(Rejected):
+                    self.publish(isolation_pin="a" * 64, criteria_pin=CRITERIA, security_pin=value)
             private.assert_not_called()
             resume.assert_not_called()
             writer.assert_not_called()
@@ -307,7 +317,24 @@ class PublisherTests(unittest.TestCase):
 
     def test_cli_refuses_implicit_missing_or_invalid_pin_and_extra_arguments(self):
         both = dict(CANDIDATE_ISOLATION_PIN="a" * 64, M18_CRITERIA_SHA256=CRITERIA)
+        pins = dict(both, CANDIDATE_SECURITY_PIN=SECURITY)
         for args, changes in (
+            (["publish"], dict(CANDIDATE_SECURITY_PIN=SECURITY)),
+            (["publish"], dict(CANDIDATE_SECURITY_PIN="")),
+            (["publish-isolated"], both),
+            (["publish-isolated"], dict(pins, CANDIDATE_SECURITY_PIN="a" * 64)),
+            (
+                ["publish-isolated"],
+                dict(CANDIDATE_SECURITY_PIN=SECURITY, M18_CRITERIA_SHA256=CRITERIA),
+            ),
+            (
+                ["publish-isolated"],
+                dict(CANDIDATE_SECURITY_PIN=SECURITY, CANDIDATE_ISOLATION_PIN="a" * 64),
+            ),
+            *(
+                (["publish-isolated"], dict(pins, CANDIDATE_SECURITY_PIN=value))
+                for value in ("", "a" * 63, "a" * 65, "A" * 64, "g" * 64, SECURITY + "\n")
+            ),
             (["publish"], dict(M18_CRITERIA_SHA256=CRITERIA)),
             (["publish"], dict(M18_CRITERIA_SHA256="")),
             (["publish"], both),
@@ -317,13 +344,13 @@ class PublisherTests(unittest.TestCase):
             (["publish-isolated"], dict(M05_ORIGINAL_RECEIPT="a" * 64)),
             (["publish-isolated"], dict(CANDIDATE_ISOLATION_PIN="a" * 64)),
             (["publish-isolated"], dict(M18_CRITERIA_SHA256=CRITERIA)),
-            (["publish-isolated"], dict(both, CANDIDATE_ISOLATION_PIN="")),
-            (["publish-isolated"], dict(both, CANDIDATE_ISOLATION_PIN="A" * 64)),
+            (["publish-isolated"], dict(pins, CANDIDATE_ISOLATION_PIN="")),
+            (["publish-isolated"], dict(pins, CANDIDATE_ISOLATION_PIN="A" * 64)),
             *(
-                (["publish-isolated"], dict(both, M18_CRITERIA_SHA256=value))
+                (["publish-isolated"], dict(pins, M18_CRITERIA_SHA256=value))
                 for value in ("", "a" * 63, "a" * 65, "A" * 64, "g" * 64, CRITERIA + "\n")
             ),
-            (["publish-isolated", "a" * 64], both),
+            (["publish-isolated", "a" * 64], pins),
         ):
             with (
                 self.subTest(args=args, fields=list(changes)),
@@ -342,6 +369,8 @@ class PublisherTests(unittest.TestCase):
 
     def isolation(self):
         """Real controller records and receipt readers, synthetic freeze and packet export."""
+        from scripts import ci_original_security as security
+
         state, owner = self.state, self.fx.owner
         expected, freeze = owner["expected"], owner["freeze"]
         policy = {"environment": "local-cpu"}
@@ -445,8 +474,26 @@ class PublisherTests(unittest.TestCase):
         self.handoff = self.enterContext(
             patch.object(campaign.handoff, "publish", wraps=campaign.handoff.publish)
         )
+        self.security_files = {
+            SECURITY_FILE: put(SECURITY_FILE, dict(source="synthetic")),
+            "security-receipt.json": put("security-receipt.json", dict(receipt="synthetic")),
+        }
+        self.preflight = self.enterContext(
+            patch.object(security, "preflight", return_value=self.security_files)
+        )
+        self.finish = self.enterContext(
+            patch.object(security, "finish", return_value={"proof": digest(b"private proof")})
+        )
+        self.recheck = self.enterContext(patch.object(security, "recheck", return_value=None))
         self.addCleanup(self.prepare.assert_not_called)
         return put(isolation.RECEIPT, self.receipt)
+
+    def isolated_env(self, pin):
+        os.environ.update(
+            CANDIDATE_ISOLATION_PIN=pin,
+            M18_CRITERIA_SHA256=CRITERIA,
+            CANDIDATE_SECURITY_PIN=SECURITY,
+        )
 
     def refuse_before_store(self, pin):
         with (
@@ -454,11 +501,13 @@ class PublisherTests(unittest.TestCase):
             patch.object(self.api, "backend") as store,
             self.assertRaises(Rejected),
         ):
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         store.assert_not_called()
         writer.assert_not_called()
         self.assertFalse((self.state / "ci-original-publish-claim").exists())
         self.isolated.assert_not_called()
+        self.finish.assert_not_called()
+        self.recheck.assert_not_called()
         self.capture.assert_not_called()
         self.verify_recovery.assert_not_called()
         self.handoff.assert_not_called()
@@ -498,6 +547,61 @@ class PublisherTests(unittest.TestCase):
             self.refuse_before_store(pin)
         binding.assert_not_called()
         self.assert_criteria_checked(pin)
+        self.preflight.assert_not_called()
+
+    def test_security_preflight_failure_is_private_and_precedes_claim(self):
+        pin = self.isolation()
+        self.isolated_env(pin)
+        self.preflight.side_effect = Rejected(SECURITY)
+        with patch.object(self.api, "backend") as store:
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        self.assert_criteria_checked(pin)
+        self.preflight.assert_called_once_with(
+            self.root,
+            self.state,
+            isolation_pin=pin,
+            security_pin=SECURITY,
+            run_owner=self.fx.run,
+            source=self.fx.source,
+        )
+        self.validate.assert_not_called()
+        store.assert_not_called()
+        self.assertFalse((self.state / "ci-original-publish-claim").exists())
+        self.stop.assert_not_called()
+        self.cluster.assert_not_called()
+
+    def test_security_preflight_requires_new_disjoint_pinned_files(self):
+        pin = self.isolation()
+        original = self.receipt["upstream"]["M02"]
+        private_pin = self.security_files[SECURITY_FILE]
+        for files in (
+            None,
+            [],
+            {},
+            [(SECURITY_FILE, private_pin)],
+            {M02: original},
+            {M02: SECURITY},
+            {"evidence/./M02.json": original},
+            self.security_files | {"./" + SECURITY_FILE: private_pin},
+            {None: private_pin},
+            {"": private_pin},
+            {".": private_pin},
+            {"../escape": private_pin},
+            {str(self.state / SECURITY_FILE): private_pin},
+            {SECURITY_FILE: None},
+            {SECURITY_FILE: "a" * 63},
+            {SECURITY_FILE: "a" * 64},
+            {"missing.json": private_pin},
+        ):
+            with self.subTest(files=files):
+                self.preflight.return_value = files
+                self.refuse_before_store(pin)
+
+    def test_prepared_readback_cannot_substitute_security_inputs(self):
+        self.refuse_prepared_substitution(SECURITY_FILE)
+
+    def test_journal_preflight_cannot_substitute_security_receipt(self):
+        self.refuse_journal_substitution("security-receipt.json")
 
     def test_missing_or_replaced_m02_pin_refused_before_journal(self):
         self.isolation()
@@ -523,7 +627,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_cli_criteria_mismatch_does_not_disclose_the_pin(self):
         pin = self.isolation()
-        os.environ.update(CANDIDATE_ISOLATION_PIN=pin, M18_CRITERIA_SHA256=CRITERIA)
+        self.isolated_env(pin)
         self.verify.side_effect = Rejected(CRITERIA)
         with patch.object(self.api, "backend") as store:
             self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
@@ -652,7 +756,7 @@ class PublisherTests(unittest.TestCase):
             return append
 
         with patch.object(cli.journal, "publisher", replace_original), self.assertRaises(Rejected):
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.assert_criteria_checked(pin)
         self.assertEqual(path.read_bytes(), original + b" ")
         self.isolated.assert_not_called()
@@ -661,7 +765,7 @@ class PublisherTests(unittest.TestCase):
         self.stop.assert_called_once_with(self.state)
         path.write_bytes(original)
         with self.assertRaises(FileExistsError):
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.stop.assert_called_once()
 
     def test_spent_isolation_without_a_publisher_claim_refuses_before_store(self):
@@ -684,7 +788,7 @@ class PublisherTests(unittest.TestCase):
         # Only the synthetic export changes. The resumed M05 owner on disk stays intact.
         self.fx.owner["run_owner"] = self.fx.run | dict(run_attempt=3)
         with self.assertRaisesRegex(Rejected, "campaign_frozen_identity"):
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.capture.assert_not_called()
         self.verify_recovery.assert_not_called()
         self.assert_no_handoff(stops=1)
@@ -694,7 +798,7 @@ class PublisherTests(unittest.TestCase):
         failure = Rejected("private capture failure")
         self.capture.side_effect = failure
         with self.assertRaises(Rejected) as caught:
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.assertIs(caught.exception, failure)
         self.capture.assert_called_once()
         self.verify_recovery.assert_not_called()
@@ -705,16 +809,39 @@ class PublisherTests(unittest.TestCase):
         failure = Rejected("private verification failure")
         self.verify_recovery.side_effect = failure
         with self.assertRaises(Rejected) as caught:
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.assertIs(caught.exception, failure)
         self.capture.assert_called_once()
         self.verify_recovery.assert_called_once()
+        self.finish.assert_not_called()
+        self.assert_no_handoff(stops=2)
+
+    def test_security_finish_failure_cleans_up_without_handoff(self):
+        pin = self.isolation()
+        self.isolated_env(pin)
+        self.finish.side_effect = Rejected(SECURITY)
+        self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        self.verify_recovery.assert_called_once()
+        self.finish.assert_called_once()
+        self.recheck.assert_not_called()
         self.assert_no_handoff(stops=2)
 
     def test_recovery_recheck_failure_after_handoff_withholds_tip_and_key(self):
         pin = self.isolation()
-        os.environ.update(CANDIDATE_ISOLATION_PIN=pin, M18_CRITERIA_SHA256=CRITERIA)
+        self.isolated_env(pin)
         self.verify_recovery.side_effect = [None, Rejected("private readback failure")]
+        self.assert_withheld_after_handoff()
+        self.finish.assert_called_once()
+        self.recheck.assert_not_called()
+
+    def test_security_recheck_failure_after_handoff_withholds_tip_and_key(self):
+        self.isolated_env(self.isolation())
+        self.recheck.side_effect = Rejected(SECURITY)
+        self.assert_withheld_after_handoff()
+        self.finish.assert_called_once()
+        self.recheck.assert_called_once()
+
+    def assert_withheld_after_handoff(self):
         with (
             patch.object(cli.journal, "recover", wraps=cli.journal.recover) as recover,
             patch.object(tip_witness, "seal", wraps=tip_witness.seal) as seal,
@@ -736,7 +863,7 @@ class PublisherTests(unittest.TestCase):
         pin = self.isolation()
         self.stop.side_effect = Rejected("shutdown")
         with self.assertRaisesRegex(Rejected, "shutdown") as caught:
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.assertEqual(caught.exception.__notes__, ["producer_sql_cleanup_unconfirmed"])
         self.capture.assert_called_once()
         self.verify_recovery.assert_not_called()
@@ -744,13 +871,13 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.cluster.call_count, 2)
         self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
         with self.assertRaises(Rejected):
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.isolated.assert_called_once()
         self.assertEqual(self.stop.call_count, 2)
 
     def test_refused_export_does_not_retry_or_disclose_the_pin(self):
         pin = self.isolation()
-        os.environ.update(CANDIDATE_ISOLATION_PIN=pin, M18_CRITERIA_SHA256=CRITERIA)
+        self.isolated_env(pin)
         with patch.object(isolation, "resume", side_effect=[self.fx.owner, Rejected(pin)]):
             self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
         self.isolated.assert_called_once_with(
@@ -765,11 +892,11 @@ class PublisherTests(unittest.TestCase):
 
     def assert_recovery_sequence(self, pin, order):
         steps = [name for name, _, _ in order.method_calls]
-        self.assertEqual(steps[:6], ["bound", "criteria", "prepare", "capture", "stop", "offline"])
-        self.assertEqual(steps[6:8], ["verify", "handoff"])
-        # Both readbacks must succeed before the tip can be archived.
-        self.assertCountEqual(steps[8:-1], ["offline", "verify"])
-        self.assertEqual(steps[-1], "witness")
+        self.assertEqual(steps[:3], ["bound", "criteria", "preflight"])
+        self.assertEqual(steps[3:7], ["prepare", "capture", "stop", "offline"])
+        self.assertEqual(steps[7:10], ["verify", "finish", "handoff"])
+        # Both recovery checks and the private proof must precede archival.
+        self.assertEqual(steps[10:], ["offline", "verify", "recheck", "witness"])
         inputs = dict(owner=self.fx.owner, plan=self.plan, isolation_pin=pin)
         self.capture.assert_called_once_with(self.root, self.state, key=control.KEY, **inputs)
         self.assertIs(self.capture.call_args.kwargs["plan"], self.plan)
@@ -781,15 +908,30 @@ class PublisherTests(unittest.TestCase):
             offline_pin=self.fx.origin["offline_pin"],
         )
         self.assertEqual(self.verify_recovery.call_args_list, [check, check])
+        self.finish.assert_called_once_with(
+            self.root,
+            self.state,
+            **inputs,
+            security_pin=SECURITY,
+            offline_pin=self.fx.origin["offline_pin"],
+        )
+        self.recheck.assert_called_once_with(
+            self.root,
+            self.state,
+            owner=self.fx.owner,
+            proof=self.finish.return_value,
+            offline_pin=self.fx.origin["offline_pin"],
+        )
         for verification in self.verify_recovery.call_args_list:
             self.assertIs(verification.kwargs["plan"], self.plan)
 
     def test_isolated_cli_consumes_external_pin_once_and_closes_journal(self):
         pin = self.isolation()
-        os.environ.update(CANDIDATE_ISOLATION_PIN=pin, M18_CRITERIA_SHA256=CRITERIA)
+        self.isolated_env(pin)
         private = cli.private_process
 
         def enter():
+            self.assertNotIn("CANDIDATE_SECURITY_PIN", os.environ)
             self.assertNotIn("CANDIDATE_ISOLATION_PIN", os.environ)
             self.assertNotIn("M18_CRITERIA_SHA256", os.environ)
             return private()
@@ -798,12 +940,15 @@ class PublisherTests(unittest.TestCase):
         for name, step in (
             ("bound", self.bound),
             ("criteria", self.verify),
+            ("preflight", self.preflight),
             ("prepare", self.isolated),
             ("capture", self.capture),
             ("stop", self.stop),
             ("offline", self.offline),
             ("verify", self.verify_recovery),
+            ("finish", self.finish),
             ("handoff", self.handoff),
+            ("recheck", self.recheck),
             ("witness", self.put_witness),
         ):
             order.attach_mock(step, name)
@@ -825,6 +970,7 @@ class PublisherTests(unittest.TestCase):
             source=self.fx.source,
             isolation_pin=pin,
             recovery_plan=self.plan,
+            security_pin=SECURITY,
         )
         self.assertIs(publish.call_args.kwargs["recovery_plan"], self.plan)
         self.assertTrue(callable(publish.call_args.kwargs["checkpoint"]))
@@ -835,6 +981,14 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(lines, ["original_publish=pass", "producer_public=" + public])
         self.assertNotIn(pin, "".join(lines))
         self.assertNotIn(CRITERIA, "".join(lines))
+        self.assertNotIn("CANDIDATE_SECURITY_PIN", os.environ)
+        for value in (
+            SECURITY,
+            *self.security_files,
+            *self.security_files.values(),
+            *self.finish.return_value.values(),
+        ):
+            self.assertNotIn(value, "".join(lines))
         self.assertNotIn("CANDIDATE_ISOLATION_PIN", os.environ)
         self.assertNotIn("M18_CRITERIA_SHA256", os.environ)
         self.assert_criteria_checked(pin)
@@ -859,7 +1013,7 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.publish()
         with self.assertRaises(Rejected):
-            self.publish(isolation_pin=pin, criteria_pin=CRITERIA)
+            self.publish(isolation_pin=pin, criteria_pin=CRITERIA, security_pin=SECURITY)
         self.cluster.assert_called_once_with(self.state)
         self.stop.assert_called_once()
         self.isolated.assert_called_once()

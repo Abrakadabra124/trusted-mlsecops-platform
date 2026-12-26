@@ -15,6 +15,8 @@ on:
       - 'scripts/ci_isolation_publish_qualification.py'
       - 'scripts/ci_campaign_workflow_qualification.py'
       - 'scripts/ci_original_bootstrap.py'
+      - 'scripts/ci_original_security.py'
+      - 'scripts/ci_original_security_qualification.py'
       - 'scripts/ci_original_bootstrap_qualification.py'
       - 'scripts/ci_original_publish.py'
       - 'scripts/ci_original_publish_qualification.py'
@@ -231,7 +233,7 @@ jobs:
       - name: Recheck M06 M08 M09 M10 M19 M23 and interrupted tracking startup with synthetic inputs
         run: |
           uv run --locked python -B -W error -m unittest scripts.canary_candidate_native_qualification scripts.canary_stable_native_qualification scripts.canary_rollout_native_qualification scripts.trust_session_qualification scripts.inventory_gate_qualification.DatasetRollback
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps,scripts.ci_inventory_measure,scripts.ci_inventory_replay,scripts.ci_inventory_campaign,scripts.ci_statistical_campaign,scripts.ci_statistical_criteria,scripts.ci_statistical_measure,scripts.m18_adversarial_retention,scripts.ci_security_campaign,scripts.ci_security_measure,scripts.ci_security_replay,scripts.ci_security_clusters,scripts.m23_delivery,scripts.controller_serving_handoff,scripts.ci_serving_native -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification scripts.ci_statistical_campaign_qualification scripts.ci_statistical_criteria_qualification scripts.ci_statistical_measure_qualification scripts.m18_adversarial_retention_qualification scripts.ci_security_campaign_qualification scripts.ci_security_measure_qualification scripts.ci_security_replay_qualification scripts.ci_security_clusters_qualification scripts.m23_delivery_qualification scripts.ci_handoff_hooks_qualification scripts.controller_delivery_qualification scripts.ci_host_snapshot_qualification scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/decisions.coverage" --source=scripts.ci_tracking_cleanup,scripts.ci_repeat_campaign,scripts.ci_promotion_campaign,scripts.ci_decision_campaign,scripts.ci_decision_criteria,scripts.ci_decision_steps,scripts.ci_inventory_measure,scripts.ci_inventory_replay,scripts.ci_inventory_campaign,scripts.ci_statistical_campaign,scripts.ci_statistical_criteria,scripts.ci_statistical_measure,scripts.m18_adversarial_retention,scripts.ci_original_security,scripts.ci_security_campaign,scripts.ci_security_measure,scripts.ci_security_replay,scripts.ci_security_clusters,scripts.m23_delivery,scripts.controller_serving_handoff,scripts.ci_serving_native -m unittest scripts.ci_tracking_cleanup_qualification scripts.ci_repeat_campaign_qualification scripts.ci_promotion_campaign_qualification scripts.ci_decision_campaign_qualification scripts.ci_decision_criteria_qualification scripts.ci_decision_steps_qualification scripts.ci_inventory_measure_qualification scripts.ci_inventory_replay_qualification scripts.ci_inventory_campaign_qualification scripts.ci_statistical_campaign_qualification scripts.ci_statistical_criteria_qualification scripts.ci_statistical_measure_qualification scripts.m18_adversarial_retention_qualification scripts.ci_original_security_qualification scripts.ci_security_campaign_qualification scripts.ci_security_measure_qualification scripts.ci_security_replay_qualification scripts.ci_security_clusters_qualification scripts.m23_delivery_qualification scripts.ci_handoff_hooks_qualification scripts.controller_delivery_qualification scripts.ci_host_snapshot_qualification scripts.ci_serving_native_qualification scripts.ci_serving_job_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/decisions.coverage" -o "$RUNNER_TEMP/decisions.json"
           uv run --locked python - <<'PY'
           import json, os
@@ -252,6 +254,7 @@ jobs:
               "scripts/ci_statistical_criteria.py",
               "scripts/ci_statistical_measure.py",
               "scripts/m18_adversarial_retention.py",
+              "scripts/ci_original_security.py",
               "scripts/ci_security_campaign.py",
               "scripts/ci_security_measure.py",
               "scripts/ci_security_replay.py",

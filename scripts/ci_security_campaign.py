@@ -112,6 +112,22 @@ def finish(root, plan, *, expected, isolation_pin, intake_pin, receipt_pin):
     origin = isolation._read(state, object_id(isolation_pin), run)
     final.same(origin["intake_pin"], object_id(intake_pin), "security-intake")
     owner = origin["owner"]
+    measured, _ = verified_measurements(state, owner, isolation_pin, receipt_pin)
+    serving.offline_check(state, producer.source(root, producer.IMAGE), run)
+    offline = read_json(safe_child(state, serving.OFFLINE))
+    return replay.finish(
+        root,
+        owner=owner,
+        measured=measured,
+        offline_pin=object_id(offline["offline_pin"]),
+        plan=plan,
+        expected=expected,
+    )
+
+
+def verified_measurements(state, owner, isolation_pin, receipt_pin):
+    """Bind the handoff receipt before using any capture or accepting a stopped store."""
+    run = owner["run_owner"]
     record = decode(final.pinned(safe_child(state, RECEIPT), object_id(receipt_pin)))
     measured = record["measured"]
     _pins(measured)
@@ -130,13 +146,4 @@ def finish(root, plan, *, expected, isolation_pin, intake_pin, receipt_pin):
         "security-attempt",
     )
     final.pinned(safe_child(state, HANDOFF), pin)
-    serving.offline_check(state, producer.source(root, producer.IMAGE), run)
-    offline = read_json(safe_child(state, serving.OFFLINE))
-    return replay.finish(
-        root,
-        owner=owner,
-        measured=measured,
-        offline_pin=object_id(offline["offline_pin"]),
-        plan=plan,
-        expected=expected,
-    )
+    return measured, pin

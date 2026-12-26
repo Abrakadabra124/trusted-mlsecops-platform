@@ -308,6 +308,13 @@ class Refusals(unittest.TestCase):
 
 class ArchivedSecurity(unittest.TestCase):
     def test_ordinary_gate_and_both_driver_modes_use_one_original(self):
+        self.exercise(isolated=False)
+
+    def test_isolated_handoff_rejects_either_changed_archive_without_recapture(self):
+        self.exercise(isolated=True)
+
+    def exercise(self, *, isolated):
+        from scripts import ci_original_security as security
         from scripts import m18_delivery_plan
         from scripts import m18_security_retention_qualification as fixtures
         from scripts import security_gate_sources_qualification as sources
@@ -409,18 +416,64 @@ class ArchivedSecurity(unittest.TestCase):
             patch.object(acceptance, "report", wraps=acceptance.report) as gate,
             patch.object(driver, "run", wraps=driver.run) as run,
         ):
-            result = replay.finish(
-                root,
-                owner=owner,
-                measured=measured,
-                offline_pin=OFFLINE,
-                plan=plan,
-                expected=digest(canonical(plan)),
-            )
+            if isolated:
+                isolation = digest(b"original-M05")
+                handoff = producer.put(state, security.campaign.HANDOFF, dict(test=True))
+                pin = producer.put(
+                    state,
+                    security.campaign.RECEIPT,
+                    dict(
+                        schema_version=1,
+                        run_owner=owner["run_owner"],
+                        isolation_pin=isolation,
+                        freeze_pin=owner["freeze_pin"],
+                        handoff_pin=handoff,
+                        measured=measured,
+                        release_ready=False,
+                    ),
+                )
+                with (
+                    patch.object(
+                        security.campaign.isolation, "_read", return_value=dict(owner=owner)
+                    ),
+                    patch.object(security, "_retired"),
+                ):
+                    kw = dict(owner=owner, offline_pin=OFFLINE)
+                    proof = security.finish(
+                        root, state, plan=plan, isolation_pin=isolation, security_pin=pin, **kw
+                    )
+                    record = decode(
+                        final.pinned(state / security.ARCHIVE_RECEIPT, proof["receipt_pin"])
+                    )
+                    result = {"M23": record["count"]}
+                    security.recheck(root, state, proof=proof, **kw)
+                    for base in (state, state / retention.ARCHIVE):
+                        blob = base / "evidence/M18-objects" / record["pins"]["report"]
+                        original = blob.read_bytes()
+                        blob.write_bytes(original + b" ")
+                        with self.assertRaises(Rejected):
+                            security.recheck(root, state, proof=proof, **kw)
+                        self.assertEqual(blob.read_bytes(), original + b" ")
+                        blob.write_bytes(original)
+                    self.assertEqual(
+                        [c.args[2] for c in run.call_args_list], ["capture"] + ["replay"] * 4
+                    )
+                    for call in run.call_args_list[1:]:
+                        self.assertEqual(call.kwargs["index_pin"], record["pins"]["index"])
+            else:
+                result = replay.finish(
+                    root,
+                    owner=owner,
+                    measured=measured,
+                    offline_pin=OFFLINE,
+                    plan=plan,
+                    expected=digest(canonical(plan)),
+                )
+                self.assertEqual(run.call_count, 2)
             gate.assert_called_once_with("M23", "local-cpu", root, state=state)
             self.assertEqual(os.environ["M23_SQL_SHA256"], "old")
             self.assertEqual(cleanup.call_count, 2)
-        capture, replay_call = run.call_args_list
+        capture, replay_call = run.call_args_list[:2]
         self.assertEqual((capture.args[2], replay_call.args[2]), ("capture", "replay"))
         self.assertEqual(capture.kwargs["owner"], fx.owner)
         self.assertEqual(capture.kwargs["pins"], replay_call.kwargs["pins"])

@@ -420,8 +420,9 @@ jobs:
                       "original_bootstrap", None, trust, "SOURCE_IMAGE_RECEIPT"),
                   ("scripts.ci_original_publish", "publish-isolated"): (
                       "original_publish", "producer_public", signer,
-                      "SOURCE_IMAGE_RECEIPT CANDIDATE_ISOLATION_PIN CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY "
-                      "CANDIDATE_JOURNAL_RELEASE CANDIDATE_JOURNAL_PUBLIC CANDIDATE_ORIGIN_RELEASE"),
+                      "SOURCE_IMAGE_RECEIPT CANDIDATE_ISOLATION_PIN CANDIDATE_SECURITY_PIN "
+                      "CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY CANDIDATE_JOURNAL_RELEASE "
+                      "CANDIDATE_JOURNAL_PUBLIC CANDIDATE_ORIGIN_RELEASE"),
                   ("scripts.ci_primary_job", "capture"): (
                       "primary_capture", "receiver_public", trust,
                       "CANDIDATE_STORE_READ CANDIDATE_TRANSFER_KEY CANDIDATE_PRODUCER_PUBLIC"),
@@ -441,7 +442,9 @@ jobs:
                   need(re.fullmatch(r"[0-9a-f]{64}", criteria) is not None)
                   env["M18_CRITERIA_SHA256"] = criteria
               if status == "original_publish":
-                  need(re.fullmatch(r"[0-9a-f]{64}", env["CANDIDATE_ISOLATION_PIN"]) is not None)
+                  for name in ("CANDIDATE_ISOLATION_PIN", "CANDIDATE_SECURITY_PIN"):
+                      need(re.fullmatch(r"[0-9a-f]{64}", env[name]) is not None)
+                  need(env["CANDIDATE_ISOLATION_PIN"] != env["CANDIDATE_SECURITY_PIN"])
               folder = Path(env["RUNNER_TEMP"]) / "campaign-keys"
               info = folder.lstat()
               need(folder == folder.resolve(strict=True) and not folder.is_relative_to(Path.cwd()))
@@ -472,14 +475,19 @@ jobs:
                       path.unlink()
                       need(not os.path.lexists(path))
               if status == "original_bootstrap":
-                  match = re.fullmatch(rb"original_bootstrap=pass\nisolation_pin=([0-9a-f]{64})\n", result.stdout)
+                  match = re.fullmatch(
+                      rb"original_bootstrap=pass\nisolation_pin=([0-9a-f]{64})\nsecurity_pin=([0-9a-f]{64})\n",
+                      result.stdout,
+                  )
                   need(match is not None)
-                  pin = match[1].decode("ascii")
+                  need(match[1] != match[2])
+                  isolation, security = match[1].decode("ascii"), match[2].decode("ascii")
                   with output.open("a", encoding="ascii") as stream:
                       current = os.fstat(stream.fileno())
                       need(os.path.samestat(channel, current) and current.st_nlink == 1)
-                      print("::add-mask::" + pin, flush=True)
-                      print("isolation_pin=" + pin, file=stream)
+                      print("::add-mask::" + isolation, flush=True)
+                      print("::add-mask::" + security, flush=True)
+                      print(f"isolation_pin={isolation}\nsecurity_pin={security}", file=stream)
               else:
                   public = public_output(result.stdout, status, field)
                   if public is not None:
@@ -500,6 +508,7 @@ jobs:
           CAMPAIGN_COMMAND: scripts.ci_original_publish publish-isolated
           M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}
           CANDIDATE_ISOLATION_PIN: ${{ steps.prepare.outputs.isolation_pin }}
+          CANDIDATE_SECURITY_PIN: ${{ steps.prepare.outputs.security_pin }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_WRITE: ${{ secrets.CANDIDATE_STORE_WRITE }}
           CANDIDATE_TRANSFER_KEY: ${{ secrets.CANDIDATE_TRANSFER_KEY }}
@@ -513,6 +522,7 @@ jobs:
         if: always() && (steps.prepare.outcome == 'failure' || steps.prepare.outcome == 'cancelled')
         run: |
           export PATH="$GITHUB_WORKSPACE/.runtime/bin:$PATH"
+          .venv/bin/python -B -W error -c 'from pathlib import Path; from scripts import ci_security_clusters; ci_security_clusters.cleanup(Path.cwd())' >/dev/null 2>&1 || exit 1
           .venv/bin/python -B -W error -m scripts.ci_producer_cluster cleanup >/dev/null 2>&1
       - name: Stop and verify the owned producer SQL independently of publication
         if: always() && (steps.prepare.outcome == 'success' || steps.prepare.outcome == 'failure' || steps.prepare.outcome == 'cancelled')

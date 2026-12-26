@@ -61,6 +61,12 @@ class PublishOriginalTests(unittest.TestCase):
         self.stop = observe(campaign.recovery, "stop_owned", None)
         self.capture = observe(campaign, "capture_recovery", "9" * 64, create=True)
         self.verify = observe(campaign, "verify_recovery", None, create=True)
+        self.security_pin = "6" * 64
+        from scripts import ci_original_security
+
+        self.proof = {"receipt_pin": "7" * 64}
+        self.m23 = observe(ci_original_security, "finish", self.proof)
+        self.read_security = observe(ci_original_security, "recheck", None)
         self.plan = {"source_revision": self.source["source_revision"]}
         self.observe = observe(campaign.receipt, "offline_pin", "f" * 64)
         self.publish = observe(campaign.handoff, "publish", ("public", {"private": "receipt"}))
@@ -82,6 +88,7 @@ class PublishOriginalTests(unittest.TestCase):
         )
         if self.prepare_args:
             args["recovery_plan"] = self.plan
+            args["security_pin"] = self.security_pin
         return campaign.publish_original("root", "state", **(args | self.prepare_args | changes))
 
     def test_single_prepare_stop_observation_and_signed_publication(self):
@@ -97,11 +104,11 @@ class PublishOriginalTests(unittest.TestCase):
                 "stop_owned",
                 "validate",
                 "offline_pin",
-                *(["verify_recovery", "fresh"] if self.prepare_args else []),
+                *(["verify_recovery", "finish", "fresh"] if self.prepare_args else []),
                 "run_metadata",
                 "publish",
                 "offline_pin",
-                *(["verify_recovery"] if self.prepare_args else []),
+                *(["verify_recovery", "recheck"] if self.prepare_args else []),
                 "run_metadata",
                 "fresh",
             ],
@@ -122,6 +129,20 @@ class PublishOriginalTests(unittest.TestCase):
         if not self.prepare_args:
             self.capture.assert_not_called()
             self.verify.assert_not_called()
+            self.m23.assert_not_called()
+            self.read_security.assert_not_called()
+
+    def test_missing_unexpected_or_reused_security_receipt_is_never_accepted(self):
+        pins = (
+            (campaign._UNSET, None, "5" * 64, "bad")
+            if self.prepare_args
+            else (self.security_pin, None)
+        )
+        for pin in pins:
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.run_campaign(security_pin=pin)
+        self.assertEqual(self.events, [])
+        self.publish.assert_not_called()
 
     def test_plan_must_match_the_publication_mode(self):
         for plan in (
@@ -280,6 +301,32 @@ class PublishOriginalTests(unittest.TestCase):
 class PublishFromIsolationTests(PublishOriginalTests):
     prepare_name = "prepare_from_isolation"
     prepare_args = {"isolation_pin": "5" * 64}
+
+    def test_original_security_joins_the_stopped_producer_and_survives_handoff(self):
+        self.run_campaign()
+        owner = self.prepared["owner"]
+        self.m23.assert_called_once_with(
+            "root",
+            "state",
+            owner=owner,
+            plan=self.plan,
+            security_pin=self.security_pin,
+            offline_pin="f" * 64,
+            **self.prepare_args,
+        )
+        self.read_security.assert_called_once_with(
+            "root", "state", owner=owner, proof=self.proof, offline_pin="f" * 64
+        )
+
+    def test_security_gate_failure_withholds_upload_or_public_key(self):
+        for i, step in enumerate((self.m23, self.read_security)):
+            self.publish.reset_mock()
+            step.side_effect = Rejected("security-refused")
+            with self.subTest(i=i), self.assertRaisesRegex(Rejected, "security-refused"):
+                self.run_campaign()
+            self.assertEqual(self.publish.call_count, i)
+            step.side_effect = None
+            step.return_value = self.proof
 
     def test_same_recovery_receipt_is_mandatory_on_both_sides_of_handoff(self):
         self.run_campaign()

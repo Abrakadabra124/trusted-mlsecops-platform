@@ -71,7 +71,7 @@ def _gate(root, state, freeze, measured, offline_pin):
                 os.environ[key] = value
 
 
-def _retain(root, state, owner, pins, plan):
+def _retain(root, state, owner, pins, plan, *, index_pin=None):
     run = owner["run_owner"]
     runner = dict(GITHUB_RUN_ID=str(run["run_id"]), GITHUB_RUN_ATTEMPT=str(run["run_attempt"]))
     cases, artifacts = plan["cases"]["M23"], plan["artifacts"]["M23"]
@@ -101,14 +101,21 @@ def _retain(root, state, owner, pins, plan):
         final.subset(result, binding, "security-" + mode)
         return object_id(result["index_sha256"])
 
-    index = run_driver("capture")
+    index = run_driver("capture") if index_pin is None else object_id(index_pin)
     final.same(run_driver("replay", index_pin=index), index, "security-index")
     archive = safe_child(state, retention.ARCHIVE)
     report = decode(final.blob(archive, pins["report"], final.LIMIT))
-    return criteria.compare("M23", report, plan)
+    return criteria.compare("M23", report, plan), index
 
 
 def finish(root, *, owner, measured, offline_pin, plan, expected):
+    count, _ = finish_with_pins(
+        root, owner=owner, measured=measured, offline_pin=offline_pin, plan=plan, expected=expected
+    )
+    return {"M23": count}
+
+
+def finish_with_pins(root, *, owner, measured, offline_pin, plan, expected):
     """Call after confirmed cluster teardown and SQL stop on the original producer."""
     producer.hosted()
     raw = canonical(plan)
@@ -151,6 +158,6 @@ def finish(root, *, owner, measured, offline_pin, plan, expected):
         proposal=proposal,
         **{k: measured[k] for k in (*STAGES, "transition", "workspace")},
     )
-    archived = _retain(root, state, owner, pins, plan)
+    archived, index = _retain(root, state, owner, pins, plan)
     final.same(archived, count, "security-count")
-    return {"M23": archived}
+    return archived, dict(index=index, **pins)

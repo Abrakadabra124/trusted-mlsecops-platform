@@ -95,6 +95,10 @@ class IsolationPublishTests(unittest.TestCase):
         self.verify_recovery = self.enterContext(
             patch.object(campaign, "verify_recovery", create=True, side_effect=verify)
         )
+        self.security = self.enterContext(
+            patch("scripts.ci_original_security.finish", return_value={"receipt_pin": "3" * 64})
+        )
+        self.read_security = self.enterContext(patch("scripts.ci_original_security.recheck"))
 
         def stop(args):
             self.capture_recovery.assert_called_once()
@@ -193,6 +197,7 @@ class IsolationPublishTests(unittest.TestCase):
             source_api=self.metadata,
             checkpoint=self.journal.append,
             isolation_pin=pin,
+            security_pin=digest(b"original security"),
             recovery_plan=self.plan,
         )
 
@@ -216,6 +221,12 @@ class IsolationPublishTests(unittest.TestCase):
 
     def assert_published(self, pin):
         self.assert_verification(pin, count=2)
+        self.security.assert_called_once()
+        self.assertEqual(
+            self.security.call_args.kwargs["security_pin"], digest(b"original security")
+        )
+        self.read_security.assert_called_once()
+        self.assertIs(self.read_security.call_args.kwargs["proof"], self.security.return_value)
         # No writes before the first check. The second follows all five readbacks.
         self.assertEqual(self.verified, [(0, 0, 0), (len(self.api.mutations), 8, 5)])
 

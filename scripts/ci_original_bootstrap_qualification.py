@@ -17,6 +17,8 @@ from scripts import ci_campaign_publish as publisher
 from scripts import ci_intake_campaign as intake
 from scripts import ci_isolation_campaign as isolation
 from scripts import ci_original_bootstrap as adapter
+from scripts import ci_security_campaign as security
+from scripts import ci_security_clusters as clusters
 from scripts.ci_campaign_guard_qualification import SourceRun
 
 
@@ -73,6 +75,9 @@ class BootstrapFixture(unittest.TestCase):
         self.cluster_cleanup = self.replace(
             adapter.cluster_owner, "cleanup", lambda state: self.event("cluster-clean")
         )
+        self.security = self.replace(security, "start", self.security_start)
+        self.real_generation_cleanup = clusters.cleanup
+        self.generations = self.replace(clusters, "cleanup", lambda root: self.event("generations"))
         self.sql = self.replace(adapter.sql, "bootstrap", self.sql_start)
         self.replace(adapter.sql, "validate", lambda state: read_json(state / "storage.json"))
         self.stop = self.replace(
@@ -109,6 +114,9 @@ class BootstrapFixture(unittest.TestCase):
         self.assertEqual(read_json(state / "trusted-keys.json")["trust"], self.original_public)
         write_json(state / "cluster.json", dict(workspace_id=storage_pki.workspace_id(state)))
         (state / adapter.cluster_owner.WITNESS).mkdir()
+
+    def security_start(self, root, *, isolation_pin, overlap):
+        self.fail("unexpected M23")
 
     def sql_start(self, state):
         self.event("sql-start")
@@ -239,6 +247,8 @@ class OriginalBootstrapTests(BootstrapFixture):
         self.sql.assert_called_once_with(self.state)
         self.assertEqual(read_json(self.state / "storage.json"), self.marker)
         self.assertFalse((self.state / adapter.producer.CLAIM).exists())
+        self.security.assert_not_called()
+        self.generations.assert_not_called()
         with self.assertRaises((Rejected, OSError)):
             self.prepare()
         self.sql.assert_called_once()
@@ -487,6 +497,8 @@ class IsolatedBootstrapTests(BootstrapFixture):
             M21_ORIGINAL_RECEIPT="d" * 64,
             R1_ISOLATION_PROPOSAL_SHA256="e" * 64,
             ISOLATION_PIN="f" * 64,
+            SECURITY_PIN="a" * 64,
+            M23_ORIGINAL_RECEIPT="b" * 64,
         )
         self.before = self.env.copy()
         self.evaluate = self.enterContext(patch.object(intake, "evaluate", wraps=intake.evaluate))
@@ -517,6 +529,18 @@ class IsolatedBootstrapTests(BootstrapFixture):
             },
         )
         self.replace(isolation.lab, "capture", lambda *args, **kw: kw["pins"])
+
+    def security_start(self, root, *, isolation_pin, overlap):
+        self.event("M23")
+        self.assertEqual(root, self.root)
+        self.assertEqual(isolation_pin, self.pin(isolation.RECEIPT))
+        self.assertIs(overlap, True)
+        self.cluster_cleanup.assert_not_called()
+        self.generations.assert_not_called()
+        self.stop.assert_not_called()
+        self.assertNotIn("SECURITY_PIN", os.environ)
+        self.assertNotIn("M23_ORIGINAL_RECEIPT", os.environ)
+        return digest(b"security")
 
     def pin(self, relative):
         return digest((self.state / relative).read_bytes())
@@ -672,9 +696,28 @@ class IsolatedBootstrapTests(BootstrapFixture):
             self.assertEqual(self.invoke("extra"), refused)
             prepare.assert_not_called()
             for pin in (None, b"a" * 64, "A" * 64, "a" * 63, "a" * 65, "1" * 64 + "\n"):
-                prepare.return_value = dict(isolation_pin=pin)
+                prepare.return_value = dict(isolation_pin=pin, security_pin="b" * 64)
                 self.assertEqual(self.invoke(), refused)
                 self.assertIs(prepare.call_args.kwargs["with_isolation"], True)
+
+    def test_cli_never_prints_partial_bindings_for_missing_bad_or_reused_security_pin(self):
+        refused = (1, "original_bootstrap=refused\n")
+        with patch.object(adapter, "prepare") as prepare:
+            prepare.return_value = dict(isolation_pin="a" * 64)
+            self.assertEqual(self.invoke(), refused)
+            for pin in (
+                None,
+                b"b" * 64,
+                "B" * 64,
+                "g" * 64,
+                "b" * 63,
+                "b" * 65,
+                "b" * 64 + "\n",
+                "a" * 64,
+            ):
+                with self.subTest(pin=pin):
+                    prepare.return_value = dict(isolation_pin="a" * 64, security_pin=pin)
+                    self.assertEqual(self.invoke(), refused)
 
     def test_m07_failure_restores_output_before_owned_cleanup(self):
         def abort(*args, **kwargs):
@@ -727,6 +770,8 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.isolate.side_effect = ["a" * 64 + "\n"]
         with self.assertRaises(Rejected):
             self.prepare(with_isolation=True)
+        self.security.assert_not_called()
+        self.generations.assert_not_called()
         self.resume.assert_not_called()
         self.offline.assert_called_once_with(self.state)
 
@@ -744,12 +789,111 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
         self.assertTrue((self.state / adapter.producer.CLAIM).is_dir())
         self.assert_diagnostic("M05", "Rejected")
+        self.security.assert_not_called()
+        self.generations.assert_not_called()
+
+    def assert_m23_abort(self):
+        self.security.assert_called_once_with(
+            self.root, isolation_pin=self.pin(isolation.RECEIPT), overlap=True
+        )
+        self.generations.assert_called_once_with(self.root)
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.stop.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+        self.resume.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertEqual(self.env, self.before)
+
+    def test_bad_m23_pin_aborts_before_sql_handoff(self):
+        self.security.side_effect = ["a" * 64 + "\n"]
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.assert_m23_abort()
+        self.assertEqual(
+            self.events[-4:], ["generations", "cluster-clean", "sql-stop", "sql-offline"]
+        )
+        self.assert_diagnostic("M23", "Rejected")
+
+    def test_m23_cannot_return_m05_pin_or_emit_partial_success(self):
+        self.security.side_effect = lambda root, **kw: kw["isolation_pin"]
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.assert_m23_abort()
+        self.assert_diagnostic("M23", "Rejected")
+
+    def test_m23_interrupt_preserves_primary_and_cleans_generations_first(self):
+        original = KeyboardInterrupt("private M23")
+        self.security.side_effect = original
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, original)
+        self.assert_m23_abort()
+        self.assertEqual(
+            self.events[-4:], ["generations", "cluster-clean", "sql-stop", "sql-offline"]
+        )
+        self.assert_diagnostic("M23", "KeyboardInterrupt")
+
+    def test_m23_error_survives_unconfirmed_generation_and_sql_cleanup(self):
+        original = RuntimeError("private M23 failure")
+        self.security.side_effect = original
+        self.generations.side_effect = SystemExit("private cleanup failure")
+        self.offline.side_effect = OSError("private SQL failure")
+        with self.assertRaises(RuntimeError) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, original)
+        self.assert_m23_abort()
+        self.assertEqual(
+            original.__notes__,
+            ["producer_cluster_cleanup_unconfirmed", "producer_sql_cleanup_unconfirmed"],
+        )
+        self.assert_diagnostic("M23", "RuntimeError", cluster=True, sql=True)
+
+    def test_missing_generation_witness_blocks_handoff_without_deleting_by_name(self):
+        def incomplete(root, **kwargs):
+            pin = self.security_start(root, **kwargs)
+            (self.state / (clusters.STORES[1] + ".started")).mkdir()
+            return pin
+
+        self.security.side_effect = incomplete
+        self.generations.side_effect = self.real_generation_cleanup
+        with (
+            patch.object(clusters.producer.driver, "hosted"),
+            patch.object(clusters, "_read") as witness,
+            self.assertRaisesRegex(Rejected, "security-cluster-missing-witness") as caught,
+        ):
+            self.prepare(with_isolation=True)
+        witness.assert_called_once_with(self.state, 0)
+        witness.return_value.cleanup.assert_not_called()
+        self.assert_m23_abort()
+        self.assertEqual(caught.exception.__notes__, ["producer_cluster_cleanup_unconfirmed"])
+        self.assert_diagnostic("security_cluster_cleanup", "Rejected", cluster=True)
+
+    def test_generation_cleanup_lost_ack_is_fatal_even_if_original_is_absent(self):
+        original = SystemExit("lost generation ack")
+        self.generations.side_effect = original
+        with self.assertRaises(SystemExit) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, original)
+        self.assert_m23_abort()
+        self.assertEqual(original.__notes__, ["producer_cluster_cleanup_unconfirmed"])
+        self.assert_diagnostic("security_cluster_cleanup", "SystemExit", cluster=True)
+
+    def test_m23_abort_and_original_cleanup_failure_cannot_hide_each_other(self):
+        original = Rejected("private M23")
+        self.security.side_effect = original
+        self.cluster_cleanup.side_effect = KeyboardInterrupt()
+        with self.assertRaises(Rejected) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, original)
+        self.assert_m23_abort()
+        self.assertEqual(original.__notes__, ["producer_cluster_cleanup_unconfirmed"])
+        self.assert_diagnostic("M23", "Rejected", cluster=True)
 
     def test_lost_cleanup_ack_never_resumes_or_deletes_twice(self):
         self.cluster_cleanup.side_effect = RuntimeError("lost ack")
         with self.assertRaisesRegex(RuntimeError, "lost ack"):
             self.prepare(with_isolation=True)
         self.issue.assert_called_once()
+        self.generations.assert_called_once_with(self.root)
         self.cluster_cleanup.assert_called_once_with(self.state)
         self.resume.assert_not_called()
         self.offline.assert_called_once_with(self.state)
@@ -772,6 +916,8 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.resume.assert_called_once()
         self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
         self.assert_diagnostic("isolation_resume", "Rejected")
+        self.generations.assert_called_once_with(self.root)
+        self.cluster_cleanup.assert_called_once_with(self.state)
 
     def test_changed_sql_after_cleanup_cannot_be_resumed_or_stopped(self):
         def replace_marker(state):
@@ -814,6 +960,8 @@ class IsolatedBootstrapTests(BootstrapFixture):
                 "M21",
                 "proposal",
                 "M05",
+                "M23",
+                "generations",
                 "cluster-clean",
             ],
         )
@@ -825,8 +973,13 @@ class IsolatedBootstrapTests(BootstrapFixture):
                 source=self.run.source,
                 run_owner=self.run.owner,
                 isolation_pin=pin,
+                security_pin=digest(b"security"),
             ),
         )
+        self.security.assert_called_once_with(self.root, isolation_pin=pin, overlap=True)
+        self.generations.assert_called_once_with(self.root)
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.offline.assert_not_called()
         self.evaluate.assert_called_once_with(self.root)
         self.isolate.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
         self.issue.assert_called_once()
@@ -841,9 +994,18 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.connect.assert_called_once_with(self.state / "storage-clients/publisher")
         self.stop.assert_not_called()
 
-    def test_private_adapter_only_receives_status_and_original_isolation_pin(self):
+    def test_private_adapter_only_receives_status_and_both_original_pins(self):
+        def noisy(*args, **kwargs):
+            print("private M23 stdout")
+            print("private M23 stderr", file=sys.stderr)
+            return self.security_start(*args, **kwargs)
+
+        self.security.side_effect = noisy
         status, output = self.invoke()
         self.assertEqual(status, 0)
         self.assertEqual(
-            output, "original_bootstrap=pass\nisolation_pin=" + self.pin(isolation.RECEIPT) + "\n"
+            output,
+            "original_bootstrap=pass\n"
+            f"isolation_pin={self.pin(isolation.RECEIPT)}\n"
+            f"security_pin={digest(b'security')}\n",
         )

@@ -8,6 +8,7 @@ from scripts import ci_campaign_guard as guard
 from scripts import ci_campaign_handoff as handoff
 from scripts import ci_campaign_producer as producer
 from scripts import ci_candidate_transfer as bridge
+from scripts import ci_original_security as security
 from scripts import ci_producer_cluster as cluster_owner
 from scripts import m17_recovery_native as recovery
 from scripts import shared_serving_receipt as receipt
@@ -36,12 +37,13 @@ def publish_original(
     source,
     checkpoint,
     isolation_pin=_UNSET,
+    security_pin=_UNSET,
     recovery_plan=_UNSET,
 ):
     """Return the verification key and a private cleanup receipt only after readback.
 
-    Only omission of both inputs permits a new proposal. An explicit M05 pin
-    requires the plan already bound to the independent criteria inventory.
+    Only omission of all isolation inputs permits a new proposal. An explicit
+    M05 pin requires the M23 handoff and the pre-registered criteria inventory.
     source_api reads public run metadata. Only the private store receives api.
     The caller owns durable private checkpointing and cleanup on every exit.
     """
@@ -50,9 +52,11 @@ def publish_original(
     isolated = isolation_pin is not _UNSET
     if isolated:
         object_id(isolation_pin)
+        if object_id(security_pin) == isolation_pin:
+            raise Rejected("campaign_security_receipt")
         if type(recovery_plan) is not dict or not recovery_plan:
             raise Rejected("campaign_recovery_plan")
-    elif recovery_plan is not _UNSET:
+    elif recovery_plan is not _UNSET or security_pin is not _UNSET:
         raise Rejected("campaign_unexpected_recovery_plan")
 
     def authorize():
@@ -86,6 +90,15 @@ def publish_original(
     if isolated:
         recovery_inputs.update(receipt_pin=object_id(pin), offline_pin=offline)
         verify_recovery(root, state, **recovery_inputs)
+        proof = security.finish(
+            root,
+            state,
+            owner=owner,
+            plan=recovery_plan,
+            security_pin=security_pin,
+            isolation_pin=isolation_pin,
+            offline_pin=offline,
+        )
         # Restore can consume a significant part of the original qualification window.
         _remaining(root, state, prepared)
     authorize()
@@ -102,6 +115,7 @@ def publish_original(
         raise Rejected("campaign_producer_readback")
     if isolated:
         verify_recovery(root, state, **recovery_inputs)
+        security.recheck(root, state, owner=owner, proof=proof, offline_pin=offline)
     authorize()
     _remaining(root, state, prepared)
     return result

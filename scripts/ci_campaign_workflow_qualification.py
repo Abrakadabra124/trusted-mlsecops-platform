@@ -23,7 +23,8 @@ CAPTURE = "scripts.ci_primary_job capture"
 PUBLISH = "scripts.ci_primary_job publish"
 CRITERIA = "fedcba9876543210" * 4
 PIN = "0123456789abcdef" * 4
-BOOTSTRAP = f"original_bootstrap=pass\nisolation_pin={PIN}\n"
+SECURITY_PIN = "bca9876543210fed" * 4
+BOOTSTRAP = f"original_bootstrap=pass\nisolation_pin={PIN}\nsecurity_pin={SECURITY_PIN}\n"
 
 
 def job(text, name):
@@ -200,12 +201,16 @@ class CampaignWorkflowTests(unittest.TestCase):
         self.assertIn("CAMPAIGN_COMMAND: " + PREPARE + "\n", prepare)
         self.assertIn("CAMPAIGN_COMMAND: " + ISSUE + "\n", issue)
         self.assertIn("run: *native_command", issue)
-        route = "CANDIDATE_ISOLATION_PIN: " + "$" + "{{ steps.prepare.outputs.isolation_pin }}"
-        self.assertIn("          " + route + "\n", issue)
-        self.assertEqual(self.flow.count("steps.prepare.outputs."), 1)
+        outside = self.flow.replace(prepare, "").replace(issue, "").lower()
+        for field in ("isolation_pin", "security_pin"):
+            ref = "$" + "{{ steps.prepare.outputs." + field + " }}"
+            self.assertIn(f"          CANDIDATE_{field.upper()}: {ref}\n", issue)
+            self.assertEqual(issue.lower().count(field), 2)
+            self.assertNotIn(field, prepare.split("run:", 1)[0].lower())
+            self.assertNotIn(field, outside)
+        self.assertEqual(self.flow.lower().count("steps.prepare.outputs"), 2)
+        self.assertNotRegex(producer.lower(), r"\bsteps\s*(?:\[|\.\s*\*|\))")
         self.assertNotIn("$", prepare.split("run: &native_command", 1)[1])
-        self.assertNotIn("ISOLATION_PIN", prepare.split("run:", 1)[0])
-        self.assertNotIn("isolation_pin", self.flow.replace(prepare, "").replace(issue, "").lower())
         self.assertEqual(
             producer.split("    outputs:\n")[1].split("    steps:\n")[0],
             "      producer_public: " + "$" + "{{ steps.issue.outputs.producer_public }}\n",
@@ -222,6 +227,8 @@ class CampaignWorkflowTests(unittest.TestCase):
             valid.rstrip(),
             valid.replace(b"pass", b"fail"),
             valid.replace(b"producer_public", b"other"),
+            valid + f"security_pin={SECURITY_PIN}\n".encode(),
+            valid + f"isolation_pin={PIN}\n".encode(),
             valid.replace(b"AA=", b"AB="),
         ):
             with self.subTest(bad=bad), self.assertRaises(Exception):
@@ -247,6 +254,43 @@ class CampaignWorkflowTests(unittest.TestCase):
         self.assertIn("ci_producer_cluster cleanup", producer)
         for name in JOBS:
             self.assertNotIn("ci_origin_backup cleanup", job(self.flow, name))
+
+    def test_interrupted_prepare_requires_security_cleanup_before_producer_cleanup(self):
+        producer = job(self.flow, "producer")
+        recovery = step(
+            producer, "Recover the recorded producer cluster after interrupted preparation"
+        )
+        lines = textwrap.dedent(recovery).splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(
+            lines[:3],
+            [
+                "if: always() && (steps.prepare.outcome == 'failure' || steps.prepare.outcome == 'cancelled')",
+                "run: |",
+                '  export PATH="$GITHUB_WORKSPACE/.runtime/bin:$PATH"',
+            ],
+        )
+        python = "  .venv/bin/python -B -W error"
+        self.assertEqual(
+            lines[4], python + " -m scripts.ci_producer_cluster cleanup >/dev/null 2>&1"
+        )
+        prefix, code, suffix = lines[3].split("'")
+        self.assertEqual(prefix, python + " -c ")
+        self.assertEqual(suffix, " >/dev/null 2>&1 || exit 1")
+        self.assertEqual(
+            code,
+            "from pathlib import Path; from scripts import ci_security_clusters; "
+            "ci_security_clusters.cleanup(Path.cwd())",
+        )
+        self.assertEqual(self.flow.count("ci_security_clusters.cleanup("), 1)
+        with patch("scripts.ci_security_clusters", create=True) as clusters:
+            clusters.cleanup.side_effect = Rejected("foreign_generation")
+            with self.assertRaisesRegex(Rejected, "foreign_generation"):
+                exec(code, {})
+            clusters.cleanup.assert_called_once_with(Path.cwd())
+            clusters.reset_mock(side_effect=True)
+            exec(code, {})
+            clusters.cleanup.assert_called_once_with(Path.cwd())
 
     def test_stale_and_foreign_descriptors_refuse_before_prepare(self):
         producer = job(self.flow, "producer")
@@ -391,6 +435,7 @@ class CampaignWorkflowTests(unittest.TestCase):
             PATH="fixture-tools",
             PRIVATE_OTHER="unused",
             CANDIDATE_ISOLATION_PIN="f" * 64,
+            CANDIDATE_SECURITY_PIN="e" * 64,
             M18_CRITERIA_SHA256=CRITERIA,
             M18_CRITERIA_SHA256_EXTRA="a" * 64,
             CANDIDATE_TRUST_PEM="fixture-pem",
@@ -423,8 +468,19 @@ class CampaignWorkflowTests(unittest.TestCase):
         env["CAMPAIGN_COMMAND"] = PREPARE
         env.pop("M18_CRITERIA_SHA256")
         valid = BOOTSTRAP.encode()
+        header, isolation, security = valid.splitlines(keepends=True)
         for bad in (
-            b"original_bootstrap=pass\n",
+            header,
+            header + security,
+            header + security + isolation,
+            header + isolation + isolation + security,
+            valid + security,
+            valid.replace(SECURITY_PIN.encode(), PIN.encode()),
+            valid.replace(b"security_pin", b"other"),
+            valid.replace(SECURITY_PIN.encode(), SECURITY_PIN.upper().encode()),
+            valid.replace(PIN.encode(), PIN[:-1].encode()),
+            valid.replace(PIN.encode(), PIN.encode() + b"0"),
+            valid.replace(PIN.encode(), b"g" * 64),
             valid.replace(b"pass", b"fail"),
             valid.replace(b"isolation_pin", b"other"),
             valid.replace(b"\n", b"\r\n"),
@@ -438,25 +494,59 @@ class CampaignWorkflowTests(unittest.TestCase):
             valid[:-1] + b"0\n",
             valid[:-2] + b"g\n",
             valid[:-2] + b"\xff\n",
+            header + isolation,
         ):
             with self.subTest(bad=bad):
                 self.refused_command(scope, env, bad, launched=True)
                 self.assertEqual(output.read_bytes(), b"")
                 self.assertEqual(list(folder.iterdir()), [])
 
+    def test_second_mask_failure_leaves_both_pins_unwritten(self):
+        scope, folder, output, env = self.command_fixture()
+        env["CAMPAIGN_COMMAND"] = PREPARE
+        with patch("builtins.print", side_effect=[None, OSError("mask failed")]) as printed:
+            self.refused_command(scope, env, BOOTSTRAP.encode(), launched=True)
+        self.assertEqual(
+            printed.call_args_list,
+            [
+                call("::add-mask::" + PIN, flush=True),
+                call("::add-mask::" + SECURITY_PIN, flush=True),
+            ],
+        )
+        self.assertEqual(output.read_bytes(), b"")
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_issue_rejects_missing_or_invalid_pin_and_no_legacy_fallback(self):
         scope, folder, output, env = self.command_fixture()
-        env.pop("CANDIDATE_ISOLATION_PIN")
-        for value in (None, "", PIN.upper(), PIN[:-1], PIN + "\n", "x" * 64, PIN + "\nother=1"):
-            changed = env | dict(CAMPAIGN_COMMAND=ISSUE)
-            if value is not None:
-                changed["CANDIDATE_ISOLATION_PIN"] = value
-            with self.subTest(value=value):
-                self.refused_command(scope, changed, b"", launched=False)
+        env["CAMPAIGN_COMMAND"] = ISSUE
+        for name, duplicate in (
+            ("CANDIDATE_ISOLATION_PIN", env["CANDIDATE_SECURITY_PIN"]),
+            ("CANDIDATE_SECURITY_PIN", env["CANDIDATE_ISOLATION_PIN"]),
+        ):
+            for value in (
+                None,
+                "",
+                duplicate,
+                PIN.upper(),
+                PIN[:-1],
+                PIN + "0",
+                PIN + "\n",
+                "x" * 64,
+                PIN + "\nother=1",
+            ):
+                changed = env.copy()
+                changed.pop(name)
+                if value is not None:
+                    changed[name] = value
+                with (
+                    self.subTest(name=name, value=value),
+                    patch.object(scope["key_files"], "opened") as opened,
+                ):
+                    self.refused_command(scope, changed, b"", launched=False)
+                    opened.assert_not_called()
         for old in ("scripts.ci_original_bootstrap prepare", "scripts.ci_original_publish publish"):
             with self.subTest(old=old):
-                changed = env | dict(CAMPAIGN_COMMAND=old, CANDIDATE_ISOLATION_PIN=PIN)
-                self.refused_command(scope, changed, b"", launched=False)
+                self.refused_command(scope, env | dict(CAMPAIGN_COMMAND=old), b"", launched=False)
         self.assertEqual(list(folder.iterdir()), [])
         self.assertEqual(output.read_bytes(), b"")
 
@@ -537,8 +627,12 @@ class CampaignWorkflowTests(unittest.TestCase):
         for command, status, keyfile, role in tests:
             env = base | dict(CAMPAIGN_COMMAND=command)
             if command == ISSUE:
-                self.assertEqual(output.read_text(), f"isolation_pin={PIN}\n")
-                env["CANDIDATE_ISOLATION_PIN"] = output.read_text().splitlines()[0].split("=")[1]
+                self.assertEqual(
+                    output.read_text(), f"isolation_pin={PIN}\nsecurity_pin={SECURITY_PIN}\n"
+                )
+                for line in output.read_text().splitlines():
+                    name, value = line.split("=")
+                    env["CANDIDATE_" + name.upper()] = value
 
             def run(args, *, env, stdout, stderr, check):
                 self.assertEqual(args[1:], ["-B", "-W", "error", "-m", *command.split()])
@@ -548,7 +642,10 @@ class CampaignWorkflowTests(unittest.TestCase):
                 for name in scope["COMMAND_FILES"]:
                     self.assertEqual(env[name], os.devnull)
                 self.assertEqual(
-                    env.get("CANDIDATE_ISOLATION_PIN"), PIN if command == ISSUE else None
+                    {k: v for k, v in env.items() if k.endswith("_PIN")},
+                    {"CANDIDATE_ISOLATION_PIN": PIN, "CANDIDATE_SECURITY_PIN": SECURITY_PIN}
+                    if command == ISSUE
+                    else {},
                 )
                 self.assertEqual(
                     {k: v for k, v in env.items() if k.startswith("M18_")},
@@ -570,19 +667,27 @@ class CampaignWorkflowTests(unittest.TestCase):
                 patch.dict(os.environ, env, clear=True),
                 patch.object(scope["subprocess"], "run", run),
                 redirect_stdout(io.StringIO()) as logged,
+                redirect_stderr(io.StringIO()) as errors,
                 patch("builtins.print", wraps=print) as printed,
             ):
                 exec(self.wrapper, {})
+                self.assertEqual(errors.getvalue(), "")
                 self.assertEqual(list(folder.iterdir()), [])
                 if command == PREPARE:
                     self.assertEqual(
-                        printed.call_args_list[0], call("::add-mask::" + PIN, flush=True)
+                        printed.call_args_list[:2],
+                        [
+                            call("::add-mask::" + PIN, flush=True),
+                            call("::add-mask::" + SECURITY_PIN, flush=True),
+                        ],
                     )
                     self.assertEqual(
-                        logged.getvalue(), f"::add-mask::{PIN}\noriginal_bootstrap=pass\n"
+                        logged.getvalue(),
+                        f"::add-mask::{PIN}\n::add-mask::{SECURITY_PIN}\noriginal_bootstrap=pass\n",
                     )
                 else:
                     self.assertNotIn(PIN, logged.getvalue())
+                    self.assertNotIn(SECURITY_PIN, logged.getvalue())
                     self.assertEqual(set(logged.getvalue().splitlines()), set(status.splitlines()))
             if keyfile:
                 self.refused_command(scope, env, b"", launched=True, side_effect=KeyboardInterrupt)
@@ -596,7 +701,12 @@ class CampaignWorkflowTests(unittest.TestCase):
                 self.assertEqual(list(folder.iterdir()), [])
         self.assertEqual(
             output.read_text().splitlines(),
-            ["isolation_pin=" + PIN, "producer_public=" + public, "receiver_public=" + public],
+            [
+                "isolation_pin=" + PIN,
+                "security_pin=" + SECURITY_PIN,
+                "producer_public=" + public,
+                "receiver_public=" + public,
+            ],
         )
 
     def test_sql_stop_validates_original_owner_even_if_publish_never_started(self):
