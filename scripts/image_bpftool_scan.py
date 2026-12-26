@@ -115,14 +115,23 @@ def control(actual, reference):
 def verified_findings(receipt, mapping, db):
     from scripts import image_bpftool_materials as materials
 
-    donors = [
-        g["binary_sha256"]
-        for g in mapping["uncovered_native_applications"]
-        if g["binary_path"] == "/usr/local/bin/bpftool"
-    ]
+    gaps = mapping.get("uncovered_native_applications") if isinstance(mapping, dict) else None
+    if type(gaps) is not list:
+        raise Rejected("bpftool_static_subject_mismatch")
+    donors = []
+    for gap in gaps:
+        if type(gap) is not dict or type(gap.get("binary_path")) is not str:
+            raise Rejected("bpftool_static_subject_mismatch")
+        if gap["binary_path"] == "/usr/local/bin/bpftool":
+            donors.append((gap.get("binary_sha256"), gap.get("source_manifest")))
+
+    # Bind the full inventory reference to the registry endpoint and digest used by _read_donor.
+    registry, repository = "quay.io", "cilium/cilium-bpftool"
+    manifest = f"{registry}/{repository}@sha256:{materials._MANIFEST}"
     if (
-        donors != [materials.BINARY_SHA256]
-        or receipt["binary_sha256"] != donors[0]
+        materials._REGISTRY != f"https://{registry}/v2/{repository}/"
+        or donors != [(materials.BINARY_SHA256, manifest)]
+        or receipt.get("binary_sha256") != materials.BINARY_SHA256
         or receipt["scope"] != "static-build-inputs-ubuntu-noble"
         or receipt["release_ready"] is not False
         or receipt["database"] != db

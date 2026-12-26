@@ -30,17 +30,13 @@ from mlsecops.security_outage_exchange import DIRECTORY, Channel
 
 def capture(runtime):
     async def observed():
-        return decode(
-            canonical(
-                {
-                    "state": runtime.snapshot(),
-                    "windows": [
-                        {"document": closed.document(), "predictions": closed.predictions}
-                        for closed, _labels in runtime._windows.values()
-                    ],
-                }
-            )
-        )
+        state = runtime.snapshot()
+        windows = []
+        # campaign retains each cycle's evidence. Only copy the newest closed window here.
+        if runtime._windows:
+            closed, _labels = next(reversed(runtime._windows.values()))
+            windows.append({"document": closed.document(), "predictions": closed.predictions})
+        return decode(canonical({"state": state, "windows": windows}))
 
     operation = observed()
     try:

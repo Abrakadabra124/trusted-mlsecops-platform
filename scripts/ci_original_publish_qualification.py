@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, DEFAULT, Mock, call, patch
 
 from mlsecops import signing
-from mlsecops.contracts import Rejected, canonical, digest, write_json
+from mlsecops.contracts import Rejected, atomic_write, canonical, digest, write_json
 from scripts import ci_campaign_control_qualification as control
 from scripts import ci_campaign_journal_qualification as journal
 from scripts import ci_campaign_producer as producer
@@ -232,7 +232,21 @@ class PublisherTests(unittest.TestCase):
 
         # The role verifiers above are fixtures. Simulate their bounded CAS reads
         # while still exercising the real producer inventory, signing and readback.
+        self.fixture_receipt = "evidence/fixture-archive.private.json"
+        receipt_bytes = canonical({"synthetic": True}) + b"\n"
+        # These producer mocks have no original measurement receipts. Exercise the
+        # actual file checks here, and the full seven-file chain in MediaRoundTrip.
+        self.enterContext(
+            patch.object(
+                custody.receipts,
+                "files",
+                return_value={self.fixture_receipt: digest(receipt_bytes)},
+            )
+        )
+
         def verified_reads(root, state, **kwargs):
+            atomic_write(state / self.fixture_receipt, receipt_bytes)
+            atomic_write(state / custody.bundle.FILE, b"M16/M17 encrypted bundle")
             for name in custody.STORES:
                 archive = state / name
                 ref = custody.final.retain(archive, name.encode())
@@ -1755,6 +1769,63 @@ class PublisherTests(unittest.TestCase):
         self.assert_inventory_verified(pin)
         for verification in self.verify_recovery.call_args_list:
             self.assertIs(verification.kwargs["plan"], self.plan)
+
+    def refuse_after_inventory(self, damage):
+        self.isolated_env(self.isolation())
+        original = custody.seal
+
+        def replace(state, reads, **kwargs):
+            original(state, reads, **kwargs)
+            damage(state, reads)
+
+        with patch.object(custody, "seal", side_effect=replace) as seal:
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        seal.assert_called_once()
+        self.assertEqual(len(self.copies), 5)
+        self.put_witness.assert_not_called()
+        self.assertIsNone(self.witness_bytes)
+
+    def test_original_loss_after_inventory_stops_before_journal_tip(self):
+        def remove(state, reads):
+            name = custody.STORES[-1]
+            (ref,) = reads[name]
+            (state / name / "evidence/M18-objects" / ref).unlink()
+
+        self.refuse_after_inventory(remove)
+
+    def test_modified_bundle_after_inventory_stops_before_journal_tip(self):
+        self.refuse_after_inventory(
+            lambda state, _: (state / custody.bundle.FILE).write_bytes(b"changed")
+        )
+
+    def test_modified_receipt_after_inventory_stops_before_journal_tip(self):
+        self.refuse_after_inventory(
+            lambda state, _: (state / self.fixture_receipt).write_bytes(b"changed")
+        )
+
+    def test_substituted_local_inventory_stops_before_journal_tip(self):
+        self.refuse_after_inventory(lambda state, _: (state / custody.FILE).write_bytes(b"{}"))
+
+    def test_transport_key_cannot_make_an_invalid_journal_tip_publishable(self):
+        self.isolated_env(self.isolation())
+        with patch.object(tip_witness, "seal", return_value=b"wrong tip") as seal:
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        seal.assert_called_once()
+        self.put_witness.assert_not_called()
+        self.assertFalse((self.state / custody.FILE).exists())
+
+    def test_valid_signature_over_another_journal_tip_is_not_publishable(self):
+        self.isolated_env(self.isolation())
+        seal = tip_witness.seal
+
+        def replace(tip, **inputs):
+            return seal(tip | dict(sha256=digest(b"foreign terminal checkpoint")), **inputs)
+
+        with patch.object(tip_witness, "seal", side_effect=replace) as called:
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        called.assert_called_once()
+        self.put_witness.assert_not_called()
+        self.assertFalse((self.state / custody.FILE).exists())
 
     def test_isolated_cli_consumes_external_pin_once_and_closes_journal(self):
         pin = self.isolation()

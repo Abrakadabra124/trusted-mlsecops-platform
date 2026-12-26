@@ -65,6 +65,15 @@ on:
       - 'mlsecops/kube_security_events.py'
       - 'mlsecops/kube_worker.py'
       - 'scripts/kube_worker_image_qualification.py'
+      - 'scripts/kube_privacy_probe*.py'
+      - 'scripts/kube_privacy_bundle*.py'
+      - 'scripts/kube_privacy_session_qualification.py'
+      - 'scripts/kube_privacy_lifecycle_qualification.py'
+      - 'mlsecops/security_outage_probe.py'
+      - 'scripts/security_outage_*qualification.py'
+      - 'scripts/image_bpftool*.py'
+      - 'scripts/image_cilium_agent_inventory.py'
+      - 'scripts/image_kubernetes_scans_qualification.py'
       - 'scripts/kube_privacy_services.py'
       - 'scripts/kube_privacy_services_qualification.py'
       - 'mlsecops/kube_serving_service.py'
@@ -157,15 +166,15 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.ci_campaign_producer_qualification scripts.ci_campaign_publish_qualification scripts.ci_isolation_publish_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_producer_recovery_qualification scripts.ci_recovery_bundle_qualification
           uv run --locked python -B -W error -m unittest scripts.m18_canary_retention_qualification scripts.m18_recovery_retention_qualification
-          uv run --locked python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_original_publish_qualification scripts.ci_campaign_workflow_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_campaign_workflow_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_tip_witness_qualification scripts.ci_operator_tip_qualification
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/originals.coverage" --source=scripts.ci_original_copy,scripts.ci_original_receipts,scripts.ci_original_media,scripts.ci_original_custody -m unittest scripts.ci_original_copy_qualification scripts.ci_original_receipts_qualification scripts.ci_original_media_qualification scripts.ci_original_custody_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/originals.coverage" --source=scripts.ci_original_copy,scripts.ci_original_receipts,scripts.ci_original_media,scripts.ci_original_custody,scripts.ci_original_publish -m unittest scripts.ci_original_copy_qualification scripts.ci_original_receipts_qualification scripts.ci_original_media_qualification scripts.ci_original_custody_qualification scripts.ci_original_publish_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/originals.coverage" -o "$RUNNER_TEMP/originals.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "originals.json").read_bytes())["files"]
-          if set(files) != {"scripts/ci_original_copy.py", "scripts/ci_original_receipts.py", "scripts/ci_original_media.py", "scripts/ci_original_custody.py"}:
+          if set(files) != {"scripts/ci_original_copy.py", "scripts/ci_original_receipts.py", "scripts/ci_original_media.py", "scripts/ci_original_custody.py", "scripts/ci_original_publish.py"}:
               raise SystemExit("Unexpected original custody modules")
           for name, item in files.items():
               stats = item["summary"]
@@ -243,15 +252,15 @@ jobs:
                   if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
                       raise SystemExit(f"Owner evidence coverage below policy in {name}")
           PY
-      - name: Check M13 feedback and M19 prediction scheduling without infrastructure
+      - name: Check CP2 provenance and M13 M19 M23 execution paths without infrastructure
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/schedule.coverage" --source=scripts.inventory_fleet_native,scripts.feedback_privacy_native -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification scripts.feedback_privacy_schedule_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/schedule.coverage" --source=scripts.inventory_fleet_native,scripts.feedback_privacy_native,scripts.image_bpftool_scan,mlsecops.security_outage_probe,scripts.kube_privacy_probe -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification scripts.feedback_privacy_schedule_qualification scripts.kube_privacy_probe_qualification scripts.kube_privacy_session_qualification scripts.kube_privacy_bundle_qualification scripts.trust_session_qualification scripts.kube_privacy_lifecycle_qualification scripts.security_outage_probe_qualification scripts.security_outage_capture_qualification scripts.security_outage_packet_qualification scripts.image_bpftool_scan_qualification scripts.image_bpftool_readback_qualification scripts.image_kubernetes_scans_qualification.SupplementalScanContracts.test_noble_receipt_adds_known_materials_to_partial_agent_only
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/schedule.coverage" -o "$RUNNER_TEMP/schedule.json"
           uv run --locked python - <<'PY'
           import json, os
           from pathlib import Path
           files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "schedule.json").read_bytes())["files"]
-          if set(files) != {"scripts/inventory_fleet_native.py", "scripts/feedback_privacy_native.py"}:
+          if set(files) != {"scripts/inventory_fleet_native.py", "scripts/feedback_privacy_native.py", "scripts/image_bpftool_scan.py", "mlsecops/security_outage_probe.py", "scripts/kube_privacy_probe.py"}:
               raise SystemExit("Unexpected scheduling modules")
           for name, item in files.items():
               stats = item["summary"]

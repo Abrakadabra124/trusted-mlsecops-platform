@@ -2,6 +2,7 @@
 
 import secrets
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -13,6 +14,7 @@ from mlsecops import (
     security_identity_http,
     serving,
     signing,
+    trust_session,
     worker_transport,
 )
 from mlsecops.contracts import Rejected, canonical, read_json, require_fields, write_json
@@ -38,6 +40,25 @@ from scripts.serving_native import check_clients, site
 
 PHASE = "startup"
 PHASES = {"startup", "bind", "http", "worker", "audit", "capture"}
+
+
+@contextmanager
+def _privacy_engine(config, factory):
+    session = trust_session.Session()
+    engine = None
+    try:
+        engine = serving.Engine(
+            candidate(config, connection_factory=session.connection),
+            worker_factory=factory,
+            close_reader=session.close,
+        )
+        yield engine
+    finally:
+        # site normally closes the engine, but startup can fail before it takes ownership.
+        if engine is None:
+            session.close()
+        elif not session.closed:
+            engine.close()
 
 
 def qualify(config, expected, input_observer):
@@ -129,9 +150,9 @@ def qualify(config, expected, input_observer):
             for rate, burst in ((1, 1), (1, 1), (20, 40))
         ],
     }
-    engine = serving.Engine(candidate(config), worker_factory=factory)
     monitor_root = DIRECTORY / "monitoring"
     with (
+        _privacy_engine(config, factory) as engine,
         load_monitoring.session(monitor_root, expected, binding["campaign_id"], listen) as monitor,
         site(
             engine,

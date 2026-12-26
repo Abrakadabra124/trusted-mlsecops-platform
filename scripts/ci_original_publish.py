@@ -472,15 +472,24 @@ def publish(
                 **witness_inputs,
             )
             if isolation_pin is not _UNSET:
-                # Keep the local inventory separate from the six encrypted cloud objects.
-                custody.seal(
-                    state,
-                    reads,
-                    packet=witness,
-                    originals=snapshot,
+                from scripts import ci_original_copy
+
+                # Authenticate the exact packet before signing a local inventory for it.
+                end, verified = ci_tip_witness.open_record(
+                    witness,
+                    journal_release=descriptor,
+                    origin_release=origin_release,
                     trusted_public=trusted_public,
-                    key_path=signer,
+                    key=key,
+                    **binding,
                 )
+                final.same((end, verified), (tip, snapshot), "original-publish-terminal")
+                proof = dict(packet=witness, originals=verified, trusted_public=trusted_public)
+                custody.seal(state, reads, **proof, key_path=signer)
+                # The read-set was observed over a long campaign. A signed list alone
+                # cannot establish that all of its files are still present for export.
+                files = custody.manifest(state, **proof)
+                _need(ci_original_copy.verify(state, files) is None)
             put_witness(api, witness, release=origin_release, checkpoint=closed, **binding)
             _live(root, source_api, api, closed, public, key, binding)
             return public

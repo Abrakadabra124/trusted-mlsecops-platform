@@ -29,6 +29,28 @@
 `image_audit_cilium_agent_application_provenance_incomplete`.
 [Подсчёт покрытия](../../scripts/image_scope.py) исключает агент из принятых образов.
 
+## Проверка источника bpftool при присоединении отчёта
+
+[Проверяющий модуль](../../scripts/image_bpftool_scan.py) принимает
+ровно одну запись `/usr/local/bin/bpftool`. Хеш бинарника и полная ссылка
+`source_manifest` должны одновременно соответствовать [закреплённому
+источнику](../../scripts/image_bpftool_materials.py). Повтор одинаковой
+записи тоже останавливает проверку. Сравнение выполняется до разбора
+результатов по пакетам. Статус диагностики остаётся `inconclusive`.
+
+При `bpftool_static_subject_mismatch` остановите присоединение отчёта.
+Проверьте число записей пути, имя реестра, репозиторий, digest манифеста
+и хеш файла по таблице ниже. Не подменяйте исходное наблюдение
+координатами от другого образа и не отбрасывайте дубликаты.
+При смене донора нужны проверка новых исходных материалов и повторный
+аудит. Копия с совпавшим хешем не закрывает вопрос о составе libbpf.
+
+Автономная проверка с контролируемыми ответами инструментов
+
+```console
+python -B -W error -m unittest scripts.image_bpftool_scan_qualification scripts.image_bpftool_readback_qualification scripts.image_kubernetes_scans_qualification.SupplementalScanContracts.test_noble_receipt_adds_known_materials_to_partial_agent_only
+```
+
 ## Как повторить локально
 
 Оператор CP2 запускает команды PowerShell из корня проверяемой копии.
