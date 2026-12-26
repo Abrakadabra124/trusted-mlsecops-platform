@@ -86,6 +86,8 @@ def pair_reader(root, *, api, release, key, receiver_keys, read_asset):
                 del packet
                 result = views[role]["result"]
                 same(result, {"release_ready": False})
+                # Only trust the original control record authenticated above, never a receiver.
+                views[role]["producer_offline_pin"] = identity["origin"]["offline_pin"]
                 if role == "serving":
                     same(result["receipt"]["reports"], identity["reports"])
             yield views

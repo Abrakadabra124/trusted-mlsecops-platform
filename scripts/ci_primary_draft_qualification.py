@@ -165,17 +165,30 @@ class ParallelRead(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_local_bundle_after_two_verified_receiver_views(self):
+        pin = digest(b"pinned receipt")
+        with self.assertRaises(Rejected):
+            self.draft.assemble(self.root, recovery_pins={}, security_pin=pin, **self.opts)
+        with self.assertRaises(Rejected):
+            self.draft.assemble(
+                self.root, bundle_pin=digest(b"copy"), security_pin=pin, **self.opts
+            )
+        self.tip.assert_not_called()
         with (
             patch.object(self.draft, "_from_bundle", side_effect=Rejected("local-refused")) as read,
             patch.object(self.draft, "_join") as join,
             self.assertRaisesRegex(Rejected, "local-refused"),
         ):
             self.draft.assemble(
-                self.root, recovery_pins={}, bundle_pin=digest(b"copy"), **self.opts
+                self.root,
+                recovery_pins={},
+                bundle_pin=digest(b"copy"),
+                security_pin=pin,
+                **self.opts,
             )
         self.assertEqual(self.fx.replayed, ["shared", "serving"])
         read.assert_called_once()
         self.assertEqual(read.call_args.kwargs["key"], campaign.KEY)
+        self.assertEqual(read.call_args.kwargs["security_pin"], pin)
         join.assert_not_called()
 
     def test_command_has_no_writer_or_public_receipt(self):
@@ -260,6 +273,25 @@ class ParallelRead(unittest.TestCase):
             )
             self.assertEqual(operation.call_args.kwargs["bundle_pin"], reference)
             self.assertEqual(operation.call_args.kwargs["recovery_pins"], original)
+            operation.reset_mock()
+            extra = dict(CANDIDATE_SECURITY_ARCHIVE_SHA256=digest(b"producer-receipt"))
+            for args, values in (
+                (["assemble-with-security"], sealed),
+                (["assemble-with-security"], pins | extra),
+                (["assemble-with-security"], sealed | dict(CANDIDATE_SECURITY_ARCHIVE_SHA256="")),
+                (["assemble-with-bundle"], sealed | extra),
+                (["assemble"], extra),
+            ):
+                self.assertEqual(command(values, args), (1, "primary_draft=refused"))
+            operation.assert_not_called()
+            self.assertEqual(
+                command(sealed | extra, ["assemble-with-security"]),
+                (0, "primary_draft=inconclusive"),
+            )
+            self.assertEqual(
+                operation.call_args.kwargs["security_pin"],
+                extra["CANDIDATE_SECURITY_ARCHIVE_SHA256"],
+            )
             operation.side_effect = RuntimeError("private diagnostic")
             self.assertEqual(command({}, ["assemble"]), (1, "primary_draft=refused"))
 
@@ -401,6 +433,12 @@ class RecoveryJoin(unittest.TestCase):
         self.assertFalse(self.fx.output.exists())
 
     def test_local_copy_reopens_ten_after_both_originals_are_gone(self):
+        self.exercise_bundle(secured=False)
+
+    def test_security_archive_and_bundle_reopen_eleven_without_fallback(self):
+        self.exercise_bundle(secured=True)
+
+    def exercise_bundle(self, *, secured):
         import shutil
 
         from scripts.ci_producer_cluster_qualification import OWNER
@@ -425,6 +463,36 @@ class RecoveryJoin(unittest.TestCase):
         for reader in bundle.READERS.values():
             shutil.rmtree(fx.state / reader.STORE)
 
+        options = {}
+        if secured:
+            from scripts import ci_original_security as producer
+
+            for view in self.views.values():
+                view["producer_offline_pin"] = digest(b"offline")
+            criteria = {k: v for k, v in fx.plan.items() if k != "reviewer_key"}
+            archive = fx.archives["security"].rename(
+                fx.state / self.draft.combined.security.ARCHIVE
+            )
+            record = dict(
+                schema_version=1,
+                status="inconclusive",
+                release_ready=False,
+                run_owner=owner["run_owner"],
+                freeze_pin=owner["freeze_pin"],
+                isolation_pin=digest(b"M05"),
+                security_pin=digest(b"M23"),
+                offline_pin=digest(b"offline"),
+                criteria_sha256=digest(canonical(criteria)),
+                count=len(fx.reports["M23"]["cases"]),
+                pins=fx.args["security_pins"],
+            )
+
+            def store(**changes):
+                path = fx.state / producer.ARCHIVE_RECEIPT
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(canonical(record | changes) + b"\n")
+                options["security_pin"] = digest(path.read_bytes())
+
         def assemble():
             return self.draft._from_bundle(
                 fx.root,
@@ -433,12 +501,50 @@ class RecoveryJoin(unittest.TestCase):
                 key=campaign.KEY,
                 pins=self.pins,
                 bundle_pin=copy_pin,
+                **options,
             )
 
+        if secured:
+            other = digest(b"other")
+            for change in (
+                dict(freeze_pin=other),
+                dict(run_owner=dict(OWNER, run_attempt=2)),
+                dict(release_ready=True),
+                dict(count=True),
+                dict(count=0),
+                dict(count=record["count"] + 1),
+                dict(offline_pin=other),
+                dict(security_pin=record["isolation_pin"]),
+                dict(criteria_sha256=other),
+                dict(pins=dict(record["pins"], proposal=other)),
+                dict(pins=dict(record["pins"], index=None)),
+                dict(extra=True),
+            ):
+                store(**change)
+                with self.subTest(field=next(iter(change))), self.assertRaises(Rejected):
+                    assemble()
+            store()
+            with (
+                patch.dict(self.views["shared"], producer_offline_pin=other),
+                self.assertRaises(Rejected),
+            ):
+                assemble()
+            with patch.dict(options, security_pin=other), self.assertRaises(Rejected):
+                assemble()
+            self.assertFalse(fx.output.exists())
+            self.assertFalse((fx.state / self.draft.STORE).exists())
         result = assemble()
         self.assertEqual(assemble(), result)
         joined, receipt = fx.read_draft(result)
-        self.assertEqual(len(joined["reports"]), 10)
+        self.assertEqual(len(joined["reports"]), 11 if secured else 10)
+        if secured:
+            self.assertEqual(joined["reports"]["M23"], fx.pins["M23"])
+            report = archive / self.draft.combined.transfer.CAS / fx.pins["M23"]
+            original = report.read_bytes()
+            report.write_bytes(original + b" ")
+            with self.assertRaises(Rejected):
+                assemble()
+            report.write_bytes(original)
         self.assertFalse(result["release_ready"])
         self.assertEqual(receipt["recovery_reports"], self.pins["M17"])
         self.assertFalse(list(fx.state.glob(".originals-*")))

@@ -6,12 +6,13 @@ from pathlib import Path
 
 from mlsecops import final_evidence as final
 from mlsecops import key_files, signing
-from mlsecops.contracts import Rejected, canonical, decode, require_fields, safe_child
+from mlsecops.contracts import Rejected, canonical, decode, digest, require_fields, safe_child
 from mlsecops.storage import object_id
 from scripts import ci_campaign_journal as journal
 from scripts import ci_campaign_terminal as terminal
 from scripts import ci_operator_tip as operator
 from scripts import ci_origin_backup as backup
+from scripts import ci_original_security as security
 from scripts import ci_primary_carrier as carrier
 from scripts import ci_recovery_bundle as bundle
 from scripts import ci_terminal_primary as receivers
@@ -30,7 +31,46 @@ def _need(condition):
         raise Rejected("parallel_draft_unconfirmed")
 
 
-def _from_bundle(root, views, plan_pin, *, key, pins, bundle_pin):
+def _security_group(root, views, plan_pin, receipt_pin):
+    """Authenticate the externally pinned proof before claiming either receiver archive."""
+    state = safe_child(root, ".runtime")
+    path = safe_child(state, security.ARCHIVE_RECEIPT)
+    raw = final.pinned(path, object_id(receipt_pin))
+    record = decode(raw)
+    _need(raw == canonical(record) + b"\n")
+    frozen = views["serving"]["owner"]
+    stopped = object_id(views["serving"]["producer_offline_pin"])
+    _need(stopped == views["shared"]["producer_offline_pin"])
+    plan = decode(final.pinned(safe_child(state, "evidence/M18-plan.json"), plan_pin))
+    criteria = {
+        k: plan[k]
+        for k in ("source_revision", "source_fingerprint", "cases", "artifacts", "rejections")
+    }
+    criteria["schema_version"] = 1
+    expected = dict(
+        schema_version=1,
+        status="inconclusive",
+        release_ready=False,
+        run_owner=frozen["run_owner"],
+        freeze_pin=frozen["freeze_pin"],
+        offline_pin=stopped,
+        criteria_sha256=digest(canonical(criteria)),
+    )
+    require_fields(record, (*expected, "isolation_pin", "security_pin", "pins", "count"))
+    final.subset(record, expected, "parallel-security-owner")
+    _need(object_id(record["isolation_pin"]) != object_id(record["security_pin"]))
+    pins = record["pins"]
+    require_fields(pins, ("index", *combined.security.PIN_FIELDS))
+    for value in pins.values():
+        object_id(value)
+    _need(pins["proposal"] == frozen["freeze"][combined.transfer.delivery.PROPOSAL])
+    archive = safe_child(state, combined.security.ARCHIVE)
+    report = decode(final.blob(archive, pins["report"], final.LIMIT))
+    _need(type(record["count"]) is int and 0 < record["count"] == len(report["cases"]))
+    return dict(security_archive=archive, security_pins=pins)
+
+
+def _from_bundle(root, views, plan_pin, *, key, pins, bundle_pin, security_pin=None):
     require_fields(views, receivers.ROLES)
     trusted_pins = decode(canonical(pins), 4096)
     left, _ = combined._owners(views["serving"]["owner"], views["shared"]["owner"])
@@ -38,10 +78,17 @@ def _from_bundle(root, views, plan_pin, *, key, pins, bundle_pin):
     with bundle.restored(
         root, owner=left, values=values, pins=trusted_pins, key=key, bundle_pin=bundle_pin
     ) as private:
-        return _join(root, views, plan_pin, recovery_pins=trusted_pins, private=private)
+        return _join(
+            root,
+            views,
+            plan_pin,
+            recovery_pins=trusted_pins,
+            private=private,
+            security_pin=security_pin,
+        )
 
 
-def _join(root, views, plan_pin, *, recovery_pins=None, private=None):
+def _join(root, views, plan_pin, *, recovery_pins=None, private=None, security_pin=None):
     require_fields(views, receivers.ROLES)
     options = {}
     if recovery_pins is not None:
@@ -61,6 +108,9 @@ def _join(root, views, plan_pin, *, recovery_pins=None, private=None):
             options[role + "_pins"] = pins[gate]
     run = views["shared"]["owner"]["run_owner"]
     final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
+    if security_pin is not None:
+        _need(recovery_pins is not None and private is not None)
+        options.update(_security_group(root, views, plan_pin, security_pin))
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
     # Claim the attempt once. Even an interrupted first import must never be
@@ -89,6 +139,9 @@ def _join(root, views, plan_pin, *, recovery_pins=None, private=None):
             "M16": pins["M16"]["report"],
             "M17": pins["M17"]["report"],
         }
+        if security_pin is not None:
+            final.pinned(safe_child(root / ".runtime", security.ARCHIVE_RECEIPT), security_pin)
+            expected["M23"] = options["security_pins"]["report"]
         store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
         draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
         final.same(draft["reports"], expected, "parallel-draft-reports")
@@ -96,9 +149,22 @@ def _join(root, views, plan_pin, *, recovery_pins=None, private=None):
 
 
 def assemble(
-    root, *, reader_api, source_api, key, tip_folder, config, recovery_pins=None, bundle_pin=None
+    root,
+    *,
+    reader_api,
+    source_api,
+    key,
+    tip_folder,
+    config,
+    recovery_pins=None,
+    bundle_pin=None,
+    security_pin=None,
 ):
     """Check independent job IDs, journal witness and the pre-registered plan before joining."""
+    if security_pin is not None:
+        object_id(security_pin)
+        object_id(bundle_pin)
+        _need(recovery_pins is not None)
     cfg = decode(canonical(config), 4096)
     require_fields(cfg, FIELDS)
     run, source = cfg["run_owner"], cfg["source"]
@@ -148,7 +214,13 @@ def assemble(
         final.pinned(plan, plan_pin)
         if bundle_pin is not None:
             return _from_bundle(
-                root, views, plan_pin, key=key, pins=recovery_pins, bundle_pin=object_id(bundle_pin)
+                root,
+                views,
+                plan_pin,
+                key=key,
+                pins=recovery_pins,
+                bundle_pin=object_id(bundle_pin),
+                security_pin=security_pin,
             )
         return _join(root, views, plan_pin, recovery_pins=recovery_pins)
 
@@ -156,9 +228,20 @@ def assemble(
 def main(arguments=None):
     try:
         args = sys.argv[1:] if arguments is None else arguments
-        _need(args in (["assemble"], ["assemble-with-recovery"], ["assemble-with-bundle"]))
+        _need(
+            args
+            in (
+                ["assemble"],
+                ["assemble-with-recovery"],
+                ["assemble-with-bundle"],
+                ["assemble-with-security"],
+            )
+        )
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
+        secured = args == ["assemble-with-security"]
+        _need(secured == ("CANDIDATE_SECURITY_ARCHIVE_SHA256" in env))
+        security_pin = object_id(env.pop("CANDIDATE_SECURITY_ARCHIVE_SHA256")) if secured else None
         root = Path(__file__).resolve().parents[1]
         _need(root == Path.cwd())
         config = Path(env.pop("CANDIDATE_DRAFT_CONFIG"))
@@ -172,7 +255,7 @@ def main(arguments=None):
         recovery_pins = None
         bundle_pin = (
             object_id(env.pop("CANDIDATE_RECOVERY_SHA256"))
-            if args == ["assemble-with-bundle"]
+            if args == ["assemble-with-bundle"] or secured
             else None
         )
         if args != ["assemble"]:
@@ -197,6 +280,7 @@ def main(arguments=None):
                 config=record,
                 recovery_pins=recovery_pins,
                 bundle_pin=bundle_pin,
+                security_pin=security_pin,
             )
     except (Exception, KeyboardInterrupt):
         print("primary_draft=refused")
