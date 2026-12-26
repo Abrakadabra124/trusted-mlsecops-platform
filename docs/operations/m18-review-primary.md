@@ -114,6 +114,42 @@ if review.replay(root, archive, **expected) != saved:
 план, оба описания попытки и каждый архив. После проверки сверить
 `reports.M22` с `review_pin`. Черновик сохраняет `release_ready=false`.
 
+## Плейбук чтения M22 по записи v3
+
+Существующая [локальная сборка](m18-owner-draft.md) через
+`scripts.m18_owner_draft assemble` читает все 12 архивов из
+`.runtime/m18-join-inputs/`. Новый режим оператора проходит автономную
+проверку. На стенде его ещё не запускали. Он берёт 21 отчёт по привязкам
+`assemble-from-witness` только для v3 и отдельно читает сохранённый M22.
+
+1. По [ранбуку оператора](ci-primary-recovery.md#сборка-22-отчётов-по-записи-v3-с-архивом-m22)
+   получите из закрытого журнала владельца `M18_JOIN_SHA256` и `M18_PLAN_SHA256`.
+   Сверьте с ними хеши исходных байтов `.runtime/evidence/M18-join.json`
+   и полного плана. Проверьте все 16 полей [карты оператора](m18-owner-draft.md#карта-m18-joinjson),
+   включая `schema_version=1`. Значения `plan_pin`, `M18_PLAN_SHA256`
+   и `plan_sha256` конфигурации должны совпасть.
+2. Сверьте каждый хеш и обе карты `serving_owner` и `shared_owner` с данными
+   подписанной записи v3, исходных квитанций и обоих получателей.
+   Проверьте источник (`source_revision`, `source_fingerprint`, `image_id`),
+   `repository`, `run_id`, `run_attempt`, `freeze_pin` и `proposal_reference`.
+   Владелец отдельно подтверждает связь `campaign_id` с этой попыткой.
+   В квитанции M22 номера попытки нет. Без подтверждения остановитесь.
+3. Из каталога входов нужен только `.runtime/m18-join-inputs/review/`.
+   Проверьте подлинные файлы в `evidence/M18-objects/` и метку
+   `evidence/M22-owners/<review_pin>` внутри него. Метка указывает на
+   подписанное подтверждение владельца. Сам `review_pin` должен совпасть
+   с хешем исходных байтов `evidence/M22.json` этой попытки.
+4. Выполните из корня доверенной копии вне GitHub Actions.
+
+```console
+python -B -W error -m scripts.ci_primary_draft assemble-with-review
+```
+
+Единственный штатный результат - `primary_draft=inconclusive` (код 0),
+22 отчёта, `reports.M22` равен `review_pin`, `release_ready=false`.
+При `primary_draft=refused` (код 1) сохраните комплект без изменений
+и перейдите к диагностике ниже. Перехода на 21 отчёт нет.
+
 ## Диагностика и восстановление
 
 - При отсутствии решения или двух независимых результатов оставить M22

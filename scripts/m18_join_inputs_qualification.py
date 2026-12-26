@@ -140,6 +140,7 @@ class JoinInputs(unittest.TestCase):
             "producer_controller_pins",
             "producer_decision_pin",
             "producer_inventory_pin",
+            "producer_join_pin",
             *(r + "_archive" for r in GROUPS),
         ):
             with self.subTest(name=name):
@@ -153,6 +154,7 @@ class JoinInputs(unittest.TestCase):
                 "producer_statistical_pin",
                 "producer_decision_pin",
                 "producer_inventory_pin",
+                "producer_join_pin",
             )
         )
         pins["producer_controller_pins"] = tags(("isolation", "intake"))
@@ -241,6 +243,7 @@ class JoinInputs(unittest.TestCase):
             "producer_controller_pins",
             "producer_decision_pin",
             "producer_inventory_pin",
+            "producer_join_pin",
             *producers,
         }
         self.assertEqual(set(ASSEMBLE.parameters), {"root", *result, *external})
@@ -256,4 +259,6 @@ class JoinInputs(unittest.TestCase):
         producers["producer_decision_pin"] = digest(b"decision")
         ASSEMBLE.bind(STATE.parent, **result, **producers)
         producers["producer_inventory_pin"] = digest(b"inventory")
+        ASSEMBLE.bind(STATE.parent, **result, **producers)
+        producers["producer_join_pin"] = digest(self.raw)
         ASSEMBLE.bind(STATE.parent, **result, **producers)

@@ -138,6 +138,7 @@ def _from_bundle(
     isolation_pin=None,
     decision_pin=None,
     inventory_pin=None,
+    join_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     trusted_pins = decode(canonical(pins), 4096)
@@ -157,6 +158,7 @@ def _from_bundle(
             isolation_pin=isolation_pin,
             decision_pin=decision_pin,
             inventory_pin=inventory_pin,
+            join_pin=join_pin,
         )
 
 
@@ -182,8 +184,10 @@ def _join(
     isolation_pin=None,
     decision_pin=None,
     inventory_pin=None,
+    join_pin=None,
 ):
     require_fields(views, receivers.ROLES)
+    _need(join_pin is None or inventory_pin is not None)
     _need(statistical_pin is None or security_pin is not None)
     _need(isolation_pin is None or statistical_pin is not None)
     _need(decision_pin is None or isolation_pin is not None)
@@ -262,6 +266,15 @@ def _join(
         options[role + "_owner"] = view["owner"]
         options[role + "_index_pin"] = pin
         options[role + "_archive"] = target
+    if join_pin is not None:
+        from scripts import ci_original_review as review
+
+        # The owner supplies M22 only. Every other input must already agree
+        # with the signed producer and both independently restored receivers.
+        verified = review.inputs(root, join_pin=join_pin, plan_pin=plan_pin, options=options)
+        require_fields(verified, ("producer_join_pin", "review_archive", "review_pin"))
+        _need(verified["producer_join_pin"] == join_pin)
+        options.update(verified)
     # The ordinary assembler repeats both semantic checks against the durable copies.
     result = combined.assemble_draft(root, plan_pin=plan_pin, **options)
     final.subset(result, dict(status="inconclusive", release_ready=False), "parallel-draft-status")
@@ -288,17 +301,24 @@ def _join(
         if inventory_pin is not None:
             final.pinned(safe_child(root / ".runtime", inventory.RECEIPT), inventory_pin)
             expected["M19"] = options["inventory_pins"]["report"]
+        if join_pin is not None:
+            _need(review.recheck(root / ".runtime", join_pin) is None)
+            expected["M22"] = options["review_pin"]
+            require_fields(expected, final.CHILDREN)
         store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
         draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
         final.same(draft["reports"], expected, "parallel-draft-reports")
     return result
 
 
-def _from_witness(root, views, plan_pin, *, key, originals):
+def _from_witness(root, views, plan_pin, *, key, originals, join_pin=None):
     # The ordinary bundle reader checks the signed receiver pair. Its security reader
     # then reopens these exact bytes against the owner, pre-registered plan and stop.
     originals = ci_tip_witness.validate_originals(originals)
     extra = {k: originals[k] for k in ("decision_pin", "inventory_pin") if k in originals}
+    if join_pin is not None:
+        _need(originals["schema_version"] == 3)
+        extra["join_pin"] = object_id(join_pin)
     path = safe_child(root / ".runtime", security.ARCHIVE_RECEIPT)
     record = decode(final.pinned(path, originals["security_pin"]))
     context = {
@@ -332,9 +352,11 @@ def assemble(
     security_pin=None,
     statistical_pin=None,
     from_witness=False,
+    join_pin=None,
 ):
     """Check independent job IDs, journal witness and the pre-registered plan before joining."""
     _need(type(from_witness) is bool)
+    _need(join_pin is None or from_witness)
     if from_witness:
         _need(all(v is None for v in (recovery_pins, bundle_pin, security_pin, statistical_pin)))
     if statistical_pin is not None:
@@ -353,6 +375,11 @@ def assemble(
     plan = safe_child(root, ".runtime/evidence/M18-plan.json")
     plan_pin = cfg["plan_sha256"]
     final.pinned(plan, plan_pin)
+    if join_pin is not None:
+        from scripts import m18_owner_index
+
+        _need(object_id(join_pin) != plan_pin)
+        m18_owner_index._plan(root, root / ".runtime", plan_pin)
     ids = {
         receivers.assets._number(cfg[r + "_release"]["release_id"])
         for r in ("primary", "origin", "journal")
@@ -369,6 +396,8 @@ def assemble(
     tip, retained = operator.read_record(tip_folder, key=key, **witness_context)
     # No downgrade to a shorter draft, or manual replacement of a signed inventory.
     _need(from_witness == (retained is not None))
+    if join_pin is not None:
+        _need(ci_tip_witness.validate_originals(retained)["schema_version"] == 3)
 
     def recover(**expectations):
         return journal.recover(
@@ -397,7 +426,9 @@ def assemble(
         if from_witness:
             again = operator.read_record(tip_folder, key=key, **witness_context)
             final.same(list(again), [tip, retained], "witness-readback")
-            return _from_witness(root, views, plan_pin, key=key, originals=retained)
+            return _from_witness(
+                root, views, plan_pin, key=key, originals=retained, join_pin=join_pin
+            )
         if bundle_pin is not None:
             return _from_bundle(
                 root,
@@ -424,12 +455,17 @@ def main(arguments=None):
                 ["assemble-with-security"],
                 ["assemble-with-statistics"],
                 ["assemble-from-witness"],
+                ["assemble-with-review"],
             )
         )
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
         _need({"CANDIDATE_DECISION_PIN", "CANDIDATE_INVENTORY_PIN"}.isdisjoint(env))
-        from_witness = args == ["assemble-from-witness"]
+        _need({"CANDIDATE_REVIEW_PIN", "M22_REPORT_SHA256"}.isdisjoint(env))
+        reviewed = args == ["assemble-with-review"]
+        _need(reviewed == ("M18_JOIN_SHA256" in env))
+        join_pin = object_id(env.pop("M18_JOIN_SHA256")) if reviewed else None
+        from_witness = args == ["assemble-from-witness"] or reviewed
         _need(not from_witness or MANUAL_PINS.isdisjoint(env))
         statistics = args == ["assemble-with-statistics"]
         secured = args == ["assemble-with-security"] or statistics
@@ -445,6 +481,8 @@ def main(arguments=None):
         config = Path(env.pop("CANDIDATE_DRAFT_CONFIG"))
         operator._outside(config)
         record = decode(key_files.read(config), 4096)
+        if reviewed:
+            _need(object_id(env.pop("M18_PLAN_SHA256")) == record["plan_sha256"] != join_pin)
         tip_folder = Path(env.pop("CANDIDATE_TIP_DIRECTORY"))
         key = signing.decode64(journal._public(env.pop("CANDIDATE_TRANSFER_KEY")))
         public = env.pop("CANDIDATE_PUBLIC_TOKEN")
@@ -477,6 +515,7 @@ def main(arguments=None):
                 tip_folder=tip_folder,
                 config=record,
                 from_witness=from_witness,
+                join_pin=join_pin,
                 recovery_pins=recovery_pins,
                 bundle_pin=bundle_pin,
                 security_pin=security_pin,

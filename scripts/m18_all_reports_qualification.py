@@ -9,6 +9,7 @@ M22 stays inconclusive with zero challenges. Only its routing is simulated in th
 
 import unittest
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mlsecops import final_evidence as final
@@ -421,6 +422,117 @@ class AllReports(unittest.TestCase):
         write_json(path, dict(pins=self.args["inventory_pins"]))
         options["producer_inventory_pin"] = digest(path.read_bytes())
         return decision, path, options
+
+    def join_inputs(self):
+        _, inventory, options = self.inventory_receipt()
+        self.args.update(review_archive=self.archives["review"], review_pin=self.pins["M22"])
+        options["producer_join_pin"] = digest(b"join")
+        try:
+            import scripts.ci_original_review as ci_original_review
+        except ModuleNotFoundError as error:
+            # The reader can be integrated separately. Enforce its two-argument contract.
+            self.assertEqual(error.name, "scripts.ci_original_review")
+            ci_original_review = SimpleNamespace(recheck=lambda runtime, pin: None)
+            self.enterContext(patch("scripts.ci_original_review", ci_original_review, create=True))
+        return inventory, options, self.stub(ci_original_review, "recheck")
+
+    def test_join_pin_is_validated_before_reading_inputs(self):
+        _, options, recheck = self.join_inputs()
+        with patch.object(combined, "_owners", side_effect=AssertionError("premature read")):
+            for bad in (False, "", "a" * 63, "A" * 64, "../other"):
+                with self.subTest(bad=bad):
+                    self.reject_before_publication(
+                        Rejected,
+                        "storage_object_id_invalid",
+                        **dict(options, producer_join_pin=bad),
+                    )
+        recheck.assert_not_called()
+
+    def test_join_pin_requires_inventory_and_review_before_reading_inputs(self):
+        _, options, recheck = self.join_inputs()
+        with patch.object(final, "pinned", side_effect=AssertionError("premature read")):
+            self.check_decision_dependencies(options)
+            for missing, dependency in (
+                (dict(producer_decision_pin=None), "inventory"),
+                (dict(inventory_archive=None, inventory_pins=None), "inventory"),
+                (dict(producer_inventory_pin=None), "join"),
+                (dict(review_archive=None, review_pin=None), "join"),
+            ):
+                with self.subTest(missing=missing):
+                    self.reject_before_publication(
+                        final.Invalid,
+                        "combined-missing-producer-" + dependency,
+                        **(options | missing),
+                    )
+            for name in ("review_archive", "review_pin"):
+                with self.subTest(missing=name):
+                    self.reject_before_publication(
+                        final.Invalid, "combined-partial-group", **options, **{name: None}
+                    )
+        combined.serving.replay.assert_not_called()
+        recheck.assert_not_called()
+
+    def test_join_loss_or_replacement_after_inventory_check_blocks_publication(self):
+        inventory, options, recheck = self.join_inputs()
+        pinned = final.pinned
+
+        def change_join(path, *args, **kwargs):
+            raw = pinned(path, *args, **kwargs)
+            if path == inventory:
+                recheck.side_effect = error(reason)
+            return raw
+
+        for error, reason in (
+            (final.Missing, "material-missing"),
+            (final.Invalid, "digest-mismatch"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch.object(final, "pinned", side_effect=change_join),
+            ):
+                recheck.reset_mock()
+                recheck.side_effect = None
+                self.reject_before_publication(error, reason, **options)
+                recheck.assert_called_once_with(self.state, options["producer_join_pin"])
+
+    def test_join_recheck_must_return_none(self):
+        _, options, recheck = self.join_inputs()
+        for response in (False, True):
+            with self.subTest(response=response):
+                recheck.return_value = response
+                self.reject_before_publication(final.Invalid, "combined-join-recheck", **options)
+
+    def test_join_pin_requires_all_children_even_if_an_archive_projects_no_reports(self):
+        _, options, _ = self.join_inputs()
+        with patch.object(combined.inventory, "replay", autospec=True, return_value={}):
+            self.reject_before_publication(Rejected, "unexpected_fields", **options)
+
+    def test_join_pin_cannot_replace_the_pinned_review(self):
+        _, options, recheck = self.join_inputs()
+        self.reject_before_publication(
+            final.Invalid, "combined-review-receipt", **options, review_pin=self.pins["M21"]
+        )
+        recheck.assert_not_called()
+
+    def test_join_pin_preserves_the_private_22_report_draft_and_legacy_review(self):
+        _, options, recheck = self.join_inputs()
+        pin = options["producer_join_pin"]
+        result = self.assemble(**options)
+        recheck.assert_called_once_with(self.state, pin)
+        combined.review.replay.assert_called_once()
+        draft, receipt = self.read_draft(result)
+        self.assertEqual(len(draft["reports"]), 22)
+        self.assertEqual(draft["reports"], self.pins)
+        self.assertEqual(receipt["review_reports"], self.group("review"))
+        self.assertNotIn(pin.encode(), canonical([result, draft, receipt]))
+
+        # Re-reading via review_pin alone must verify the same draft and receipt bytes.
+        expected = result["index_sha256"]
+        self.assertEqual(self.assemble(expected_draft_pin=expected), result)
+        recheck.assert_called_once_with(self.state, pin)
+        recheck.reset_mock()
+        self.assertEqual(self.assemble(expected_draft_pin=expected, **options), result)
+        recheck.assert_called_once_with(self.state, pin)
 
     def test_inventory_pin_is_validated_before_reading_inputs(self):
         _, _, options = self.inventory_receipt()

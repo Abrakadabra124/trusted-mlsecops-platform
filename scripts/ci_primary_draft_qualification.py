@@ -332,6 +332,104 @@ class ParallelRead(unittest.TestCase):
             for field in self._statistics_options():
                 self.assertIsNone(operation.call_args.kwargs[field])
 
+    def test_review_mode_requires_separate_join_and_plan_before_any_store_access(self):
+        env = dict(
+            M18_JOIN_SHA256=digest(b"owner-join"), M18_PLAN_SHA256=self.config["plan_sha256"]
+        )
+        args = ["assemble-with-review"]
+        refused = (1, "primary_draft=refused")
+        with (
+            patch.object(self.draft, "PrivateClient") as private,
+            patch.object(self.draft, "assemble") as op,
+        ):
+            for field in env:
+                missing = env.copy()
+                missing.pop(field)
+                self.assertEqual(self._command(missing, args), refused)
+                for bad in ("", "x" * 64):
+                    self.assertEqual(self._command(env | {field: bad}, args), refused)
+            for delta in (
+                {"M18_PLAN_SHA256": digest(b"other plan")},
+                {"M18_JOIN_SHA256": env["M18_PLAN_SHA256"]},
+                {"CANDIDATE_REVIEW_PIN": ""},
+                {"M22_REPORT_SHA256": digest(b"untrusted")},
+                {"CANDIDATE_INVENTORY_PIN": digest(b"untrusted")},
+                self._statistics_env(),
+            ):
+                with self.subTest(fields=tuple(delta)):
+                    self.assertEqual(self._command(env | delta, args), refused)
+            for mode in ("assemble-from-witness", "assemble"):
+                for pin in ("", env["M18_JOIN_SHA256"]):
+                    self.assertEqual(self._command({"M18_JOIN_SHA256": pin}, [mode]), refused)
+            self.assertFalse(private.called or op.called)
+            self.assertEqual(self._command(env, args), (0, "primary_draft=inconclusive"))
+            private.assert_called_once_with("reader", write=False)
+            self.assertTrue(op.call_args.kwargs["from_witness"])
+            self.assertEqual(op.call_args.kwargs["join_pin"], env["M18_JOIN_SHA256"])
+
+    def test_review_requires_complete_signed_v3_and_owner_plan(self):
+        from scripts import m18_owner_index
+
+        pin = digest(b"approved join")
+        with patch.object(m18_owner_index, "_plan") as plan:
+            for bad in ("", True, self.config["plan_sha256"]):
+                with self.assertRaises(Rejected):
+                    self.draft.assemble(self.root, from_witness=True, join_pin=bad, **self.opts)
+            with self.assertRaises(Rejected):
+                self.draft.assemble(self.root, join_pin=pin, **self.opts)
+            plan.assert_not_called()
+            for proof in (
+                None,
+                self._witness(),
+                self._witness() | dict(schema_version=2, decision_pin=digest(b"decision")),
+            ):
+                self.tip.return_value = (terminal.TIP, proof)
+                with self.assertRaises(Rejected):
+                    self.draft.assemble(self.root, from_witness=True, join_pin=pin, **self.opts)
+            self.journal.assert_not_called()
+            self.assertFalse(self.fx.api.calls)
+            plan.side_effect = Rejected("owner-plan")
+            with self.assertRaisesRegex(Rejected, "owner-plan"):
+                self.draft.assemble(self.root, from_witness=True, join_pin=pin, **self.opts)
+
+    def test_review_forwards_only_external_join_and_signed_originals(self):
+        from mlsecops.contracts import atomic_write
+        from scripts import m18_owner_index
+
+        join_pin = digest(b"approved join")
+        proof = self._witness() | dict(
+            schema_version=3, decision_pin=digest(b"decision"), inventory_pin=digest(b"M19")
+        )
+        path = self.root / ".runtime" / self.draft.security.ARCHIVE_RECEIPT
+        self.addCleanup(path.unlink, missing_ok=True)
+        fields = ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
+        atomic_write(path, canonical({k: proof[k] for k in fields}) + b"\n")
+        proof["security_pin"] = digest(path.read_bytes())
+        self.tip.return_value = (terminal.TIP, proof)
+        with (
+            patch.object(m18_owner_index, "_plan") as plan,
+            patch.object(self.draft, "_from_bundle") as read,
+        ):
+            got = self.draft.assemble(self.root, from_witness=True, join_pin=join_pin, **self.opts)
+            self.assertIs(got, read.return_value)
+            self.assertEqual(self.fx.replayed, ["shared", "serving"])
+            plan.assert_called_once_with(
+                self.root, self.root / ".runtime", self.config["plan_sha256"]
+            )
+            self.assertEqual(read.call_args.kwargs["join_pin"], join_pin)
+            self.assertEqual(read.call_args.kwargs["inventory_pin"], proof["inventory_pin"])
+            self.assertEqual(read.call_args.kwargs["decision_pin"], proof["decision_pin"])
+            with self.assertRaises(Rejected):
+                self.draft._from_witness(
+                    self.root,
+                    {},
+                    self.config["plan_sha256"],
+                    key=campaign.KEY,
+                    originals=self._witness(),
+                    join_pin=join_pin,
+                )
+            self.assertEqual(read.call_count, 1)
+
     def test_signed_originals_require_the_explicit_mode_and_one_source(self):
         self.tip.return_value = (terminal.TIP, None)
         for field, value in self._statistics_options().items():
@@ -983,6 +1081,67 @@ class RecoveryJoin(unittest.TestCase):
             self.assertFalse(source.exists())
             source.write_bytes(original)
 
+    def review_join(self, read_record, v3, prior, options):
+        """Exercise external owner pins and the exact draft set. Only M22 routing is simulated here."""
+        from scripts import m18_join_inputs as inputs
+
+        fx, draft = self.fx, self.draft
+        parent = fx.state / "m18-join-inputs"
+        parent.mkdir()
+        archive = fx.archives["review"].rename(parent / "review")
+        request = {
+            k: options[k] for k in inputs.FIELDS if k not in ("review_pin", "schema_version")
+        }
+        request.update(schema_version=1, review_pin=fx.pins["M22"])
+        path = fx.state / "evidence/M18-join.json"
+
+        def write(value):
+            path.write_bytes(canonical(value) + b"\n")
+            return digest(path.read_bytes())
+
+        # Wholly separate owner input. A re-pinned join must still match both receivers.
+        with patch.object(draft.combined, "assemble_draft") as combine:
+            foreign = write(request | dict(shared_index_pin=digest(b"other import")))
+            with self.assertRaises(Rejected):
+                read_record(join_pin=foreign, **v3)
+            combine.assert_not_called()
+
+        pin = write(request)
+        with (
+            patch.object(draft.combined, "assemble_draft", return_value=prior),
+            self.assertRaisesRegex(Rejected, "parallel-draft-reports"),
+        ):
+            read_record(join_pin=pin, **v3)
+
+        def change(*args, **kwargs):
+            write(request | dict(review_pin=digest(b"replace")))
+            return prior
+
+        with (
+            patch.object(draft.combined, "assemble_draft", side_effect=change),
+            self.assertRaises(Rejected),
+        ):
+            read_record(join_pin=pin, **v3)
+        self.assertEqual(write(request), pin)
+        # This intentionally inconclusive report cannot pass the genuine M22 reader.
+        with (
+            patch.object(draft.combined, "_publish") as publish,
+            self.assertRaises((Rejected, draft.final.Missing)),
+        ):
+            read_record(join_pin=pin, **v3)
+        publish.assert_not_called()
+        with patch.object(
+            draft.combined.review, "replay", return_value=fx.group("review")
+        ) as review:
+            result = read_record(join_pin=pin, **v3)
+        self.assertEqual(review.call_args.args[1], archive.resolve())
+        self.assertEqual(review.call_args.kwargs["pin"], request["review_pin"])
+        full, receipt = fx.read_draft(result)
+        self.assertEqual(set(full["reports"]), set(draft.final.CHILDREN))
+        self.assertEqual(full["reports"]["M22"], request["review_pin"])
+        self.assertFalse(receipt["release_ready"])
+        self.assertEqual(receipt["status"], "inconclusive")
+
     def inventory_witness(self, owner, retained, read_record, decision_pin, v2, reports):
         fx, draft = self.fx, self.draft
         inventory = draft.inventory
@@ -1049,6 +1208,7 @@ class RecoveryJoin(unittest.TestCase):
             read_record(**v3)
         self.assertEqual(combine.call_count, 1)
         self.assertEqual(combine.call_args.kwargs["producer_inventory_pin"], v3["inventory_pin"])
+        self.review_join(read_record, v3, result, combine.call_args.kwargs)
 
         path = fx.state / inventory.RECEIPT
         original = path.read_bytes()
@@ -1307,13 +1467,14 @@ class RecoveryJoin(unittest.TestCase):
                 )
             )
 
-            def read_record(**updates):
+            def read_record(*, join_pin=None, **updates):
                 return self.draft._from_witness(
                     fx.root,
                     self.views,
                     fx.args["plan_pin"],
                     key=campaign.KEY,
                     originals=retained | updates,
+                    join_pin=join_pin,
                 )
 
             from scripts import ci_original_controller as controller

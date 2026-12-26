@@ -63,6 +63,9 @@ def inputs(root, *, owner, isolation_pin, inventory_pin, offline_pin, criteria_s
     report = decode(final.blob(archive, pins["report"], final.LIMIT))
     count = record["count"]
     final.need(type(count) is int and 0 < count == len(report["cases"]), "original-inventory-cases")
+    # Reading the report must not conceal a replacement of either issuer receipt.
+    for name, pin in ((campaign.RECEIPT, live), (RECEIPT, inventory_pin)):
+        final.pinned(safe_child(state, name), pin)
     return dict(
         inventory_archive=archive, inventory_pins=pins, producer_inventory_pin=inventory_pin
     )

@@ -18,6 +18,8 @@ on:
       - 'scripts/ci_original_controller*.py'
       - 'scripts/ci_original_decisions*.py'
       - 'scripts/ci_original_inventory*.py'
+      - 'scripts/ci_original_review*.py'
+      - 'scripts/m18_review_join_qualification.py'
       - 'scripts/ci_original_repeat*.py'
       - 'scripts/ci_original_security.py'
       - 'scripts/ci_original_statistical.py'
@@ -153,6 +155,7 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.ci_original_controller_qualification scripts.ci_original_controller_archive_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_repeat_qualification scripts.ci_original_decisions_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_inventory_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_original_review_qualification scripts.m18_review_join_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_primary_job_qualification scripts.ci_primary_handoff_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_terminal_primary_qualification
       - name: Refuse missing private owner inputs on a clean checkout

@@ -139,6 +139,26 @@ class SplitTests(unittest.TestCase):
             ):
                 self.inputs(proof, inventory_pin=changed)
 
+    def test_reading_report_cannot_hide_late_change_of_either_receipt(self):
+        proof = self.finish()
+        read = final.blob
+        for name in (job.campaign.RECEIPT, job.RECEIPT):
+            path = self.state / name
+            original = path.read_bytes()
+
+            def mutate(*args, **kwargs):
+                raw = read(*args, **kwargs)
+                path.write_bytes(original + b" ")
+                return raw
+
+            with (
+                self.subTest(receipt=name),
+                patch.object(final, "blob", side_effect=mutate),
+                self.assertRaisesRegex(Rejected, "digest-mismatch"),
+            ):
+                self.inputs(proof)
+            path.write_bytes(original)
+
     def test_changed_archive_readback_or_lost_observation_stops(self):
         proof = self.finish()
         self.reader.return_value = {"M19": 13}
