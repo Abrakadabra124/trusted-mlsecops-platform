@@ -2,7 +2,7 @@
 
 import stat
 import unittest
-from inspect import signature
+from inspect import Parameter, signature
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -133,11 +133,23 @@ class JoinInputs(unittest.TestCase):
             "extra",
             "join_pin",
             "expected_draft_pin",
+            "producer_security_pin",
             *(r + "_archive" for r in GROUPS),
         ):
             with self.subTest(name=name):
                 self.reject(self.doc | {name: "../elsewhere"})
         self.reject(dict(schema_version=1, kwargs=self.doc))
+
+    def test_join_document_cannot_supply_the_operators_producer_receipt(self):
+        self.reject(self.doc | {"producer_security_pin": digest(b"private proof")})
+        self.reject(
+            self.doc
+            | {
+                "security_pins": dict(
+                    self.doc["security_pins"], producer_security_pin=digest(b"private proof")
+                )
+            }
+        )
 
     def test_every_group_requires_exact_pins(self):
         for name, value in self.doc.items():
@@ -210,5 +222,11 @@ class JoinInputs(unittest.TestCase):
         expected = {k: v for k, v in self.doc.items() if k != "schema_version"}
         expected.update({role + "_archive": STORE / role for role in GROUPS})
         self.assertEqual(result, expected)
-        self.assertEqual(set(result), set(ASSEMBLE.parameters) - {"root", "expected_draft_pin"})
+        external = {"expected_draft_pin", "producer_security_pin"}
+        self.assertEqual(set(ASSEMBLE.parameters), {"root", *result, *external})
+        for name in external:
+            self.assertNotIn(name, result)
+            self.assertIs(ASSEMBLE.parameters[name].kind, Parameter.KEYWORD_ONLY)
+            self.assertIsNone(ASSEMBLE.parameters[name].default)
         ASSEMBLE.bind(STATE.parent, **result)
+        ASSEMBLE.bind(STATE.parent, **result, producer_security_pin=digest(b"private proof"))
