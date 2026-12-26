@@ -24,7 +24,11 @@ _ORIGINAL_PINS = (
     "security_pin",
     "statistical_pin",
 )
-_PINS_BY_VERSION = {1: _ORIGINAL_PINS, 2: (*_ORIGINAL_PINS, "decision_pin")}
+_PINS_BY_VERSION = {
+    1: _ORIGINAL_PINS,
+    2: (*_ORIGINAL_PINS, "decision_pin"),
+    3: (*_ORIGINAL_PINS, "decision_pin", "inventory_pin"),
+}
 _RECOVERY_FIELDS = {
     "M16": ("report", "traffic_packet", "rollback_packet"),
     "M17": ("report", "recovery_packet"),
@@ -56,7 +60,7 @@ def _closed_tip(tip):
 
 
 def validate_originals(originals) -> dict:
-    """Validate and detach the exact CP5 pins for v1 or v2 (with the decision receipt)."""
+    """Validate and detach CP5 pins. V2 adds the decision receipt, V3 adds inventory."""
     _need(isinstance(originals, dict))
     version = originals.get("schema_version")
     _need(type(version) is int and version in _PINS_BY_VERSION)

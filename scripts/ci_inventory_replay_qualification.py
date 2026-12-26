@@ -280,6 +280,11 @@ class SignedEvidence(unittest.TestCase):
                 job._original(fx.root, fx.state, fx.owner)
 
     def test_full_gate_and_archive_with_four_controlled_deployments(self):
+        self.with_four_deployments(
+            lambda root, *, owner, measured, plan: job.capture(root, owner=owner, measured=measured)
+        )
+
+    def with_four_deployments(self, capture):
         # Freeze case and artifact names before the synthetic producer runs.
         inventory = m18_delivery_plan.inventory(ROOT)
 
@@ -294,7 +299,7 @@ class SignedEvidence(unittest.TestCase):
         self.assertEqual(fx.state.resolve(), fx.root.resolve() / ".runtime")
 
         def qualify(_report, marker, freeze):
-            root, state = fx.root, fx.state
+            root, state = fx.root.resolve(), fx.state.resolve()
             # This fleet fixture has a signed proposal but no M18 capsule. Supply the
             # independent frozen identities from its source, never from the gate report.
             proposal = fx.files[retention.PROPOSAL]
@@ -345,7 +350,7 @@ class SignedEvidence(unittest.TestCase):
                     job.capture(root, owner=owner, measured=measured)
                 self.assertFalse((state / job.REPORT).exists())
                 with patch.object(acceptance, "report", wraps=acceptance.report) as observed:
-                    pins = job.capture(root, owner=owner, measured=measured)
+                    pins = capture(root, owner=owner, measured=measured, plan=plan)
                 observed.assert_called_once_with("M19", "local-cpu", root, state=state.resolve())
                 self.assertEqual(os.environ["M19_PRIMARY_SHA256"], "old")
                 self.assertEqual(set(pins), set(retention.FIELDS))

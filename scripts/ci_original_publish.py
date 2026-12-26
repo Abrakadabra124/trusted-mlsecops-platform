@@ -348,6 +348,7 @@ def publish(
             preparation["statistical_pin"] = statistical_pin
             preparation["isolation_pin"] = isolation_pin
             preparation["security_pin"] = security_pin
+            preparation["decision_pin"] = decision_pin
             preparation["recovery_plan"] = plan
             calls = 0
             snapshot = None
@@ -358,10 +359,18 @@ def publish(
                 calls += 1
                 _need(calls == 1)
                 checked = ci_tip_witness.validate_originals(value)
-                _need(checked["schema_version"] == 1)
-                _need(decision_pin not in checked.values())
-                for group in checked["recovery_pins"].values():
-                    _need(decision_pin not in group.values())
+                _need(checked["schema_version"] == 3)
+                _need(checked["decision_pin"] == decision_pin)
+                _need(checked["isolation_pin"] == isolation_pin)
+                _need(checked["criteria_sha256"] == criteria_pin)
+                # The witness checks internal uniqueness. Also exclude preflight measurements.
+                archives = {
+                    checked["security_pin"],
+                    checked["statistical_pin"],
+                    checked["inventory_pin"],
+                }
+                measurement_pins = (isolation_pin, security_pin, statistical_pin, decision_pin)
+                _need(archives.isdisjoint(measurement_pins))
                 snapshot = checked
 
             preparation["on_originals"] = on_originals
@@ -414,14 +423,6 @@ def publish(
             )
             if isolation_pin is not _UNSET:
                 _need(calls == 1 and snapshot is not None)
-                _need(snapshot["isolation_pin"] == isolation_pin)
-                _need(snapshot["criteria_sha256"] == criteria_pin)
-                # The archive receipts are independent of the preflight measurements.
-                _need(
-                    {snapshot["security_pin"], snapshot["statistical_pin"]}.isdisjoint(
-                        (security_pin, statistical_pin)
-                    )
-                )
             image.same(tip, dict(step=len(journal.STAGES)))
             recovered = journal.recover(api, expected_tip=tip.copy(), **params)
             _need(canonical(campaign.storage_bootstrap.validate(state)) == canonical(marker))
@@ -431,15 +432,25 @@ def publish(
                 == 3
             )
             if isolation_pin is not _UNSET:
+                from scripts import ci_original_inventory as inventory
+
                 _need(snapshot["offline_pin"] == campaign.receipt.offline_pin(state))
                 freeze = campaign.producer.transfer.RECEIPT
                 _need(snapshot["freeze_pin"] == originals.get(freeze))
                 _recheck(state, {freeze: snapshot["freeze_pin"]})
                 _need(controller.verify(root, state, **controller_inputs) is None)
                 _need(decisions.verify(root, state, **decision_inputs) is None)
-                witness_inputs["originals"] = ci_tip_witness.validate_originals(
-                    snapshot | dict(schema_version=2, decision_pin=decision_pin)
+                _need(
+                    inventory.verify(
+                        root,
+                        state,
+                        inventory_pin=snapshot["inventory_pin"],
+                        offline_pin=snapshot["offline_pin"],
+                        **controller_inputs,
+                    )
+                    is None
                 )
+                witness_inputs["originals"] = ci_tip_witness.validate_originals(snapshot)
             # copy_originals returns only after comparing every retained byte and
             # rechecking full membership in the independently pinned release.
             _need(

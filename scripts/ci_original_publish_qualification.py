@@ -25,6 +25,7 @@ from scripts import ci_origin_backup as origin_backup
 from scripts import ci_origin_backup_qualification as origins
 from scripts import ci_original_controller as controller
 from scripts import ci_original_decisions as decisions
+from scripts import ci_original_inventory as inventory
 from scripts import ci_original_publish as cli
 from scripts import ci_private_assets_qualification as working
 from scripts import ci_tip_witness as tip_witness
@@ -33,6 +34,8 @@ from scripts import m18_intake_retention_qualification as fixtures
 
 CRITERIA = digest(b"synthetic M18 inventory")
 DECISION = digest(b"synthetic M06/M10 receipt")
+INVENTORY = digest(b"synthetic M19 measurement")
+INVENTORY_ARCHIVE = digest(b"synthetic M19 archive receipt")
 SECURITY = digest(b"synthetic M23 receipt")
 SECURITY_ARCHIVE = digest(b"synthetic M23 archive receipt")
 STATISTICAL_ARCHIVE = digest(b"synthetic M08/M09 archive receipt")
@@ -207,6 +210,23 @@ class PublisherTests(unittest.TestCase):
         )
         self.decisions = self.enterContext(
             patch.object(decisions, "verify", autospec=True, return_value=None)
+        )
+        self.inventory_start = self.enterContext(
+            patch.object(inventory, "start", autospec=True, return_value=INVENTORY)
+        )
+        self.inventory_finish = self.enterContext(
+            patch.object(
+                inventory,
+                "finish",
+                autospec=True,
+                return_value=dict(receipt_pin=INVENTORY_ARCHIVE, plan=self.plan),
+            )
+        )
+        self.inventory_recheck = self.enterContext(
+            patch.object(inventory, "recheck", autospec=True, return_value=None)
+        )
+        self.inventory_verify = self.enterContext(
+            patch.object(inventory, "verify", autospec=True, return_value=None)
         )
         self.copies = {}
         self.copy = Mock(side_effect=self.copy_originals)
@@ -627,6 +647,12 @@ class PublisherTests(unittest.TestCase):
             CANDIDATE_DECISION_PIN=DECISION,
         )
 
+    def assert_no_inventory(self):
+        self.inventory_start.assert_not_called()
+        self.inventory_finish.assert_not_called()
+        self.inventory_recheck.assert_not_called()
+        self.inventory_verify.assert_not_called()
+
     def refuse_before_store(self, pin):
         with (
             patch.object(cli.journal, "publisher") as writer,
@@ -639,6 +665,7 @@ class PublisherTests(unittest.TestCase):
         self.controller_capture.assert_not_called()
         self.controller_verify.assert_not_called()
         self.decisions.assert_not_called()
+        self.assert_no_inventory()
         self.assertFalse((self.state / "ci-original-publish-claim").exists())
         self.isolated.assert_not_called()
         self.finish.assert_not_called()
@@ -1024,6 +1051,23 @@ class PublisherTests(unittest.TestCase):
             for field in ("run_owner", "source", "plan"):
                 self.assertIs(check.kwargs[field], self.controller_capture.call_args.kwargs[field])
 
+    def assert_inventory_verified(self, pin, receipt=INVENTORY_ARCHIVE):
+        self.inventory_verify.assert_called_once_with(
+            self.root,
+            self.state,
+            run_owner=self.fx.run,
+            source=self.fx.source,
+            plan=self.plan,
+            isolation_pin=pin,
+            inventory_pin=receipt,
+            offline_pin=self.fx.origin["offline_pin"],
+        )
+        for field in ("run_owner", "source", "plan"):
+            self.assertIs(
+                self.inventory_verify.call_args.kwargs[field],
+                self.controller_verify.call_args.kwargs[field],
+            )
+
     def refuse_after_claim(self, *, decision_checks=0):
         pin = self.isolation()
         self.isolated_env(pin)
@@ -1041,6 +1085,7 @@ class PublisherTests(unittest.TestCase):
         self.assert_controller_call(self.controller_capture, pin)
         self.assert_decisions(pin, decision_checks)
         self.controller_verify.assert_not_called()
+        self.assert_no_inventory()
         writer.assert_not_called()
         store.assert_not_called()
         self.isolated.assert_not_called()
@@ -1075,7 +1120,7 @@ class PublisherTests(unittest.TestCase):
         self.decisions.return_value = True
         self.refuse_after_claim(decision_checks=1)
 
-    def refuse_after_readback(self, *, decision_checks=1):
+    def refuse_after_readback(self, *, decision_checks=1, inventory_checked=False):
         pin = self.isolation()
         self.isolated_env(pin)
         with (
@@ -1092,6 +1137,10 @@ class PublisherTests(unittest.TestCase):
         self.assert_controller_call(self.controller_capture, pin)
         self.assert_controller_call(self.controller_verify, pin)
         self.assert_decisions(pin, decision_checks)
+        if inventory_checked:
+            self.assert_inventory_verified(pin)
+        else:
+            self.inventory_verify.assert_not_called()
         self.assertTrue(validate.called)
         for check in validate.call_args_list:
             self.assertEqual(check.args[0], self.expected_originals(pin))
@@ -1130,6 +1179,46 @@ class PublisherTests(unittest.TestCase):
         self.decisions.side_effect = [None, True]
         self.refuse_after_readback(decision_checks=2)
 
+    def test_inventory_verify_refusal_withholds_backup_witness_and_key(self):
+        self.inventory_verify.side_effect = Rejected(INVENTORY_ARCHIVE)
+        self.refuse_after_readback(decision_checks=2, inventory_checked=True)
+
+    def test_inventory_verify_rejects_false(self):
+        self.inventory_verify.return_value = False
+        self.refuse_after_readback(decision_checks=2, inventory_checked=True)
+
+    def test_inventory_verify_rejects_true(self):
+        self.inventory_verify.return_value = True
+        self.refuse_after_readback(decision_checks=2, inventory_checked=True)
+
+    def test_replaced_inventory_is_checked_before_backup_and_consumes_claim(self):
+        pin = self.isolation()
+        other = digest(b"other inventory receipt")
+        failure = Rejected("unbound inventory")
+        self.inventory_verify.side_effect = failure
+
+        def replace(callback, value):
+            callback(value | dict(inventory_pin=other))
+
+        with (
+            self.intercept_originals(replace),
+            patch.object(tip_witness, "seal") as seal,
+            self.assertRaises(Rejected) as caught,
+        ):
+            self.publish_isolated(pin)
+        self.assertIs(caught.exception, failure)
+        self.assert_decisions(pin, 2)
+        self.assert_inventory_verified(pin, other)
+        self.copy.assert_not_called()
+        seal.assert_not_called()
+        self.put_witness.assert_not_called()
+        self.assertTrue((self.state / "ci-original-publish-claim").is_dir())
+        with self.assertRaises(Rejected):
+            self.publish_isolated(pin)
+        self.inventory_start.assert_called_once()
+        self.assertEqual(self.cluster.call_args_list, [call(self.state)] * 2)
+        self.assertEqual(self.stop.call_args_list, [call(self.state)] * 2)
+
     def test_controller_capture_and_verify_bracket_the_isolated_handoff(self):
         pin = self.isolation()
         order = Mock()
@@ -1146,9 +1235,9 @@ class PublisherTests(unittest.TestCase):
         validate = tip_witness.validate_originals
 
         def check_snapshot(value):
-            if value["schema_version"] == 2 and not self.copy.called:
-                self.assertEqual(value, self.expected_witness(pin))
-                order.upgraded()
+            self.assertEqual(value, self.expected_originals(pin))
+            if self.inventory_verify.called and not self.copy.called:
+                order.revalidated()
             return validate(value)
 
         def check_files(state, originals):
@@ -1161,13 +1250,16 @@ class PublisherTests(unittest.TestCase):
             patch.object(cli.journal, "publisher", wraps=cli.journal.publisher) as writer,
             self.intercept_originals(deliver),
             patch.object(tip_witness, "validate_originals", side_effect=check_snapshot),
+            patch.object(tip_witness, "seal", wraps=tip_witness.seal) as seal,
             patch.object(cli, "_recheck", side_effect=check_files),
         ):
             order.attach_mock(self.controller_capture, "capture")
             order.attach_mock(self.decisions, "decisions")
             order.attach_mock(writer, "journal")
             order.attach_mock(self.controller_verify, "verify")
+            order.attach_mock(self.inventory_verify, "inventory")
             order.attach_mock(self.copy, "copy")
+            order.attach_mock(seal, "seal")
             self.publish_isolated(pin)
         self.assertEqual(
             [name for name, _, _ in order.method_calls],
@@ -1179,13 +1271,17 @@ class PublisherTests(unittest.TestCase):
                 "freeze_checked",
                 "verify",
                 "decisions",
-                "upgraded",
+                "inventory",
+                "revalidated",
                 "copy",
+                "seal",
             ],
         )
         self.assert_controller_call(self.controller_capture, pin)
         self.assert_controller_call(self.controller_verify, pin)
         self.assert_decisions(pin, 2)
+        self.assert_inventory_verified(pin)
+        self.assertEqual(seal.call_args.kwargs["originals"], self.expected_originals(pin))
         for field in ("run_owner", "source"):
             self.assertIs(
                 self.controller_verify.call_args.kwargs[field],
@@ -1199,6 +1295,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.stop.call_args_list, [call(self.state)] * stops)
         self.assertEqual(self.offline.call_args_list, [call(self.state)] * stops)
         self.assertTrue((self.state / producer.ISOLATION_CLAIM).is_dir())
+        self.inventory_verify.assert_not_called()
         self.copy.assert_not_called()
         self.put_witness.assert_not_called()
 
@@ -1210,6 +1307,19 @@ class PublisherTests(unittest.TestCase):
             self.publish_isolated(pin)
         self.capture.assert_not_called()
         self.verify_recovery.assert_not_called()
+        self.assert_no_handoff(stops=1)
+
+    def test_inventory_start_failure_cleans_up_without_handoff(self):
+        pin = self.isolation()
+        failure = Rejected("private inventory measurement failure")
+        self.inventory_start.side_effect = failure
+        with self.assertRaises(Rejected) as caught:
+            self.publish_isolated(pin)
+        self.assertIs(caught.exception, failure)
+        self.inventory_start.assert_called_once_with(self.root, isolation_pin=pin)
+        self.capture.assert_not_called()
+        self.inventory_finish.assert_not_called()
+        self.inventory_recheck.assert_not_called()
         self.assert_no_handoff(stops=1)
 
     def test_recovery_capture_failure_cleans_up_without_handoff(self):
@@ -1245,6 +1355,39 @@ class PublisherTests(unittest.TestCase):
         self.recheck.assert_not_called()
         self.assert_no_handoff(stops=2)
 
+    def test_inventory_finish_failure_cleans_up_without_handoff(self):
+        self.isolated_env(self.isolation())
+        self.inventory_finish.side_effect = Rejected(INVENTORY)
+        self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        self.inventory_start.assert_called_once()
+        self.inventory_finish.assert_called_once()
+        self.inventory_recheck.assert_not_called()
+        self.assert_no_handoff(stops=2)
+
+    def refuse_inventory_proof(self, proof):
+        pin = self.isolation()
+        self.inventory_finish.return_value = proof
+        with self.assertRaises(Rejected):
+            self.publish_isolated(pin)
+        self.inventory_start.assert_called_once_with(self.root, isolation_pin=pin)
+        self.inventory_finish.assert_called_once()
+        self.inventory_recheck.assert_not_called()
+        self.assert_no_handoff(stops=2)
+
+    def test_missing_inventory_receipt_cleans_up_without_handoff(self):
+        self.refuse_inventory_proof(dict(plan=self.plan))
+
+    def test_inventory_measurement_as_receipt_cleans_up_without_handoff(self):
+        self.refuse_inventory_proof(dict(plan=self.plan, receipt_pin=INVENTORY))
+
+    def test_inventory_recheck_failure_after_handoff_withholds_tip_and_key(self):
+        self.isolated_env(self.isolation())
+        self.inventory_recheck.side_effect = Rejected(INVENTORY_ARCHIVE)
+        self.assert_withheld_after_handoff()
+        self.inventory_finish.assert_called_once()
+        self.inventory_recheck.assert_called_once()
+        self.inventory_verify.assert_not_called()
+
     def test_recovery_recheck_failure_after_handoff_withholds_tip_and_key(self):
         pin = self.isolation()
         self.isolated_env(pin)
@@ -1262,7 +1405,7 @@ class PublisherTests(unittest.TestCase):
 
     def expected_originals(self, pin):
         return dict(
-            schema_version=1,
+            schema_version=3,
             release_ready=False,
             freeze_pin=self.fx.owner["freeze_pin"],
             isolation_pin=pin,
@@ -1270,11 +1413,10 @@ class PublisherTests(unittest.TestCase):
             offline_pin=self.fx.origin["offline_pin"],
             security_pin=SECURITY_ARCHIVE,
             statistical_pin=STATISTICAL_ARCHIVE,
+            decision_pin=DECISION,
+            inventory_pin=INVENTORY_ARCHIVE,
             **recovery_proof(),
         )
-
-    def expected_witness(self, pin):
-        return self.expected_originals(pin) | dict(schema_version=2, decision_pin=DECISION)
 
     def intercept_originals(self, deliver):
         # Keep the real handoff and closed journal, varying only the final callback.
@@ -1301,6 +1443,7 @@ class PublisherTests(unittest.TestCase):
         self.assert_controller_call(self.controller_capture, pin)
         self.assert_decisions(pin, 1)
         self.controller_verify.assert_not_called()
+        self.inventory_verify.assert_not_called()
         self.assertEqual(len(self.api.journal.uploads), 8)
         self.copy.assert_not_called()
         seal.assert_not_called()
@@ -1311,15 +1454,65 @@ class PublisherTests(unittest.TestCase):
     def test_missing_originals_withhold_backup_and_key(self):
         self.refuse_originals(lambda callback, value: None)
 
-    def test_callback_cannot_supply_v2_even_if_it_catches_refusal(self):
-        def upgrade(callback, value):
-            # A distinct pin isolates the version check from duplicate-pin refusals.
-            supplied = value | dict(schema_version=2, decision_pin=digest(b"callback receipt"))
+    def refuse_downgrade(self, version):
+        def downgrade(callback, value):
+            supplied = value | dict(schema_version=version)
+            del supplied["inventory_pin"]
+            if version == 1:
+                del supplied["decision_pin"]
+            # The legacy format is valid for readers, never for this callback.
             tip_witness.validate_originals(supplied)
             with self.assertRaises(Rejected):
                 callback(supplied)
 
-        self.refuse_originals(upgrade)
+        self.refuse_originals(downgrade)
+
+    def test_callback_cannot_supply_v1_even_if_it_catches_refusal(self):
+        self.refuse_downgrade(1)
+
+    def test_callback_cannot_supply_v2_even_if_it_catches_refusal(self):
+        self.refuse_downgrade(2)
+
+    def refuse_substitution(self, **changes):
+        def replace(callback, value):
+            supplied = value | changes
+            tip_witness.validate_originals(supplied)
+            with self.assertRaises(Rejected):
+                callback(supplied)
+
+        self.refuse_originals(replace)
+
+    def test_callback_cannot_replace_verified_decision(self):
+        self.refuse_substitution(decision_pin=digest(b"another decision"))
+
+    def test_inventory_cannot_reuse_security_measurement(self):
+        self.refuse_substitution(inventory_pin=SECURITY)
+
+    def test_inventory_cannot_reuse_statistical_measurement(self):
+        self.refuse_substitution(inventory_pin=STATISTICAL)
+
+    def test_inventory_cannot_reuse_decision(self):
+        self.refuse_originals(lambda send, proof: send(proof | dict(inventory_pin=DECISION)))
+
+    def test_inventory_cannot_reuse_recovery_packet(self):
+        def reuse(callback, value):
+            callback(value | dict(inventory_pin=value["recovery_pins"]["M17"]["recovery_packet"]))
+
+        self.refuse_originals(reuse)
+
+    def refuse_missing_receipt(self, name):
+        def omit(callback, value):
+            del value[name]
+            with self.assertRaises(Rejected):
+                callback(value)
+
+        self.refuse_originals(omit)
+
+    def test_v3_requires_inventory_receipt(self):
+        self.refuse_missing_receipt("inventory_pin")
+
+    def test_v3_requires_decision_receipt(self):
+        self.refuse_missing_receipt("decision_pin")
 
     def test_callback_cannot_claim_release_ready(self):
         self.refuse_originals(lambda send, proof: send(proof | dict(release_ready=True)))
@@ -1335,24 +1528,27 @@ class PublisherTests(unittest.TestCase):
 
         self.refuse_originals(reuse)
 
-    def test_v2_validation_refusal_withholds_backup_witness_and_key(self):
+    def test_v3_revalidation_refusal_withholds_backup_witness_and_key(self):
         pin = self.isolation()
         self.isolated_env(pin)
         validate = tip_witness.validate_originals
 
-        def refuse_upgrade(value):
-            if value["schema_version"] == 2:
-                raise Rejected(DECISION)
+        def refuse_revalidation(value):
+            if self.inventory_verify.called:
+                raise Rejected(INVENTORY_ARCHIVE)
             return validate(value)
 
         with (
-            patch.object(tip_witness, "validate_originals", side_effect=refuse_upgrade) as check,
+            patch.object(
+                tip_witness, "validate_originals", side_effect=refuse_revalidation
+            ) as check,
             patch.object(tip_witness, "seal") as seal,
         ):
             self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
         self.assert_decisions(pin, 2)
         self.assert_controller_call(self.controller_verify, pin)
-        check.assert_called_with(self.expected_witness(pin))
+        self.assert_inventory_verified(pin)
+        check.assert_called_with(self.expected_originals(pin))
         self.copy.assert_not_called()
         seal.assert_not_called()
         self.put_witness.assert_not_called()
@@ -1366,6 +1562,15 @@ class PublisherTests(unittest.TestCase):
                 callback(value)
 
         self.refuse_originals(repeat)
+
+    def test_wrong_decision_consumes_callback_even_before_a_valid_delivery(self):
+        def retry(callback, value):
+            with self.assertRaises(Rejected):
+                callback(value | dict(decision_pin=digest(b"another decision")))
+            with self.assertRaises(Rejected):
+                callback(value)
+
+        self.refuse_originals(retry)
 
     def test_incomplete_originals_refused_during_callback(self):
         def incomplete(callback, value):
@@ -1470,12 +1675,31 @@ class PublisherTests(unittest.TestCase):
         self.copy.assert_not_called()
 
     def assert_recovery_sequence(self, pin, order):
-        steps = [name for name, _, _ in order.method_calls]
-        self.assertEqual(steps[:4], ["bound", "criteria", "preflight", "statistical"])
-        self.assertEqual(steps[4:8], ["prepare", "capture", "stop", "offline"])
-        self.assertEqual(steps[8:11], ["verify", "finish", "handoff"])
-        # Both recovery checks and the private proof must precede archival.
-        self.assertEqual(steps[11:], ["offline", "verify", "recheck", "offline", "witness"])
+        self.assertEqual(
+            [name for name, _, _ in order.method_calls],
+            [
+                "bound",
+                "criteria",
+                "preflight",
+                "statistical",
+                "prepare",
+                "inventory_start",
+                "capture",
+                "stop",
+                "offline",
+                "verify",
+                "inventory_finish",
+                "finish",
+                "handoff",
+                "offline",
+                "verify",
+                "recheck",
+                "inventory_recheck",
+                "offline",
+                "inventory_verify",
+                "witness",
+            ],
+        )
         inputs = dict(owner=self.fx.owner, plan=self.plan, isolation_pin=pin)
         self.capture.assert_called_once_with(self.root, self.state, key=control.KEY, **inputs)
         self.assertIs(self.capture.call_args.kwargs["plan"], self.plan)
@@ -1501,6 +1725,22 @@ class PublisherTests(unittest.TestCase):
             proof=self.finish.return_value,
             offline_pin=self.fx.origin["offline_pin"],
         )
+        self.inventory_start.assert_called_once_with(self.root, isolation_pin=pin)
+        self.inventory_finish.assert_called_once_with(
+            self.root,
+            self.state,
+            **inputs,
+            measurement_pin=INVENTORY,
+            offline_pin=self.fx.origin["offline_pin"],
+        )
+        self.inventory_recheck.assert_called_once_with(
+            self.root,
+            self.state,
+            owner=self.fx.owner,
+            proof=self.inventory_finish.return_value,
+            offline_pin=self.fx.origin["offline_pin"],
+        )
+        self.assert_inventory_verified(pin)
         for verification in self.verify_recovery.call_args_list:
             self.assertIs(verification.kwargs["plan"], self.plan)
 
@@ -1524,13 +1764,17 @@ class PublisherTests(unittest.TestCase):
             ("preflight", self.preflight),
             ("statistical", self.statistical),
             ("prepare", self.isolated),
+            ("inventory_start", self.inventory_start),
             ("capture", self.capture),
             ("stop", self.stop),
             ("offline", self.offline),
             ("verify", self.verify_recovery),
+            ("inventory_finish", self.inventory_finish),
             ("finish", self.finish),
             ("handoff", self.handoff),
             ("recheck", self.recheck),
+            ("inventory_recheck", self.inventory_recheck),
+            ("inventory_verify", self.inventory_verify),
             ("witness", self.put_witness),
         ):
             order.attach_mock(step, name)
@@ -1555,6 +1799,7 @@ class PublisherTests(unittest.TestCase):
             recovery_plan=self.plan,
             security_pin=SECURITY,
             statistical_pin=STATISTICAL,
+            decision_pin=DECISION,
         )
         self.assertIs(publish.call_args.kwargs["recovery_plan"], self.plan)
         self.assertTrue(callable(publish.call_args.kwargs["checkpoint"]))
@@ -1578,6 +1823,8 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn("CANDIDATE_DECISION_PIN", os.environ)
         for value in (
             DECISION,
+            INVENTORY,
+            INVENTORY_ARCHIVE,
             STATISTICAL,
             *self.statistical_files,
             *self.statistical_files.values(),
@@ -1619,7 +1866,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_detached_originals_survive_loss_of_producer_and_journal(self):
         pin = self.isolation()
-        expected = self.expected_witness(pin)
+        expected = self.expected_originals(pin)
         self.isolated_env(pin)
         os.environ["CANDIDATE_ORIGIN_RELEASE"] = canonical(origins.RELEASE).decode()
         store = self.api.working = origins.PrivateStore()
@@ -1628,6 +1875,8 @@ class PublisherTests(unittest.TestCase):
         def mutate(callback, value):
             self.assertEqual(value, self.expected_originals(pin))
             callback(value)
+            value["decision_pin"] = digest(b"changed decision")
+            value["inventory_pin"] = digest(b"changed inventory")
             value["security_pin"] = digest(b"changed archive")
             value["recovery_pins"]["M17"]["report"] = digest(b"changed report")
 
@@ -1637,6 +1886,7 @@ class PublisherTests(unittest.TestCase):
         ):
             code, lines = self.invoke("publish-isolated")
         self.assertEqual(code, 0)
+        self.assert_inventory_verified(pin)
         public = cli.journal._public(lines[1].removeprefix("producer_public="))
         self.assertEqual(lines, ["original_publish=pass", "producer_public=" + public])
         self.assertEqual(len(store.rows), 6)
@@ -1664,8 +1914,8 @@ class PublisherTests(unittest.TestCase):
         pins = [v for v in expected.values() if isinstance(v, str)]
         for group in expected["recovery_pins"].values():
             pins.extend(group.values())
-        self.assertEqual(len(pins), 13)
-        self.assertEqual(len(set(pins)), 13)
+        self.assertEqual(len(pins), 14)
+        self.assertEqual(len(set(pins)), 14)
         for value in pins:
             self.assertNotIn(value, "".join(lines))
             self.assertNotIn(value.encode(), raw)
@@ -1683,6 +1933,8 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("on_originals", publish.call_args.kwargs)
         self.assertNotIn("decision_pin", publish.call_args.kwargs)
+        self.assertNotIn("inventory_pin", publish.call_args.kwargs)
+        self.assert_no_inventory()
         self.assertNotIn("originals", seal.call_args.kwargs)
         self.assertEqual(len(lines), 2)
         public = cli.journal._public(lines[1].removeprefix("producer_public="))

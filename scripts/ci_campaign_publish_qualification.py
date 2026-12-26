@@ -3,7 +3,7 @@
 import unittest
 from copy import deepcopy
 from io import StringIO
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 from mlsecops.contracts import Rejected, canonical, digest
 from scripts import ci_campaign_publish as campaign
@@ -43,12 +43,14 @@ class PublishOriginalTests(unittest.TestCase):
 
         self.fresh = self.enterContext(patch.object(bridge, "_fresh", side_effect=fresh))
 
-        def observe(module, name, value, *, create=False):
+        def observe(module, name, value, *, create=False, event=None):
             def seen(*args, **kwargs):
-                self.events.append(name)
-                return value
+                self.events.append(event or name)
+                return DEFAULT
 
-            return self.enterContext(patch.object(module, name, side_effect=seen, create=create))
+            return self.enterContext(
+                patch.object(module, name, side_effect=seen, return_value=value, create=create)
+            )
 
         self.marker = observe(campaign.storage_bootstrap, "validate", self.origin)
         self.cleanup = observe(campaign.cluster_owner, "cleanup", None)
@@ -65,15 +67,24 @@ class PublishOriginalTests(unittest.TestCase):
         self.verify = observe(campaign, "verify_recovery", None, create=True)
         self.security_pin = "6" * 64
         self.statistical_pin = "8" * 64
+        self.decision_pin = digest(b"decision receipt")
         self.statistical_proof = {"receipt_pin": "4" * 64}
         self.statistics = observe(campaign.statistical, "capture", self.statistical_proof)
-        self.read_statistics = observe(campaign.statistical, "recheck", None)
-        from scripts import ci_original_security
+        self.read_statistics = observe(campaign.statistical, "recheck", None, event="statistics")
 
         self.proof = {"receipt_pin": "7" * 64}
-        self.m23 = observe(ci_original_security, "finish", self.proof)
-        self.read_security = observe(ci_original_security, "recheck", None)
+        self.m23 = observe(campaign.security, "finish", self.proof)
+        self.read_security = observe(campaign.security, "recheck", None, event="security")
         self.plan = {"source_revision": self.source["source_revision"]}
+        self.measurement_pin = digest(b"inventory measurement")
+        self.inventory_proof = dict(receipt_pin=digest(b"inventory archive"), plan=self.plan.copy())
+        self.start_inventory = observe(campaign.inventory, "start", self.measurement_pin)
+        self.finish_inventory = observe(
+            campaign.inventory, "finish", self.inventory_proof, event="inventory.finish"
+        )
+        self.read_inventory = observe(
+            campaign.inventory, "recheck", None, event="inventory.recheck"
+        )
         self.observe = observe(campaign.receipt, "offline_pin", "f" * 64)
         self.publish = observe(campaign.handoff, "publish", ("public", {"private": "receipt"}))
         self.checkpoint = Mock()
@@ -111,11 +122,15 @@ class PublishOriginalTests(unittest.TestCase):
                 "stop_owned",
                 "validate",
                 "offline_pin",
-                *(["verify_recovery", "finish", "recheck", "fresh"] if self.prepare_args else []),
+                *(
+                    ["verify_recovery", "finish", "statistics", "fresh"]
+                    if self.prepare_args
+                    else []
+                ),
                 "run_metadata",
                 "publish",
                 "offline_pin",
-                *(["verify_recovery", "recheck", "recheck"] if self.prepare_args else []),
+                *(["verify_recovery", "security", "statistics"] if self.prepare_args else []),
                 "run_metadata",
                 "fresh",
             ],
@@ -133,6 +148,9 @@ class PublishOriginalTests(unittest.TestCase):
         self.assertEqual(self.metadata.requests.count(("GET", self.metadata.run_path)), 3)
         self.fresh.assert_called_with("root", "state", self.prepared["owner"])
         self.assertEqual(self.fresh.call_count, 2 if self.prepare_args else 1)
+        self.start_inventory.assert_not_called()
+        self.finish_inventory.assert_not_called()
+        self.read_inventory.assert_not_called()
         if not self.prepare_args:
             self.capture.assert_not_called()
             self.verify.assert_not_called()
@@ -144,10 +162,17 @@ class PublishOriginalTests(unittest.TestCase):
         invalid = (False, object()) if self.prepare_args else (False, callback)
         for value in invalid:
             with self.assertRaises(Rejected):
-                self.run_campaign(on_originals=value)
+                self.run_campaign(on_originals=value, decision_pin=self.decision_pin)
         self.assertEqual(self.events, [])
         self.assertEqual(self.metadata.requests, [])
         callback.assert_not_called()
+
+    def test_decision_pin_without_callback_refused_before_authorization(self):
+        for pin in (self.decision_pin, None, False):
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.run_campaign(decision_pin=pin)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.metadata.requests, [])
 
     def test_wrong_or_duplicate_statistical_pins_stop_before_authorization(self):
         invalid = (None, self.security_pin, "5" * 64, "bad")
@@ -341,6 +366,126 @@ class PublishFromIsolationTests(PublishOriginalTests):
         )
         self.callback = Mock()
 
+    def run_protected(self):
+        self.verify.return_value = self.recovered
+        return self.run_campaign(on_originals=self.callback, decision_pin=self.decision_pin)
+
+    def test_callback_without_decision_pin_never_starts_preparation(self):
+        self.verify.side_effect = [self.recovered, deepcopy(self.recovered)]
+        with self.assertRaises(Rejected):
+            self.run_campaign(on_originals=self.callback)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.metadata.requests, [])
+        self.callback.assert_not_called()
+
+    def test_malformed_or_reused_decision_pin_refused_before_authorization(self):
+        for pin in (
+            None,
+            False,
+            b"1" * 64,
+            "a" * 63,
+            "A" * 64,
+            self.prepare_args["isolation_pin"],
+            self.security_pin,
+            self.statistical_pin,
+        ):
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.run_campaign(on_originals=self.callback, decision_pin=pin)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.metadata.requests, [])
+        self.callback.assert_not_called()
+
+    def test_inventory_requires_successful_preparation_owner_and_statistics(self):
+        with patch.dict(self.prepared["owner"], run_owner={}), self.assertRaises(Rejected):
+            self.run_protected()
+        self.statistics.assert_not_called()
+        self.statistics.side_effect = Rejected("statistical capture")
+        with self.assertRaisesRegex(Rejected, "statistical capture"):
+            self.run_protected()
+        self.prepare.side_effect = Rejected("isolation")
+        with self.assertRaisesRegex(Rejected, "isolation"):
+            self.run_protected()
+        self.start_inventory.assert_not_called()
+        self.capture.assert_not_called()
+        self.publish.assert_not_called()
+        self.callback.assert_not_called()
+
+    def test_invalid_or_reused_inventory_measurement_stops_before_recovery(self):
+        for pin in (
+            None,
+            False,
+            b"1" * 64,
+            "1" * 65,
+            "A" * 64,
+            self.prepare_args["isolation_pin"],
+            self.security_pin,
+            self.statistical_pin,
+            self.decision_pin,
+        ):
+            self.start_inventory.return_value = pin
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.run_protected()
+        self.capture.assert_not_called()
+        self.finish_inventory.assert_not_called()
+        self.publish.assert_not_called()
+        self.callback.assert_not_called()
+
+    def test_inventory_errors_abort_once_at_the_failing_step(self):
+        for step, previous, uploads in (
+            ("start", "capture", 0),
+            ("finish", "verify_recovery", 0),
+            ("recheck", "security", 1),
+        ):
+            self.events.clear()
+            with (
+                self.subTest(step=step),
+                patch.object(campaign.inventory, step, side_effect=Rejected(step)) as failed,
+                self.assertRaisesRegex(Rejected, f"^{step}$"),
+            ):
+                self.run_protected()
+            failed.assert_called_once()
+            self.assertEqual(self.events[-1], previous)
+            self.assertEqual(self.events.count("publish"), uploads)
+            self.assertEqual(self.events.count("fresh"), uploads)
+            self.callback.assert_not_called()
+
+    def test_invalid_inventory_proof_blocks_handoff(self):
+        for proof in (
+            None,
+            {},
+            {"receipt_pin": self.inventory_proof["receipt_pin"]},
+            self.inventory_proof | dict(plan={}),
+            self.inventory_proof | dict(extra=True),
+            self.inventory_proof | dict(receipt_pin="invalid"),
+            self.inventory_proof | dict(receipt_pin=self.measurement_pin),
+        ):
+            self.finish_inventory.return_value = proof
+            with self.subTest(proof=proof), self.assertRaises(Rejected):
+                self.run_protected()
+        self.publish.assert_not_called()
+        self.read_inventory.assert_not_called()
+        self.callback.assert_not_called()
+
+    def test_inventory_recheck_cannot_return_a_replacement_or_signal_failure(self):
+        for value in (False, self.inventory_proof):
+            self.read_inventory.return_value = value
+            with self.assertRaises(Rejected):
+                self.run_protected()
+        self.assertEqual(self.read_inventory.call_count, 2)
+        self.assertEqual(self.fresh.call_count, 2)
+        self.callback.assert_not_called()
+
+    def test_inventory_receipt_cannot_be_replaced_during_handoff(self):
+        def replace(*args, **kwargs):
+            self.inventory_proof["receipt_pin"] = digest(b"replacement")
+            return "public", {"private": "receipt"}
+
+        self.publish.side_effect = replace
+        with self.assertRaises(Rejected):
+            self.run_protected()
+        self.publish.assert_called_once()
+        self.callback.assert_not_called()
+
     def test_missing_or_changed_recovery_result_withholds_originals(self):
         changed = deepcopy(self.recovered)
         changed["recovery_pins"]["M17"]["recovery_packet"] = "0" * 64
@@ -348,13 +493,13 @@ class PublishFromIsolationTests(PublishOriginalTests):
             self.verify.reset_mock()
             self.verify.side_effect = [self.recovered, second]
             with self.assertRaises(Rejected):
-                self.run_campaign(on_originals=self.callback)
+                self.run_protected()
             self.assertEqual(self.verify.call_count, 2)
             self.callback.assert_not_called()
         for first in (None, {}):
             self.verify.side_effect = [first, self.recovered]
             with self.assertRaises(Rejected):
-                self.run_campaign(on_originals=self.callback)
+                self.run_protected()
             self.callback.assert_not_called()
 
     def test_readback_cannot_overwrite_first_recovery_observation(self):
@@ -367,7 +512,7 @@ class PublishFromIsolationTests(PublishOriginalTests):
 
         self.publish.side_effect = publish
         with self.assertRaises(Rejected):
-            self.run_campaign(on_originals=self.callback)
+            self.run_protected()
         self.assertEqual(self.verify.call_count, 2)
         self.callback.assert_not_called()
 
@@ -379,35 +524,61 @@ class PublishFromIsolationTests(PublishOriginalTests):
             incomplete,
             self.recovered | dict(extra=True),
             self.recovered | dict(bundle_pin=self.proof["receipt_pin"]),
+            self.recovered | dict(bundle_pin=self.inventory_proof["receipt_pin"]),
+            self.recovered | dict(bundle_pin=self.decision_pin),
             self.recovered | dict(bundle_pin="A" * 64),
         ):
             self.verify.side_effect = [result, deepcopy(result)]
             with self.assertRaises(Rejected):
-                self.run_campaign(on_originals=self.callback)
+                self.run_protected()
             self.callback.assert_not_called()
 
     def test_archive_receipts_must_be_distinct_from_measurements_and_each_other(self):
-        self.verify.side_effect = None
-        self.verify.return_value = self.recovered
-        for proof in (self.proof, self.statistical_proof):
-            for pin in (None, self.security_pin, self.statistical_pin, "bad"):
-                with patch.dict(proof, clear=True), self.assertRaises(Rejected):
+        proofs = (self.proof, self.statistical_proof, self.inventory_proof)
+        for i, proof in enumerate(proofs):
+            for pin in (
+                None,
+                "bad",
+                self.prepare_args["isolation_pin"],
+                self.security_pin,
+                self.statistical_pin,
+                self.decision_pin,
+                self.measurement_pin,
+                proofs[i - 1]["receipt_pin"],
+            ):
+                with (
+                    self.subTest(archive=i, pin=pin),
+                    patch.dict(proof),
+                    self.assertRaises(Rejected),
+                ):
+                    del proof["receipt_pin"]
                     if pin is not None:
                         proof["receipt_pin"] = pin
-                    self.run_campaign(on_originals=self.callback)
+                    self.run_protected()
                 self.callback.assert_not_called()
-        with (
-            patch.dict(self.statistical_proof, self.proof),
-            self.assertRaises(Rejected),
-        ):
-            self.run_campaign(on_originals=self.callback)
-        self.callback.assert_not_called()
+
+    def test_recovery_bundle_and_archives_cannot_reuse_private_measurements(self):
+        for pin in (self.measurement_pin, self.security_pin, self.statistical_pin):
+            for archive, key in (
+                (self.recovered, "bundle_pin"),
+                (self.recovered["recovery_pins"]["M16"], "traffic_packet"),
+                (self.recovered["recovery_pins"]["M17"], "report"),
+            ):
+                with (
+                    self.subTest(key=key, pin=pin),
+                    patch.dict(archive, {key: pin}),
+                    self.assertRaises(Rejected),
+                ):
+                    self.run_protected()
+                self.callback.assert_not_called()
 
     def test_refusals_before_and_after_handoff_withhold_originals(self):
         self.verify.side_effect = None
         self.verify.return_value = self.recovered
         for module, name, effects in (
             (campaign, "capture_recovery", [Rejected("capture")]),
+            (campaign.recovery, "stop_owned", [Rejected("stop")]),
+            (campaign.receipt, "offline_pin", [Rejected("offline")]),
             (campaign, "verify_recovery", [Rejected("recovery")]),
             (campaign, "verify_recovery", [self.recovered, Rejected("readback")]),
             (campaign.handoff, "publish", [Rejected("store")]),
@@ -416,6 +587,7 @@ class PublishFromIsolationTests(PublishOriginalTests):
             (campaign.statistical, "capture", [None]),
             (campaign.security, "recheck", [Rejected("security")]),
             (campaign.statistical, "recheck", [None, Rejected("statistics")]),
+            (campaign.witness, "validate_originals", [Rejected("witness")]),
             (campaign.guard, "authorize", [None, None, Rejected("attempt")]),
             (bridge, "_fresh", [(self.values, self.now), (self.values, self.now + 1)]),
         ):
@@ -424,21 +596,21 @@ class PublishFromIsolationTests(PublishOriginalTests):
                 patch.object(module, name, side_effect=effects),
                 self.assertRaises(Rejected),
             ):
-                self.run_campaign(on_originals=self.callback)
+                self.run_protected()
             self.callback.assert_not_called()
 
     def test_callback_refusal_is_never_retried(self):
         self.verify.side_effect = [self.recovered, deepcopy(self.recovered)]
         self.callback.side_effect = Rejected("refused")
         with self.assertRaisesRegex(Rejected, "^refused$"):
-            self.run_campaign(on_originals=self.callback)
+            self.run_protected()
         self.callback.assert_called_once()
         self.publish.assert_called_once()
 
     def test_originals_sent_once_after_last_window_with_only_verified_archive_pins(self):
-        self.verify.side_effect = [self.recovered, deepcopy(self.recovered)]
+        self.verify.return_value = self.recovered
         expected = dict(
-            schema_version=1,
+            schema_version=3,
             release_ready=False,
             freeze_pin=self.prepared["owner"]["freeze_pin"],
             isolation_pin=self.prepare_args["isolation_pin"],
@@ -448,6 +620,8 @@ class PublishFromIsolationTests(PublishOriginalTests):
             bundle_pin=self.recovered["bundle_pin"],
             security_pin=self.proof["receipt_pin"],
             statistical_pin=self.statistical_proof["receipt_pin"],
+            decision_pin=self.decision_pin,
+            inventory_pin=self.inventory_proof["receipt_pin"],
         )
 
         def receive(originals):
@@ -456,17 +630,71 @@ class PublishFromIsolationTests(PublishOriginalTests):
             return "ignored"
 
         output = StringIO()
-        with patch("sys.stdout", output), patch("sys.stderr", output):
-            result = self.run_campaign(on_originals=receive)
+        with (
+            patch("sys.stdout", output),
+            patch("sys.stderr", output),
+            patch.object(
+                campaign.witness, "validate_originals", wraps=campaign.witness.validate_originals
+            ) as validate,
+        ):
+            result = self.run_campaign(on_originals=receive, decision_pin=self.decision_pin)
         self.assertFalse(output.getvalue())
-        self.assertEqual(self.events.count("originals"), 1)
-        self.assertEqual(self.events[-3:], ["run_metadata", "fresh", "originals"])
-        self.assertEqual(self.verify.call_count, 2)
-        self.assertEqual(self.read_statistics.call_count, 2)
-        self.read_security.assert_called_once()
+        validate.assert_called_once_with(expected)
+        self.assertEqual(
+            self.events,
+            [
+                "run_metadata",
+                "validate",
+                "cleanup",
+                "prepare_from_isolation",
+                "capture",
+                "start",
+                "capture_recovery",
+                "stop_owned",
+                "validate",
+                "offline_pin",
+                "verify_recovery",
+                "inventory.finish",
+                "finish",
+                "statistics",
+                "fresh",
+                "run_metadata",
+                "publish",
+                "offline_pin",
+                "verify_recovery",
+                "security",
+                "inventory.recheck",
+                "statistics",
+                "run_metadata",
+                "fresh",
+                "originals",
+            ],
+        )
+        owner = self.prepared["owner"]
+        self.start_inventory.assert_called_once_with("root", **self.prepare_args)
+        self.finish_inventory.assert_called_once_with(
+            "root",
+            "state",
+            owner=owner,
+            plan=self.plan,
+            measurement_pin=self.measurement_pin,
+            offline_pin="f" * 64,
+            **self.prepare_args,
+        )
+        self.read_inventory.assert_called_once_with(
+            "root", "state", owner=owner, proof=self.inventory_proof, offline_pin="f" * 64
+        )
+        self.assertIs(self.read_inventory.call_args.kwargs["proof"], self.inventory_proof)
+        self.publish.assert_called_once_with(
+            self.writer,
+            key=self.key,
+            owner=owner,
+            reports=self.prepared["reports"],
+            packets=self.packets,
+            origin=self.origin | {"offline_pin": "f" * 64},
+            checkpoint=self.checkpoint,
+        )
         self.assertEqual(result, ("public", {"private": "receipt"}))
-        self.assertNotIn("on_originals", self.publish.call_args.kwargs)
-        self.assertNotIn("originals", self.publish.call_args.kwargs)
 
     def test_original_security_joins_the_stopped_producer_and_survives_handoff(self):
         self.run_campaign()

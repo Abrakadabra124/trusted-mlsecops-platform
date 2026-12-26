@@ -8,6 +8,7 @@ from scripts import ci_campaign_guard as guard
 from scripts import ci_campaign_handoff as handoff
 from scripts import ci_campaign_producer as producer
 from scripts import ci_candidate_transfer as bridge
+from scripts import ci_original_inventory as inventory
 from scripts import ci_original_security as security
 from scripts import ci_original_statistical as statistical
 from scripts import ci_producer_cluster as cluster_owner
@@ -32,7 +33,7 @@ def _archive_pin(proof, measurement_pins):
     pin = proof.get("receipt_pin") if isinstance(proof, dict) else None
     if pin is None or pin in measurement_pins:
         raise Rejected("campaign_archive_receipt")
-    return pin
+    return object_id(pin)
 
 
 def publish_original(
@@ -48,6 +49,7 @@ def publish_original(
     isolation_pin=_UNSET,
     security_pin=_UNSET,
     statistical_pin=_UNSET,
+    decision_pin=_UNSET,
     recovery_plan=_UNSET,
     on_originals=None,
 ):
@@ -58,16 +60,22 @@ def publish_original(
     and the pre-registered criteria inventory.
     source_api reads public run metadata. Only the private store receives api.
     The caller owns durable private checkpointing and cleanup on every exit.
-    The isolated caller may collect verified originals once in memory, without I/O.
+    Collecting originals requires the M06/M10 receipt and adds the M19
+    measurement before recovery. The callback receives verified pins once in memory.
     """
     if type(key) is not bytes or len(key) != 32 or not callable(checkpoint):
         raise Rejected("campaign_producer_inputs")
     isolated = isolation_pin is not _UNSET
-    if on_originals is not None and (not isolated or not callable(on_originals)):
+    collect = on_originals is not None
+    if collect and (not isolated or not callable(on_originals)):
         raise Rejected("campaign_originals_callback")
+    if collect != (decision_pin is not _UNSET):
+        raise Rejected("campaign_decision_receipt")
     if isolated:
-        object_id(isolation_pin)
-        if len({object_id(security_pin), object_id(statistical_pin), isolation_pin}) != 3:
+        measurement_pins = (isolation_pin, security_pin, statistical_pin)
+        if collect:
+            measurement_pins += (decision_pin,)
+        if len({object_id(pin) for pin in measurement_pins}) != len(measurement_pins):
             raise Rejected("campaign_security_receipt")
         if type(recovery_plan) is not dict or not recovery_plan:
             raise Rejected("campaign_recovery_plan")
@@ -99,6 +107,11 @@ def publish_original(
         statistics = statistical.capture(
             root, state, statistical_pin=statistical_pin, **recovery_inputs
         )
+        if collect:
+            measurement_pin = object_id(inventory.start(root, isolation_pin=isolation_pin))
+            if measurement_pin in measurement_pins:
+                raise Rejected("campaign_inventory_measurement")
+            measurement_pins += (measurement_pin,)
         pin = capture_recovery(root, state, key=key, **recovery_inputs)
     recovery.stop_owned(state)
     if storage_bootstrap.validate(state) != marker:
@@ -108,9 +121,23 @@ def publish_original(
     if isolated:
         recovery_inputs.update(receipt_pin=object_id(pin), offline_pin=offline)
         verified = verify_recovery(root, state, **recovery_inputs)
-        if on_originals is not None:
+        if collect:
             require_fields(verified, ("recovery_pins", "bundle_pin"))
             recovery_snapshot = canonical(verified)
+            inventory_proof = inventory.finish(
+                root,
+                state,
+                owner=owner,
+                plan=recovery_plan,
+                isolation_pin=isolation_pin,
+                measurement_pin=measurement_pin,
+                offline_pin=offline,
+            )
+            require_fields(inventory_proof, ("receipt_pin", "plan"))
+            if canonical(inventory_proof["plan"]) != canonical(recovery_plan):
+                raise Rejected("campaign_inventory_plan")
+            inventory_pin = _archive_pin(inventory_proof, measurement_pins)
+            inventory_snapshot = canonical(inventory_proof)
         proof = security.finish(
             root,
             state,
@@ -138,14 +165,19 @@ def publish_original(
     if isolated:
         rechecked = verify_recovery(root, state, **recovery_inputs)
         security.recheck(root, state, owner=owner, proof=proof, offline_pin=offline)
+        if collect:
+            checked = inventory.recheck(
+                root, state, owner=owner, proof=inventory_proof, offline_pin=offline
+            )
+            if checked is not None or canonical(inventory_proof) != inventory_snapshot:
+                raise Rejected("campaign_inventory_readback")
         statistical.recheck(root, state, owner=owner, proof=statistics)
-        if on_originals is not None:
+        if collect:
             if canonical(rechecked) != recovery_snapshot:
                 raise Rejected("campaign_recovery_readback")
-            measurement_pins = (security_pin, statistical_pin)
             originals = witness.validate_originals(
                 dict(
-                    schema_version=1,
+                    schema_version=3,
                     release_ready=False,
                     freeze_pin=owner.get("freeze_pin"),
                     isolation_pin=isolation_pin,
@@ -153,11 +185,19 @@ def publish_original(
                     offline_pin=offline,
                     security_pin=_archive_pin(proof, measurement_pins),
                     statistical_pin=_archive_pin(statistics, measurement_pins),
+                    decision_pin=decision_pin,
+                    inventory_pin=inventory_pin,
                     **rechecked,
                 )
             )
+            # The private measurement pins are outside the witness schema.
+            recovery_archives = {originals["bundle_pin"]}
+            for group in originals["recovery_pins"].values():
+                recovery_archives.update(group.values())
+            if not recovery_archives.isdisjoint(measurement_pins):
+                raise Rejected("campaign_archive_receipt")
     authorize()
     _remaining(root, state, prepared)
-    if on_originals is not None:
+    if collect:
         on_originals(originals)
     return result

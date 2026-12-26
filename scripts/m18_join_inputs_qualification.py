@@ -139,6 +139,7 @@ class JoinInputs(unittest.TestCase):
             "producer_statistical_pin",
             "producer_controller_pins",
             "producer_decision_pin",
+            "producer_inventory_pin",
             *(r + "_archive" for r in GROUPS),
         ):
             with self.subTest(name=name):
@@ -146,14 +147,22 @@ class JoinInputs(unittest.TestCase):
         self.reject(dict(schema_version=1, kwargs=self.doc))
 
     def test_join_document_cannot_supply_the_operators_producer_receipts(self):
-        pins = tags(("producer_security_pin", "producer_statistical_pin", "producer_decision_pin"))
+        pins = tags(
+            (
+                "producer_security_pin",
+                "producer_statistical_pin",
+                "producer_decision_pin",
+                "producer_inventory_pin",
+            )
+        )
         pins["producer_controller_pins"] = tags(("isolation", "intake"))
         self.reject(self.doc | pins)
         for name, pin in pins.items():
             with self.subTest(name=name):
                 self.reject(self.doc | {name: pin})
-                for group in ("security_pins", "adversarial_pins", "isolation_pins", "intake_pins"):
-                    self.reject(self.doc | {group: self.doc[group] | {name: pin}})
+                for group, fields in self.doc.items():
+                    if group.endswith(("_pins", "_owner")):
+                        self.reject(self.doc | {group: fields | {name: pin}})
 
     def test_every_group_requires_exact_pins(self):
         for name, value in self.doc.items():
@@ -231,6 +240,7 @@ class JoinInputs(unittest.TestCase):
             "expected_draft_pin",
             "producer_controller_pins",
             "producer_decision_pin",
+            "producer_inventory_pin",
             *producers,
         }
         self.assertEqual(set(ASSEMBLE.parameters), {"root", *result, *external})
@@ -244,4 +254,6 @@ class JoinInputs(unittest.TestCase):
         producers["producer_controller_pins"] = tags(("isolation", "intake"))
         ASSEMBLE.bind(STATE.parent, **result, **producers)
         producers["producer_decision_pin"] = digest(b"decision")
+        ASSEMBLE.bind(STATE.parent, **result, **producers)
+        producers["producer_inventory_pin"] = digest(b"inventory")
         ASSEMBLE.bind(STATE.parent, **result, **producers)

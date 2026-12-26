@@ -17,10 +17,13 @@ class RecoveryHandoff(unittest.TestCase):
     def test_original_archives_must_survive_remote_handoff(self):
         self.run_handoff(substitute=True)
 
+    def test_inventory_refusal_withholds_even_intact_recovery_archives(self):
+        self.run_handoff(substitute=False, inventory_error=True)
+
     def test_verified_originals_match_both_archives_and_local_copy(self):
         self.run_handoff(substitute=False)
 
-    def run_handoff(self, *, substitute):
+    def run_handoff(self, *, substitute, inventory_error=False):
         from scripts import ci_campaign_publish as publish
         from scripts.ci_recovery_campaign_qualification import ArchiveVerification
 
@@ -70,10 +73,15 @@ class RecoveryHandoff(unittest.TestCase):
             sealed={k: dict(context=context) for k in publish.control.PHASES},
         )
         values = fx.values | dict(proposal_issued_at=900, captured_at=999, proposal_expires_at=4000)
+        decision_pin = digest(b"decision original")
+        measurement_pin = digest(b"inventory measurement")
+        inventory_proof = dict(receipt_pin=digest(b"inventory archive"), plan=fx.plan)
         received = []
         outcome = (
             self.assertRaisesRegex(Rejected, "digest-mismatch") if substitute else nullcontext()
         )
+        if inventory_error:
+            outcome = self.assertRaisesRegex(Rejected, "inventory readback")
         with (
             patch.object(publish.guard, "authorize"),
             patch.object(publish.cluster_owner, "cleanup"),
@@ -95,6 +103,14 @@ class RecoveryHandoff(unittest.TestCase):
             patch.object(publish.security, "recheck"),
             patch.object(publish.statistical, "capture", return_value={"receipt_pin": "5" * 64}),
             patch.object(publish.statistical, "recheck"),
+            patch.object(publish.inventory, "start", return_value=measurement_pin) as start,
+            patch.object(publish.inventory, "finish", return_value=inventory_proof) as finish,
+            patch.object(
+                publish.inventory,
+                "recheck",
+                return_value=None,
+                side_effect=Rejected("inventory readback") if inventory_error else None,
+            ) as recheck,
             patch.object(publish.handoff, "publish", side_effect=upload) as mutation,
         ):
             with outcome:
@@ -112,17 +128,37 @@ class RecoveryHandoff(unittest.TestCase):
                     isolation_pin="9" * 64,
                     security_pin=digest(b"security original"),
                     statistical_pin=digest(b"statistical original"),
+                    decision_pin=decision_pin,
                     recovery_plan=fx.plan,
                     on_originals=received.append,
                 )
             capture.assert_called_once()
+            start.assert_called_once_with(fx.root, isolation_pin="9" * 64)
+            finish.assert_called_once_with(
+                fx.root,
+                fx.state,
+                owner=fx.owner,
+                plan=fx.plan,
+                isolation_pin="9" * 64,
+                measurement_pin=measurement_pin,
+                offline_pin="7" * 64,
+            )
             mutation.assert_called_once()
             self.assertEqual([reader.call_count for reader in fx.replays.values()], [2, 2])
         if substitute:
+            recheck.assert_not_called()
+        else:
+            recheck.assert_called_once_with(
+                fx.root, fx.state, owner=fx.owner, proof=inventory_proof, offline_pin="7" * 64
+            )
+        if substitute or inventory_error:
             self.assertFalse(received)
         else:
             self.assertEqual(result, ("public", {}))
             self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["schema_version"], 3)
+            self.assertEqual(received[0]["decision_pin"], decision_pin)
+            self.assertEqual(received[0]["inventory_pin"], inventory_proof["receipt_pin"])
             self.assertTrue(received[0]["recovery_pins"] == fx.pins)
             bundle_pin = digest((fx.state / job.bundle.FILE).read_bytes())
             self.assertTrue(received[0]["bundle_pin"] == bundle_pin)

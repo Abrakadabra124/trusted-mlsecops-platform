@@ -14,6 +14,7 @@ from scripts import ci_operator_tip as operator
 from scripts import ci_origin_backup as backup
 from scripts import ci_original_controller as controller
 from scripts import ci_original_decisions as decisions
+from scripts import ci_original_inventory as inventory
 from scripts import ci_original_security as security
 from scripts import ci_original_statistical as statistical
 from scripts import ci_primary_carrier as carrier
@@ -120,7 +121,8 @@ def _security_group(root, views, plan_pin, receipt_pin, statistical_pin=None):
     options = dict(security_archive=archive, security_pins=pins)
     if statistical_pin is not None:
         options.update(_statistics_group(state, criteria, record, statistical_pin))
-    return options
+    # The operator pins the whole file. Producer receipts bind only its canonical criteria.
+    return options, expected["criteria_sha256"]
 
 
 def _from_bundle(
@@ -135,6 +137,7 @@ def _from_bundle(
     statistical_pin=None,
     isolation_pin=None,
     decision_pin=None,
+    inventory_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     trusted_pins = decode(canonical(pins), 4096)
@@ -153,6 +156,7 @@ def _from_bundle(
             statistical_pin=statistical_pin,
             isolation_pin=isolation_pin,
             decision_pin=decision_pin,
+            inventory_pin=inventory_pin,
         )
 
 
@@ -177,11 +181,13 @@ def _join(
     statistical_pin=None,
     isolation_pin=None,
     decision_pin=None,
+    inventory_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     _need(statistical_pin is None or security_pin is not None)
     _need(isolation_pin is None or statistical_pin is not None)
     _need(decision_pin is None or isolation_pin is not None)
+    _need(inventory_pin is None or decision_pin is not None)
     options = {}
     if recovery_pins is not None:
         # Same two pin maps as ci_recovery_campaign.capture. Neither receiver
@@ -198,7 +204,10 @@ def _join(
     final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
     if security_pin is not None:
         _need(recovery_pins is not None and private is not None)
-        options.update(_security_group(root, views, plan_pin, security_pin, statistical_pin))
+        group, criteria_sha256 = _security_group(
+            root, views, plan_pin, security_pin, statistical_pin
+        )
+        options.update(group)
         options["producer_security_pin"] = security_pin
     if isolation_pin is not None:
         serving = views["serving"]["owner"]
@@ -217,6 +226,24 @@ def _join(
                     root, owner=owner, isolation_pin=isolation_pin, decision_pin=decision_pin
                 )
             )
+        if inventory_pin is not None:
+            group = inventory.inputs(
+                root,
+                owner=owner,
+                isolation_pin=isolation_pin,
+                inventory_pin=inventory_pin,
+                offline_pin=views["serving"]["producer_offline_pin"],
+                criteria_sha256=criteria_sha256,
+            )
+            require_fields(group, ("inventory_archive", "inventory_pins", "producer_inventory_pin"))
+            require_fields(group["inventory_pins"], combined.inventory.FIELDS)
+            _need(group["producer_inventory_pin"] == inventory_pin)
+            final.same(
+                group["inventory_pins"]["workspace"],
+                options["security_pins"]["workspace"],
+                "parallel-inventory-workspace",
+            )
+            options.update(group)
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
     # Claim the attempt once. Even an interrupted first import must never be
@@ -258,6 +285,9 @@ def _join(
         if decision_pin is not None:
             final.pinned(safe_child(root / ".runtime", decisions.RECEIPT), decision_pin)
             expected.update(M06=options["repeat_pin"], M10=options["promotion_pin"])
+        if inventory_pin is not None:
+            final.pinned(safe_child(root / ".runtime", inventory.RECEIPT), inventory_pin)
+            expected["M19"] = options["inventory_pins"]["report"]
         store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
         draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
         final.same(draft["reports"], expected, "parallel-draft-reports")
@@ -268,7 +298,7 @@ def _from_witness(root, views, plan_pin, *, key, originals):
     # The ordinary bundle reader checks the signed receiver pair. Its security reader
     # then reopens these exact bytes against the owner, pre-registered plan and stop.
     originals = ci_tip_witness.validate_originals(originals)
-    extra = {"decision_pin": originals["decision_pin"]} if originals["schema_version"] == 2 else {}
+    extra = {k: originals[k] for k in ("decision_pin", "inventory_pin") if k in originals}
     path = safe_child(root / ".runtime", security.ARCHIVE_RECEIPT)
     record = decode(final.pinned(path, originals["security_pin"]))
     context = {
@@ -398,7 +428,7 @@ def main(arguments=None):
         )
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
-        _need("CANDIDATE_DECISION_PIN" not in env)
+        _need({"CANDIDATE_DECISION_PIN", "CANDIDATE_INVENTORY_PIN"}.isdisjoint(env))
         from_witness = args == ["assemble-from-witness"]
         _need(not from_witness or MANUAL_PINS.isdisjoint(env))
         statistics = args == ["assemble-with-statistics"]

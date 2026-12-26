@@ -403,16 +403,103 @@ class AllReports(unittest.TestCase):
         )
         return paths, options
 
-    def decision_receipt(self):
+    def decision_receipt(self, *, include_inventory=False):
         from scripts import ci_decision_campaign
 
         _, options = self.controller_receipts()
-        for name in ("inventory_archive", "inventory_pins", "review_archive", "review_pin"):
-            del self.args[name]
+        del self.args["review_archive"], self.args["review_pin"]
+        if not include_inventory:
+            del self.args["inventory_archive"], self.args["inventory_pins"]
         path = self.state / ci_decision_campaign.RECEIPT
         write_json(path, dict(pins=self.group("repeat") | self.group("promotion")))
         options["producer_decision_pin"] = digest(path.read_bytes())
         return path, options
+
+    def inventory_receipt(self):
+        decision, options = self.decision_receipt(include_inventory=True)
+        path = self.state / "evidence/ci-original-inventory-archive.private.json"
+        write_json(path, dict(pins=self.args["inventory_pins"]))
+        options["producer_inventory_pin"] = digest(path.read_bytes())
+        return decision, path, options
+
+    def test_inventory_pin_is_validated_before_reading_inputs(self):
+        _, _, options = self.inventory_receipt()
+        with patch.object(final, "pinned", side_effect=AssertionError("premature read")):
+            for bad in (False, "", "a" * 63, "A" * 64, "../other"):
+                with self.subTest(bad=bad):
+                    self.reject_before_publication(
+                        Rejected,
+                        "storage_object_id_invalid",
+                        **dict(options, producer_inventory_pin=bad),
+                    )
+        combined.serving.replay.assert_not_called()
+
+    def test_inventory_pin_requires_decision_and_complete_inventory_before_reading_inputs(self):
+        _, _, options = self.inventory_receipt()
+        with patch.object(final, "pinned", side_effect=AssertionError("premature read")):
+            self.check_decision_dependencies(options)
+            for missing in (
+                dict(producer_decision_pin=None),
+                dict(inventory_archive=None, inventory_pins=None),
+            ):
+                with self.subTest(missing=missing):
+                    self.reject_before_publication(
+                        final.Invalid, "combined-missing-producer-inventory", **(options | missing)
+                    )
+            for name in ("inventory_archive", "inventory_pins"):
+                with self.subTest(missing=name):
+                    self.reject_before_publication(
+                        final.Invalid, "combined-partial-group", **options, **{name: None}
+                    )
+        combined.serving.replay.assert_not_called()
+
+    def test_foreign_inventory_pin_blocks_first_write(self):
+        _, _, options = self.inventory_receipt()
+        self.reject_before_publication(
+            final.Invalid,
+            "digest-mismatch",
+            **dict(options, producer_inventory_pin=digest(b"foreign inventory")),
+        )
+
+    def test_inventory_receipt_loss_during_replay_blocks_first_write(self):
+        _, path, options = self.inventory_receipt()
+
+        def remove(*args, **kwargs):
+            path.unlink()
+            return {}
+
+        self.readers["inventory"].side_effect = remove
+        self.reject_before_publication(final.Missing, "material-missing", **options)
+        self.clean.assert_called_once()
+
+    def test_inventory_receipt_replacement_after_decision_check_blocks_first_write(self):
+        decision, path, options = self.inventory_receipt()
+        pinned = final.pinned
+
+        def replace(target, *args, **kwargs):
+            raw = pinned(target, *args, **kwargs)
+            if target == decision:
+                path.write_bytes(b"changed")
+            return raw
+
+        with patch.object(final, "pinned", side_effect=replace):
+            self.reject_before_publication(final.Invalid, "digest-mismatch", **options)
+
+    def test_inventory_originals_preserve_exactly_21_reports_and_legacy_format(self):
+        _, path, options = self.inventory_receipt()
+        pin = options["producer_inventory_pin"]
+        with patch.object(final, "pinned", wraps=final.pinned) as checked:
+            result = self.assemble(**options)
+        checked.assert_any_call(path, pin)
+        self.readers["inventory"].assert_called_once()
+        draft, receipt = self.read_draft(result)
+        self.assertEqual(len(draft["reports"]), 21)
+        self.assertEqual(draft["reports"], {g: p for g, p in self.pins.items() if g != "M22"})
+        self.assertEqual(receipt["inventory_reports"], self.args["inventory_pins"])
+        self.assertNotIn("review_reports", receipt)
+        self.assertNotIn(pin.encode(), canonical([result, draft, receipt]))
+        self.assertEqual(self.assemble(**options), result)
+        self.assertEqual(self.assemble(expected_draft_pin=result["index_sha256"]), result)
 
     def test_decision_pin_is_validated_before_reading_inputs(self):
         _, options = self.decision_receipt()
@@ -428,6 +515,9 @@ class AllReports(unittest.TestCase):
 
     def test_decision_pin_requires_controller_and_all_eight_groups_before_replay(self):
         _, options = self.decision_receipt()
+        self.check_decision_dependencies(options)
+
+    def check_decision_dependencies(self, options):
         for name in (
             "producer_controller_pins",
             "producer_security_pin",

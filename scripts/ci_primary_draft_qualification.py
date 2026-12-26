@@ -62,6 +62,7 @@ class ParallelRead(unittest.TestCase):
             tip_folder=Path("outside"),
             config=self.config,
         )
+        self.read_record = draft.operator.read_record
         self.tip = self.enterContext(
             patch.object(draft.operator, "read_record", return_value=(terminal.TIP, None))
         )
@@ -410,7 +411,80 @@ class ParallelRead(unittest.TestCase):
             )
         self.assertFalse(self.output.exists())
 
-    def test_decision_pin_is_accepted_only_from_the_v2_witness(self):
+    def test_inventory_cannot_be_supplied_by_the_operator(self):
+        pin = digest(b"operator")
+        for field in ("decision_pin", "inventory_pin"):
+            for mode in (False, True):
+                with self.subTest(field=field, witness=mode), self.assertRaises(TypeError):
+                    self.draft.assemble(self.root, **self.opts, from_witness=mode, **{field: pin})
+                config = self.config | {field: pin}
+                with self.subTest(config=field, witness=mode), self.assertRaises(Rejected):
+                    self.draft.assemble(
+                        self.root, **(self.opts | dict(config=config)), from_witness=mode
+                    )
+        self.tip.assert_not_called()
+        with (
+            patch.object(self.draft, "PrivateClient") as private,
+            patch.object(self.draft, "assemble") as operation,
+        ):
+            for mode, env in (
+                ("assemble", {}),
+                ("assemble-with-statistics", self._statistics_env()),
+                ("assemble-from-witness", {}),
+            ):
+                for value in ("", pin):
+                    with self.subTest(mode=mode, empty=not value):
+                        self.assertEqual(
+                            self._command(env | dict(CANDIDATE_INVENTORY_PIN=value), [mode]),
+                            (1, "primary_draft=refused"),
+                        )
+            private.assert_not_called()
+            operation.assert_not_called()
+
+    def test_signed_v3_forwards_both_pins_and_rejects_downgrade_or_tampering(self):
+        from tempfile import TemporaryDirectory
+
+        from mlsecops.contracts import atomic_write
+
+        parent = Path(self.enterContext(TemporaryDirectory())).resolve()
+        folder = parent / "tip"
+        folder.mkdir(mode=0o700)
+        self.opts["tip_folder"] = folder
+        signer = parent / "synthetic.pem"
+        self.config["trusted_public"] = signing.create_key(signer)
+        proof = self._witness() | dict(
+            schema_version=3, decision_pin=digest(b"decisions"), inventory_pin=digest(b"M19")
+        )
+        path = self.root / ".runtime" / self.draft.security.ARCHIVE_RECEIPT
+        self.addCleanup(path.unlink, missing_ok=True)
+        fields = ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
+        atomic_write(path, canonical({k: proof[k] for k in fields}) + b"\n")
+        proof["security_pin"] = digest(path.read_bytes())
+        context = {k: self.config[k] for k in self.draft.operator.FIELDS}
+        raw = self.draft.ci_tip_witness.seal(
+            terminal.TIP, originals=proof, key=campaign.KEY, key_path=signer, **context
+        )
+        tip = folder / self.draft.operator.FILE
+        atomic_write(tip, raw, mode=0o600)
+        self.tip.side_effect = self.read_record
+        with patch.object(self.draft, "_from_bundle") as read:
+            with self.assertRaises(Rejected):
+                self.draft.assemble(self.root, **self.opts)
+            read.assert_not_called()
+            self.journal.assert_not_called()
+            self.assertIs(
+                self.draft.assemble(self.root, from_witness=True, **self.opts), read.return_value
+            )
+            self.assertEqual(self.fx.replayed, ["shared", "serving"])
+            self.assertEqual(read.call_count, 1)
+            for name in ("decision_pin", "inventory_pin"):
+                self.assertEqual(read.call_args.kwargs[name], proof[name])
+            atomic_write(tip, raw[:-1] + bytes([raw[-1] ^ 1]), mode=0o600)
+            with self.assertRaises(Rejected):
+                self.draft.assemble(self.root, from_witness=True, **self.opts)
+            self.assertEqual(read.call_count, 1)
+
+    def test_decision_and_inventory_pins_require_their_signed_version(self):
         proof = self._witness()
         fields = ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
         path = self.root / ".runtime" / self.draft.security.ARCHIVE_RECEIPT
@@ -419,11 +493,18 @@ class ParallelRead(unittest.TestCase):
         path.write_bytes(canonical({k: proof[k] for k in fields}) + b"\n")
         proof["security_pin"] = digest(path.read_bytes())
         pin = digest(b"decisions")
+        inventory_pin = digest(b"M19")
         with patch.object(self.draft, "_from_bundle") as read:
             for change in (
                 dict(schema_version=2),
                 dict(decision_pin=pin),
                 dict(schema_version=2, decision_pin=proof["bundle_pin"]),
+                dict(inventory_pin=inventory_pin),
+                dict(schema_version=2, decision_pin=pin, inventory_pin=inventory_pin),
+                dict(schema_version=3, decision_pin=pin),
+                dict(schema_version=3, inventory_pin=inventory_pin),
+                dict(schema_version=3, decision_pin=pin, inventory_pin=pin),
+                dict(schema_version=3, decision_pin=pin, inventory_pin=proof["security_pin"]),
             ):
                 with self.subTest(fields=tuple(change)), self.assertRaises(Rejected):
                     self.draft._from_witness(
@@ -439,6 +520,7 @@ class ParallelRead(unittest.TestCase):
                 self.draft.assemble(self.root, from_witness=True, **self.opts), read.return_value
             )
             self.assertEqual(read.call_args.kwargs["decision_pin"], pin)
+            self.assertNotIn("inventory_pin", read.call_args.kwargs)
         with (
             patch.object(self.draft, "PrivateClient") as private,
             patch.object(self.draft, "assemble") as operation,
@@ -684,11 +766,15 @@ class RecoveryJoin(unittest.TestCase):
 
     def setUp(self):
         from scripts import ci_primary_draft as draft
-        from scripts import m18_all_reports_qualification as reports
 
         self.draft = draft
         self.statistical_check = draft.combined.adversarial.check
-        fx = self.fx = reports.AllReports()
+
+    def prepare(self, fixture=None):
+        from scripts import m18_all_reports_qualification as reports
+
+        draft = self.draft
+        fx = self.fx = fixture or reports.AllReports()
         self.addCleanup(fx.doCleanups)
         with patch.object(reports, "ROOT", None):
             fx.setUp()
@@ -723,6 +809,7 @@ class RecoveryJoin(unittest.TestCase):
         )
 
     def test_partial_recovery_never_falls_back_to_eight(self):
+        self.prepare()
         for pins in (
             {},
             {"M16": self.pins["M16"]},
@@ -735,14 +822,92 @@ class RecoveryJoin(unittest.TestCase):
                 self.join(pins)
         self.assertFalse(self.fx.output.exists())
 
+    def test_inventory_requires_a_decision_before_claiming_the_pair(self):
+        self.prepare()
+        with self.assertRaises(Rejected):
+            self.draft._join(
+                self.fx.root,
+                self.views,
+                self.fx.args["plan_pin"],
+                inventory_pin=digest(b"M19"),
+            )
+        self.assertFalse((self.fx.state / self.draft.STORE).exists())
+        self.assertFalse(self.fx.output.exists())
+
     def test_local_copy_reopens_ten_after_both_originals_are_gone(self):
+        self.prepare()
         self.exercise_bundle(secured=False)
 
     def test_security_archive_and_bundle_reopen_eleven_without_fallback(self):
+        self.prepare()
         self.exercise_bundle(secured=True)
 
     def test_producer_statistics_require_two_originals_with_the_same_isolation(self):
+        from scripts import ci_inventory_replay_qualification as fleet
+
+        check = fleet.SignedEvidence()
+        self.addCleanup(check.doCleanups)
+        check.with_four_deployments(self.capture_inventory)
+
+    def capture_inventory(self, root, *, owner, measured, plan):
+        """Use the fleet's frozen candidate for all three versions of the same draft."""
+        import shutil
+
+        from scripts import m18_all_reports_qualification as reports
+
+        draft = self.draft
+        replay = draft.inventory.replay
+        state = root / ".runtime"
+        values, _ = replay._original(root, state, owner)
+        pins = replay.capture(root, owner=owner, measured=measured)
+        frozen = draft.final.pinned(state / draft.combined.transfer.RECEIPT, owner["freeze_pin"])
+
+        class FleetReports(reports.AllReports):
+            def stub(self, module, name, result=None):
+                # The fleet controls the source check and supplies a real M19 verifier.
+                if (module, name) in ((draft.final, "clean"), (replay.retention, "_verify")):
+                    return getattr(module, name)
+                return super().stub(module, name, result)
+
+            def base_archives(self):
+                self.owner = owner
+                self.values.update(
+                    values,
+                    model=values["model_sha256"],
+                    model_digest=values["model_sha256"],
+                    release_subject=values["subject_sha256"],
+                    image=values["image_id"],
+                    policy_digest=values["policy"],
+                )
+                for field in ("cases", "artifacts"):
+                    self.plan[field]["M19"] = plan[field]["M19"]
+                for name, gates in reports.GROUPS.items():
+                    if name == "inventory":
+                        continue
+                    if name in ("shared", "serving"):
+                        draft.final.retain(self.archives[name], frozen)
+                    for gate in gates:
+                        report = self.reports[gate]
+                        for key in report["input_digests"].keys() & self.values.keys():
+                            report["input_digests"][key] = self.values[key]
+                        self.pins[gate] = draft.final.retain(
+                            self.archives[name], canonical(report) + b"\n"
+                        )
+                self.pins["M19"] = pins["report"]
+                super().base_archives()
+
+        fx = FleetReports()
+        with (
+            patch.object(reports.criteria, "REV", values["source_revision"]),
+            patch.object(reports.criteria, "SOURCE", values["source_fingerprint"]),
+        ):
+            self.prepare(fx)
+        shutil.copytree(root / "policies", fx.root / "policies")
+        shutil.copytree(state / replay.retention.STORE, fx.state / replay.retention.STORE)
+        fx.args["security_pins"]["workspace"] = pins["workspace"]
+        fx.args["inventory_pins"] = pins
         self.exercise_bundle(secured=True, statistics=True)
+        return pins
 
     def controller_receipts(self, owner):
         from scripts import ci_original_controller as controller
@@ -801,11 +966,15 @@ class RecoveryJoin(unittest.TestCase):
                 read_record(schema_version=2, decision_pin=pin)
         pin = decisions.producer.put(fx.state, name, record)
         v2 = dict(schema_version=2, decision_pin=pin)
+        with self.assertRaises(Rejected):
+            read_record(schema_version=3, decision_pin=pin, inventory_pin=digest(b"absent M19"))
         result = read_record(**v2)
         self.assertEqual(read_record(**v2), result)
         joined, _ = fx.read_draft(result)
         self.assertEqual(joined["reports"], complete["reports"] | pins)
         self.assertEqual(len(joined["reports"]), 20)
+        self.inventory_witness(owner, retained, read_record, pin, result, joined["reports"])
+        self.assertEqual(read_record(**v2), result)
         for source in (fx.state / name, *paths):
             original = source.read_bytes()
             source.unlink()
@@ -813,6 +982,106 @@ class RecoveryJoin(unittest.TestCase):
                 read_record(**v2)
             self.assertFalse(source.exists())
             source.write_bytes(original)
+
+    def inventory_witness(self, owner, retained, read_record, decision_pin, v2, reports):
+        fx, draft = self.fx, self.draft
+        inventory = draft.inventory
+        pins = fx.args["inventory_pins"]
+        self.assertEqual(set(pins), {"report", "primary", "fleet_inputs", "workspace", "sql"})
+        self.assertNotEqual(retained["criteria_sha256"], fx.args["plan_pin"])
+        context = dict(
+            schema_version=1,
+            run_owner=owner["run_owner"],
+            freeze_pin=owner["freeze_pin"],
+            isolation_pin=retained["isolation_pin"],
+            release_ready=False,
+        )
+        measured = {k: pins[k] for k in inventory.replay.MEASURED}
+        measurement_pin = inventory.producer.put(
+            fx.state, inventory.campaign.RECEIPT, dict(context, measured=measured)
+        )
+        record = dict(
+            context,
+            measurement_pin=measurement_pin,
+            offline_pin=retained["offline_pin"],
+            criteria_sha256=retained["criteria_sha256"],
+            status="inconclusive",
+            pins=pins,
+            count=14,
+        )
+
+        def save(**changes):
+            pin = inventory.producer.put(fx.state, inventory.RECEIPT, record | changes)
+            return dict(schema_version=3, decision_pin=decision_pin, inventory_pin=pin)
+
+        with patch.object(draft.combined, "assemble_draft") as combine:
+            for change in (
+                dict(criteria_sha256=fx.args["plan_pin"]),
+                dict(offline_pin=digest(b"other stop")),
+                dict(isolation_pin=digest(b"other isolation")),
+                dict(freeze_pin=digest(b"other freeze")),
+                dict(pins=dict(pins, primary=digest(b"other primary"))),
+            ):
+                with self.subTest(mismatch=next(iter(change))), self.assertRaises(Rejected):
+                    read_record(**save(**change))
+            v3 = save()
+            security_path = fx.state / draft.security.ARCHIVE_RECEIPT
+            original = security_path.read_bytes()
+            security = decode(original)
+            security["pins"]["workspace"] = digest(b"other workspace")
+            security_path.write_bytes(canonical(security) + b"\n")
+            with self.assertRaisesRegex(Rejected, "parallel-inventory-workspace"):
+                read_record(**v3, security_pin=digest(security_path.read_bytes()))
+            security_path.write_bytes(original)
+            combine.assert_not_called()
+
+        result = read_record(**v3)
+        self.assertEqual(read_record(**v3), result)
+        joined, receipt = fx.read_draft(result)
+        self.assertEqual(joined["reports"], reports | {"M19": pins["report"]})
+        self.assertEqual(set(joined["reports"]), set(draft.final.CHILDREN) - {"M22"})
+        self.assertEqual(len(joined["reports"]), 21)
+        self.assertEqual(receipt["inventory_reports"], pins)
+        with (
+            patch.object(draft.combined, "assemble_draft", return_value=v2) as combine,
+            self.assertRaisesRegex(Rejected, "parallel-draft-reports"),
+        ):
+            read_record(**v3)
+        self.assertEqual(combine.call_count, 1)
+        self.assertEqual(combine.call_args.kwargs["producer_inventory_pin"], v3["inventory_pin"])
+
+        path = fx.state / inventory.RECEIPT
+        original = path.read_bytes()
+
+        def change_after_replay(*args, **kwargs):
+            path.write_bytes(original + b" ")
+            return result
+
+        with (
+            patch.object(draft.combined, "assemble_draft", side_effect=change_after_replay),
+            self.assertRaisesRegex(Rejected, "digest-mismatch"),
+        ):
+            read_record(**v3)
+        path.write_bytes(original)
+        archive = fx.state / draft.combined.inventory.STORE
+        objects = archive / draft.combined.transfer.CAS
+        report = decode(draft.final.blob(archive, pins["report"]))
+        for source in (
+            path,
+            fx.state / inventory.campaign.RECEIPT,
+            fx.state / draft.decisions.RECEIPT,
+            archive,
+            objects / pins["report"],
+            objects / report["artifact_hashes"]["previous_fleet_journal"],
+        ):
+            lost = source.rename(fx.state / "missing-original")
+            try:
+                with self.subTest(lost=source.name), self.assertRaises(Rejected):
+                    read_record(**v3)
+                self.assertFalse(source.exists())
+            finally:
+                lost.rename(source)
+        self.assertEqual(read_record(**v3), result)
 
     def exercise_bundle(self, *, secured, statistics=False):
         import shutil
@@ -822,7 +1091,7 @@ class RecoveryJoin(unittest.TestCase):
         fx = self.fx
         bundle = self.draft.bundle
         for view in self.views.values():
-            view["owner"]["run_owner"] = OWNER.copy()
+            view["owner"]["run_owner"] = fx.owner["run_owner"] if statistics else OWNER.copy()
         owner = self.views["serving"]["owner"]
         for gate, role in (("M16", "canary"), ("M17", "recovery")):
             pin = fx.pins[gate]
@@ -1102,6 +1371,7 @@ class RecoveryJoin(unittest.TestCase):
             assemble()
 
     def test_local_copy_is_exclusive_and_refusal_precedes_pair_creation(self):
+        self.prepare()
         fx = self.fx
         with patch.object(
             self.draft.bundle, "restored", side_effect=Rejected("untrusted-local")
@@ -1120,6 +1390,7 @@ class RecoveryJoin(unittest.TestCase):
         self.assertFalse((fx.state / self.draft.STORE).exists())
 
     def test_foreign_recovery_and_substitution_of_a_previous_eight_are_rejected(self):
+        self.prepare()
         fx = self.fx
         fx.readers["recovery"].side_effect = Rejected("foreign-attempt")
         with self.assertRaisesRegex(Rejected, "foreign-attempt"):
@@ -1135,6 +1406,7 @@ class RecoveryJoin(unittest.TestCase):
     def test_ten_reports_after_removing_both_sources_and_refusal_on_loss(self):
         import shutil
 
+        self.prepare()
         fx = self.fx
         eight = self.draft._join(fx.root, self.views, fx.args["plan_pin"])
         original, _ = fx.read_draft(eight)

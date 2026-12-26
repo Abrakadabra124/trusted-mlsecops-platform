@@ -5,7 +5,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
-from itertools import combinations
+from itertools import combinations, permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -41,6 +41,15 @@ ORIGINALS = dict(
     statistical_pin=digest(b"statistical archive receipt"),
 )
 ORIGINALS_V2 = ORIGINALS | dict(schema_version=2, decision_pin=digest(b"decision archive receipt"))
+ORIGINALS_V3 = ORIGINALS_V2 | dict(
+    schema_version=3, inventory_pin=digest(b"inventory archive receipt")
+)
+RECORD_FIELDS = (
+    {},
+    {"originals": ORIGINALS},
+    {"originals": ORIGINALS_V2},
+    {"originals": ORIGINALS_V3},
+)
 
 
 class TipWitnessTests(unittest.TestCase):
@@ -134,42 +143,78 @@ class TipWitnessTests(unittest.TestCase):
         sign.assert_not_called()
         self.assert_record_refused(dict(binding=self.binding, tip=TIP, originals=invalid))
 
-    def test_v2_requires_exact_fields_and_strict_version_and_pin_types(self):
-        for version in (None, False, True, 0, 1, 2.0, "2", 3, [], {}):
-            with self.subTest(version=version):
-                self.assert_originals_refused(ORIGINALS_V2 | {"schema_version": version})
-        for field in ORIGINALS_V2:
+    def test_each_version_requires_its_own_exact_fields_and_integer_version(self):
+        for originals in (ORIGINALS, ORIGINALS_V2, ORIGINALS_V3):
+            expected = originals["schema_version"]
+            wrong_types = (None, False, True, float(expected), str(expected), [], {})
+            with self.subTest(schema=expected):
+                for version in (0, 1, 2, 3, 4, *wrong_types):
+                    if type(version) is int and version == expected:
+                        continue
+                    with self.subTest(version=version):
+                        self.assert_originals_refused(originals | {"schema_version": version})
+                self.check_exact_fields(originals)
+        # An inventory receipt alone cannot replace the decision receipt in any schema.
+        for version in (1, 2, 3):
+            with self.subTest(inventory_only=version):
+                self.assert_originals_refused(
+                    ORIGINALS
+                    | dict(schema_version=version, inventory_pin=ORIGINALS_V3["inventory_pin"])
+                )
+
+    def check_exact_fields(self, originals):
+        for field in originals:
             with self.subTest(missing=field):
-                self.assert_originals_refused({k: v for k, v in ORIGINALS_V2.items() if k != field})
-        for invalid in (None, False, True, 2, [], "A" * 64, "g" * 64, "a" * 63, "a" * 65):
-            with self.subTest(pin_type=type(invalid).__name__):
-                self.assert_originals_refused(ORIGINALS_V2 | {"decision_pin": invalid})
-        self.assert_originals_refused(ORIGINALS_V2 | {"release_ready": 0})
-        self.assert_originals_refused(ORIGINALS_V2 | {"release_ready": True})
-        self.assert_originals_refused(ORIGINALS_V2 | {"extra": digest(b"extra")})
-        recovery = ORIGINALS_V2["recovery_pins"]
-        self.assert_originals_refused(ORIGINALS_V2 | {"recovery_pins": recovery | {"M18": {}}})
+                self.assert_originals_refused({k: v for k, v in originals.items() if k != field})
+        for ready in (None, True, 0, "false", [], {}):
+            with self.subTest(release_ready=ready):
+                self.assert_originals_refused(originals | {"release_ready": ready})
+        self.assert_originals_refused(originals | {"extra": digest(b"extra")})
+        recovery = originals["recovery_pins"]
+        self.assert_originals_refused(originals | {"recovery_pins": recovery | {"M18": {}}})
         for gate, pins in recovery.items():
             with self.subTest(missing=gate):
-                invalid = deepcopy(ORIGINALS_V2)
+                invalid = deepcopy(originals)
                 del invalid["recovery_pins"][gate]
                 self.assert_originals_refused(invalid)
             for field in pins:
                 with self.subTest(gate=gate, missing=field):
-                    invalid = deepcopy(ORIGINALS_V2)
+                    invalid = deepcopy(originals)
                     del invalid["recovery_pins"][gate][field]
                     self.assert_originals_refused(invalid)
-            invalid = deepcopy(ORIGINALS_V2)
+            invalid = deepcopy(originals)
             invalid["recovery_pins"][gate]["extra"] = digest(b"extra")
             self.assert_originals_refused(invalid)
 
-    def test_v2_rejects_every_pair_of_duplicate_pins(self):
-        originals = deepcopy(ORIGINALS_V2)
-        groups = (originals, *originals["recovery_pins"].values())
-        fields = [(group, k) for group in groups for k, v in group.items() if type(v) is str]
-        self.assertEqual(len(fields), 13)
-        for (left, a), (right, b) in combinations(fields, 2):
-            with self.subTest(left=a, right=b), patch.dict(left, {a: right[b]}):
+    def test_each_version_rejects_invalid_pins_and_every_pair_of_duplicate_pins(self):
+        for originals, count in ((ORIGINALS, 12), (ORIGINALS_V2, 13), (ORIGINALS_V3, 14)):
+            with self.subTest(schema=originals["schema_version"]):
+                self.check_pins(deepcopy(originals), count)
+
+    def check_pins(self, originals, count):
+        groups = {"originals": originals, **originals["recovery_pins"]}
+        fields = [
+            (group, name)
+            for group, pins in groups.items()
+            for name, value in pins.items()
+            if type(value) is str
+        ]
+        self.assertEqual(len(fields), count)
+        malformed = ("A" * 64, "g" * 64, "a" * 63, "a" * 65, "a" * 63 + "\n")
+        for group, name in fields:
+            for bad in (None, False, True, 2, 3.0, [], {}, *malformed):
+                with (
+                    self.subTest(group=group, pin=name, invalid=bad),
+                    patch.dict(groups[group], {name: bad}),
+                ):
+                    self.assert_originals_refused(originals)
+        for left, right in combinations(fields, 2):
+            group, name = left
+            other, field = right
+            with (
+                self.subTest(left=left, right=right),
+                patch.dict(groups[group], {name: groups[other][field]}),
+            ):
                 self.assert_originals_refused(originals)
 
     def assert_record_refused(self, record):
@@ -189,21 +234,34 @@ class TipWitnessTests(unittest.TestCase):
         self.assert_record_refused(dict(binding=self.binding, originals=ORIGINALS))
         self.assert_record_refused(dict(tip=TIP, originals=ORIGINALS))
 
+    def test_version_and_inventory_pin_are_only_allowed_inside_originals(self):
+        for fields in RECORD_FIELDS:
+            record = dict(binding=self.binding, tip=TIP, **fields)
+            for name in ("schema_version", "inventory_pin"):
+                extra = {name: ORIGINALS_V3[name]}
+                with self.subTest(
+                    version=fields.get("originals", {}).get("schema_version"), field=name
+                ):
+                    self.assert_record_refused(record | extra)
+                    self.assert_record_refused(record | {"tip": TIP | extra})
+                    with self.assertRaises(Rejected):
+                        self.seal(TIP | extra, **fields)
+
     def test_originals_cannot_be_replaced_added_or_stripped_by_the_transfer_key_holder(self):
         legacy = dict(binding=self.binding, tip=TIP)
         record = legacy | {"originals": ORIGINALS}
         changed = record | {"originals": ORIGINALS | {"security_pin": "c" * 64}}
         v2 = legacy | {"originals": ORIGINALS_V2}
         replaced = legacy | {"originals": ORIGINALS_V2 | {"decision_pin": digest(b"other")}}
+        v3 = legacy | {"originals": ORIGINALS_V3}
+        changed_inventory = v3 | {"originals": ORIGINALS_V3 | {"inventory_pin": digest(b"other")}}
+        changed_decision = v3 | {"originals": ORIGINALS_V3 | {"decision_pin": digest(b"other")}}
         for before, after in (
+            *permutations((legacy, record, v2, v3), 2),
             (record, changed),
-            (legacy, record),
-            (record, legacy),
             (v2, replaced),
-            (record, v2),
-            (v2, record),
-            (legacy, v2),
-            (v2, legacy),
+            (v3, changed_inventory),
+            (v3, changed_decision),
         ):
             signed = signing.sign(before, KIND, self.signer)
             altered = signed | {"payload": signing.encode64(canonical(after))}
@@ -215,17 +273,19 @@ class TipWitnessTests(unittest.TestCase):
 
     def test_originals_require_matching_signed_and_transport_bindings(self):
         foreign = ORIGIN | {"release_id": 777}
-        record = dict(binding=self.binding | {"origin": foreign}, tip=TIP, originals=ORIGINALS)
-        self.assert_record_refused(record)
-        raw = self.seal(originals=ORIGINALS)
-        with self.assertRaises(Rejected):
-            witness.open_record(raw, **(self.inputs | {"origin_release": foreign}))
-        other_signed = signing.sign(record | {"binding": self.binding}, KIND, self.other)
-        with self.assertRaises(Rejected):
-            witness.open_record(self.wrap(canonical(other_signed)), **self.inputs)
+        for originals in (ORIGINALS, ORIGINALS_V2, ORIGINALS_V3):
+            with self.subTest(version=originals["schema_version"]):
+                record = dict(binding=self.binding, tip=TIP, originals=originals)
+                self.assert_record_refused(record | {"binding": self.binding | {"origin": foreign}})
+                raw = self.seal(originals=originals)
+                with self.assertRaises(Rejected):
+                    witness.open_record(raw, **(self.inputs | {"origin_release": foreign}))
+                other_signed = signing.sign(record, KIND, self.other)
+                with self.assertRaises(Rejected):
+                    witness.open_record(self.wrap(canonical(other_signed)), **self.inputs)
 
     def test_validated_originals_are_an_independent_canonical_copy(self):
-        for originals in (ORIGINALS, ORIGINALS_V2):
+        for originals in (ORIGINALS, ORIGINALS_V2, ORIGINALS_V3):
             with self.subTest(version=originals["schema_version"]):
                 source = dict(reversed(list(originals.items())))
                 checked = witness.validate_originals(source)
@@ -237,21 +297,39 @@ class TipWitnessTests(unittest.TestCase):
                 self.assertEqual(list(checked), list(decode(canonical(originals))))
 
     def test_v2_round_trip_binds_decision_pin_without_public_output(self):
-        record = dict(binding=self.binding, tip=TIP, originals=ORIGINALS_V2)
+        self.check_round_trip(ORIGINALS_V2, ("decision_pin",))
+
+    def test_v3_round_trip_binds_decision_and_inventory_pins_without_public_output(self):
+        self.check_round_trip(ORIGINALS_V3, ("decision_pin", "inventory_pin"))
+
+    def check_round_trip(self, originals, receipts):
+        record = dict(binding=self.binding, tip=TIP, originals=originals)
         expected = canonical(signing.sign(record, KIND, self.signer))
-        reordered = dict(reversed(list(ORIGINALS_V2.items())))
+        reordered = dict(reversed(list(originals.items())))
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            first = self.seal(originals=ORIGINALS_V2)
+            first = self.seal(originals=originals)
             second = self.seal(originals=reordered)
             self.assertNotEqual(first, second)
             self.signer.unlink()
             offset = len(MAGIC) + 12
             for raw in (first, second):
-                self.assertNotIn(ORIGINALS_V2["decision_pin"].encode(), raw)
+                self.assertTrue(raw.startswith(MAGIC))
+                self.assertLessEqual(len(raw), 16384)
+                for pin in receipts:
+                    self.assertNotIn(originals[pin].encode(), raw)
                 plain = self.cipher.decrypt(raw[len(MAGIC) : offset], raw[offset:], self.aad)
                 self.assertEqual(plain, expected)
-                self.assertEqual(witness.open_record(raw, **self.inputs), (TIP, ORIGINALS_V2))
+                tip, opened = witness.open_record(raw, **self.inputs)
+                self.assertEqual((tip, opened), (TIP, originals))
+                for pin in receipts:
+                    del opened[pin]
+                opened["recovery_pins"]["M17"].clear()
+                with self.assertRaises(Rejected):
+                    witness.open_record(raw, **(self.inputs | {"key": secrets.token_bytes(32)}))
+                with self.assertRaises(Rejected):
+                    self.read(raw, trusted_public=self.other_public)
+                self.assertEqual(witness.open_record(raw, **self.inputs), (TIP, originals))
                 self.assertEqual(self.read(raw), TIP)
         self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
 
@@ -417,7 +495,7 @@ class TipWitnessTests(unittest.TestCase):
                 self.read(self.wrap(canonical(envelope)))
 
     def test_reject_noncanonical_signed_and_encrypted_json(self):
-        for fields in ({}, {"originals": ORIGINALS}, {"originals": ORIGINALS_V2}):
+        for fields in RECORD_FIELDS:
             with self.subTest(version=fields.get("originals", {}).get("schema_version")):
                 self.check_noncanonical(dict(binding=self.binding, tip=TIP, **fields))
 
@@ -426,7 +504,9 @@ class TipWitnessTests(unittest.TestCase):
         private = signing.load_key(self.signer)
         payload = canonical(record)
         member = b'"release_ready":false' if "originals" in record else b'"step":8'
-        if "decision_pin" in record.get("originals", {}):
+        if "inventory_pin" in record.get("originals", {}):
+            member = b'"inventory_pin":' + canonical(record["originals"]["inventory_pin"])
+        elif "decision_pin" in record.get("originals", {}):
             member = b'"decision_pin":' + canonical(record["originals"]["decision_pin"])
         duplicate = payload.replace(member, member + b"," + member)
         self.assertNotEqual(duplicate, payload)
