@@ -13,6 +13,7 @@ from scripts import ci_campaign_terminal as terminal
 from scripts import ci_operator_tip as operator
 from scripts import ci_origin_backup as backup
 from scripts import ci_original_security as security
+from scripts import ci_original_statistical as statistical
 from scripts import ci_primary_carrier as carrier
 from scripts import ci_recovery_bundle as bundle
 from scripts import ci_terminal_primary as receivers
@@ -31,7 +32,43 @@ def _need(condition):
         raise Rejected("parallel_draft_unconfirmed")
 
 
-def _security_group(root, views, plan_pin, receipt_pin):
+def _statistics_group(state, plan, security_record, receipt_pin):
+    """Read the two original pre-proposal reports, tied to M23 by the same M05."""
+    raw = final.pinned(safe_child(state, statistical.RECEIPT), object_id(receipt_pin))
+    record = decode(raw)
+    _need(raw == canonical(record) + b"\n")
+    expected = {
+        k: security_record[k]
+        for k in (
+            "schema_version",
+            "status",
+            "release_ready",
+            "run_owner",
+            "freeze_pin",
+            "criteria_sha256",
+            "isolation_pin",
+        )
+    }
+    require_fields(record, (*expected, "statistical_pin", "counts", "pins"))
+    final.subset(record, expected, "parallel-statistics-owner")
+    _need(
+        object_id(record["statistical_pin"])
+        not in (security_record["isolation_pin"], security_record["security_pin"])
+    )
+    pins = record["pins"]
+    require_fields(pins, combined.adversarial.NAMES)
+    archive = safe_child(state, combined.adversarial.STORE)
+    counts = {}
+    for gate, pin in pins.items():
+        report = decode(final.blob(archive, object_id(pin), final.LIMIT))
+        counts[gate] = statistical.criteria.compare(gate, report, plan)
+    final.same(record["counts"], counts, "parallel-statistics-counts")
+    return dict(
+        adversarial_archive=archive, adversarial_pins=pins, producer_statistical_pin=receipt_pin
+    )
+
+
+def _security_group(root, views, plan_pin, receipt_pin, statistical_pin=None):
     """Authenticate the externally pinned proof before claiming either receiver archive."""
     state = safe_child(root, ".runtime")
     path = safe_child(state, security.ARCHIVE_RECEIPT)
@@ -67,10 +104,15 @@ def _security_group(root, views, plan_pin, receipt_pin):
     archive = safe_child(state, combined.security.ARCHIVE)
     report = decode(final.blob(archive, pins["report"], final.LIMIT))
     _need(type(record["count"]) is int and 0 < record["count"] == len(report["cases"]))
-    return dict(security_archive=archive, security_pins=pins)
+    options = dict(security_archive=archive, security_pins=pins)
+    if statistical_pin is not None:
+        options.update(_statistics_group(state, criteria, record, statistical_pin))
+    return options
 
 
-def _from_bundle(root, views, plan_pin, *, key, pins, bundle_pin, security_pin=None):
+def _from_bundle(
+    root, views, plan_pin, *, key, pins, bundle_pin, security_pin=None, statistical_pin=None
+):
     require_fields(views, receivers.ROLES)
     trusted_pins = decode(canonical(pins), 4096)
     left, _ = combined._owners(views["serving"]["owner"], views["shared"]["owner"])
@@ -85,24 +127,41 @@ def _from_bundle(root, views, plan_pin, *, key, pins, bundle_pin, security_pin=N
             recovery_pins=trusted_pins,
             private=private,
             security_pin=security_pin,
+            statistical_pin=statistical_pin,
         )
 
 
-def _join(root, views, plan_pin, *, recovery_pins=None, private=None, security_pin=None):
+def _recovery_pins(recovery_pins):
+    pins = decode(canonical(recovery_pins), 4096)
+    require_fields(pins, bundle.READERS)
+    for gate, reader in bundle.READERS.items():
+        require_fields(pins[gate], reader.FIELDS)
+        for pin in pins[gate].values():
+            object_id(pin)
+    return pins
+
+
+def _join(
+    root,
+    views,
+    plan_pin,
+    *,
+    recovery_pins=None,
+    private=None,
+    security_pin=None,
+    statistical_pin=None,
+):
     require_fields(views, receivers.ROLES)
+    _need(statistical_pin is None or security_pin is not None)
     options = {}
     if recovery_pins is not None:
         # Same two pin maps as ci_recovery_campaign.capture. Neither receiver
         # can provide a missing packet or extend its signed inventory.
-        pins = decode(canonical(recovery_pins), 4096)
-        require_fields(pins, ("M16", "M17"))
+        pins = _recovery_pins(recovery_pins)
         for gate, role, reader in (
             ("M16", "canary", combined.canary),
             ("M17", "recovery", combined.recovery),
         ):
-            require_fields(pins[gate], reader.FIELDS)
-            for pin in pins[gate].values():
-                object_id(pin)
             base = root / ".runtime" if private is None else private
             options[role + "_archive"] = base / reader.STORE
             options[role + "_pins"] = pins[gate]
@@ -110,7 +169,7 @@ def _join(root, views, plan_pin, *, recovery_pins=None, private=None, security_p
     final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
     if security_pin is not None:
         _need(recovery_pins is not None and private is not None)
-        options.update(_security_group(root, views, plan_pin, security_pin))
+        options.update(_security_group(root, views, plan_pin, security_pin, statistical_pin))
         options["producer_security_pin"] = security_pin
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
@@ -143,6 +202,9 @@ def _join(root, views, plan_pin, *, recovery_pins=None, private=None, security_p
         if security_pin is not None:
             final.pinned(safe_child(root / ".runtime", security.ARCHIVE_RECEIPT), security_pin)
             expected["M23"] = options["security_pins"]["report"]
+        if statistical_pin is not None:
+            final.pinned(safe_child(root / ".runtime", statistical.RECEIPT), statistical_pin)
+            expected.update(options["adversarial_pins"])
         store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
         draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
         final.same(draft["reports"], expected, "parallel-draft-reports")
@@ -160,8 +222,12 @@ def assemble(
     recovery_pins=None,
     bundle_pin=None,
     security_pin=None,
+    statistical_pin=None,
 ):
     """Check independent job IDs, journal witness and the pre-registered plan before joining."""
+    if statistical_pin is not None:
+        _need(object_id(statistical_pin) != object_id(security_pin))
+        recovery_pins = _recovery_pins(recovery_pins)
     if security_pin is not None:
         object_id(security_pin)
         object_id(bundle_pin)
@@ -222,6 +288,7 @@ def assemble(
                 pins=recovery_pins,
                 bundle_pin=object_id(bundle_pin),
                 security_pin=security_pin,
+                statistical_pin=statistical_pin,
             )
         return _join(root, views, plan_pin, recovery_pins=recovery_pins)
 
@@ -236,13 +303,20 @@ def main(arguments=None):
                 ["assemble-with-recovery"],
                 ["assemble-with-bundle"],
                 ["assemble-with-security"],
+                ["assemble-with-statistics"],
             )
         )
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
-        secured = args == ["assemble-with-security"]
+        statistics = args == ["assemble-with-statistics"]
+        secured = args == ["assemble-with-security"] or statistics
+        _need(statistics == ("CANDIDATE_STATISTICAL_ARCHIVE_SHA256" in env))
+        statistical_pin = (
+            object_id(env.pop("CANDIDATE_STATISTICAL_ARCHIVE_SHA256")) if statistics else None
+        )
         _need(secured == ("CANDIDATE_SECURITY_ARCHIVE_SHA256" in env))
         security_pin = object_id(env.pop("CANDIDATE_SECURITY_ARCHIVE_SHA256")) if secured else None
+        _need(not statistics or statistical_pin != security_pin)
         root = Path(__file__).resolve().parents[1]
         _need(root == Path.cwd())
         config = Path(env.pop("CANDIDATE_DRAFT_CONFIG"))
@@ -282,6 +356,7 @@ def main(arguments=None):
                 recovery_pins=recovery_pins,
                 bundle_pin=bundle_pin,
                 security_pin=security_pin,
+                statistical_pin=statistical_pin,
             )
     except (Exception, KeyboardInterrupt):
         print("primary_draft=refused")

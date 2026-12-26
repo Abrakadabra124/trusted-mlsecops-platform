@@ -191,7 +191,101 @@ class ParallelRead(unittest.TestCase):
         self.assertEqual(read.call_args.kwargs["security_pin"], pin)
         join.assert_not_called()
 
-    def test_command_has_no_writer_or_public_receipt(self):
+    def _statistics_options(self):
+        return dict(
+            recovery_pins=dict(
+                M16=dict(
+                    report=digest(b"M16"),
+                    traffic_packet=digest(b"traffic"),
+                    rollback_packet=digest(b"rollback"),
+                ),
+                M17=dict(report=digest(b"M17"), recovery_packet=digest(b"recovery")),
+            ),
+            bundle_pin=digest(b"private-local"),
+            security_pin=digest(b"producer-receipt"),
+            statistical_pin=digest(b"statistical-receipt"),
+        )
+
+    def _check_statistics_forwarded(self, operation, recovery_arg):
+        self.assertEqual(operation.call_count, 1)
+        expected = self._statistics_options()
+        expected[recovery_arg] = expected.pop("recovery_pins")
+        for name, value in expected.items():
+            self.assertTrue(operation.call_args.kwargs.get(name) == value, name)
+
+    def test_statistics_requires_security_bundle_and_complete_recovery(self):
+        options = self._statistics_options()
+        pins = options["recovery_pins"]
+        partial = pins | {"M17": dict(report=pins["M17"]["report"])}
+        invalid = pins | {"M16": dict(pins["M16"], traffic_packet="")}
+        with (
+            patch.object(self.draft, "_from_bundle") as read,
+            patch.object(self.draft, "_join") as join,
+        ):
+            for case, change in (
+                ("empty", dict(statistical_pin="")),
+                ("invalid", dict(statistical_pin="z" * 64)),
+                ("same-as-security", dict(statistical_pin=options["security_pin"])),
+                ("missing", dict(security_pin=None)),
+                ("invalid", dict(security_pin="z" * 64)),
+                ("missing", dict(bundle_pin=None)),
+                ("invalid", dict(bundle_pin="z" * 64)),
+                ("missing", dict(recovery_pins=None)),
+                ("empty", dict(recovery_pins={})),
+                ("missing-M17", dict(recovery_pins={"M16": pins["M16"]})),
+                ("partial-M17", dict(recovery_pins=partial)),
+                ("invalid-M16", dict(recovery_pins=invalid)),
+            ):
+                with self.subTest(field=next(iter(change)), case=case), self.assertRaises(Rejected):
+                    self.draft.assemble(self.root, **self.opts, **(options | change))
+            self.assertFalse(read.called or join.called or self.assemble.called)
+        self.assertFalse(self.tip.called)
+        self.assertFalse(self.output.exists())
+
+    def test_statistics_bundle_refusal_never_retries_with_eleven(self):
+        options = self._statistics_options()
+        with (
+            patch.object(self.draft, "_from_bundle", side_effect=Rejected("refused")) as read,
+            patch.object(self.draft, "_join") as join,
+            self.assertRaisesRegex(Rejected, "refused"),
+        ):
+            self.draft.assemble(self.root, **self.opts, **options)
+        self.assertEqual(self.fx.replayed, ["shared", "serving"])
+        self._check_statistics_forwarded(read, "pins")
+        self.assertFalse(join.called or self.assemble.called)
+        self.assertFalse(self.output.exists())
+
+    def test_statistics_reaches_bundle_after_both_verified_views(self):
+        draft = self.assemble.return_value
+        with (
+            patch.object(self.draft, "_from_bundle", return_value=draft) as read,
+            patch.object(self.draft, "_join") as join,
+        ):
+            result = self.draft.assemble(self.root, **self.opts, **self._statistics_options())
+        self.assertIs(result, draft)
+        self.assertEqual(self.fx.replayed, ["shared", "serving"])
+        self._check_statistics_forwarded(read, "pins")
+        self.assertTrue(read.call_args.kwargs["key"] == campaign.KEY)
+        self.assertFalse(join.called or self.assemble.called)
+
+    def _recovery_env(self):
+        return dict(
+            M16_REPORT_SHA256=digest(b"M16"),
+            T19_PRIMARY_SHA256=digest(b"traffic"),
+            T19_ROLLBACK_SHA256=digest(b"rollback"),
+            M17_REPORT_SHA256=digest(b"M17"),
+            M17_PRIMARY_SHA256=digest(b"recovery"),
+        )
+
+    def _statistics_env(self):
+        return dict(
+            self._recovery_env(),
+            CANDIDATE_RECOVERY_SHA256=digest(b"private-local"),
+            CANDIDATE_SECURITY_ARCHIVE_SHA256=digest(b"producer-receipt"),
+            CANDIDATE_STATISTICAL_ARCHIVE_SHA256=digest(b"statistical-receipt"),
+        )
+
+    def _command(self, override, args):
         env = dict(
             CANDIDATE_STORE_READ="reader",
             CANDIDATE_PUBLIC_TOKEN="public",
@@ -200,17 +294,92 @@ class ParallelRead(unittest.TestCase):
             CANDIDATE_TIP_DIRECTORY="witness",
         )
 
-        def command(override, args):
-            stream = io.StringIO()
-            with patch.dict(os.environ, env | override, clear=True), redirect_stdout(stream):
-                code = self.draft.main(args)
-            return code, stream.getvalue().strip()
-
+        stream = io.StringIO()
+        errors = io.StringIO()
         with (
+            patch.dict(os.environ, env | override, clear=True),
+            redirect_stdout(stream),
+            patch.object(sys, "stderr", errors),
             patch.object(self.draft.operator, "_outside"),
             patch.object(self.draft.key_files, "read", return_value=canonical(self.config)),
-            patch.object(self.draft, "PrivateClient") as private,
             patch.object(self.draft, "PublicClient"),
+        ):
+            code = self.draft.main(args)
+        output = stream.getvalue()
+        if output not in ("primary_draft=refused\n", "primary_draft=inconclusive\n"):
+            self.fail("unexpected primary draft stdout")
+        if errors.getvalue():
+            self.fail("unexpected primary draft stderr")
+        return code, output.strip()
+
+    def test_statistics_command_requires_eight_hashes_and_separate_receipts(self):
+        env = self._statistics_env()
+        args = ["assemble-with-statistics"]
+        with (
+            patch.object(self.draft, "PrivateClient") as private,
+            patch.object(self.draft, "assemble") as operation,
+        ):
+            for field in env:
+                for case, value in (("missing", None), ("empty", ""), ("invalid", "z" * 64)):
+                    partial = env.copy()
+                    if value is None:
+                        del partial[field]
+                    else:
+                        partial[field] = value
+                    with self.subTest(field=field, case=case):
+                        self.assertEqual(self._command(partial, args), (1, "primary_draft=refused"))
+            repeated = dict(
+                env, CANDIDATE_STATISTICAL_ARCHIVE_SHA256=env["CANDIDATE_SECURITY_ARCHIVE_SHA256"]
+            )
+            self.assertEqual(self._command(repeated, args), (1, "primary_draft=refused"))
+            self.assertFalse(operation.called)
+            private.reset_mock()
+            self.assertEqual(self._command(env, args), (0, "primary_draft=inconclusive"))
+            private.assert_called_once_with("reader", write=False)
+            self._check_statistics_forwarded(operation, "recovery_pins")
+
+    def test_older_commands_refuse_statistical_environment_even_if_empty(self):
+        env = self._statistics_env()
+        recovery = self._recovery_env()
+        bundle = recovery | {"CANDIDATE_RECOVERY_SHA256": env["CANDIDATE_RECOVERY_SHA256"]}
+        field = "CANDIDATE_STATISTICAL_ARCHIVE_SHA256"
+        with (
+            patch.object(self.draft, "PrivateClient"),
+            patch.object(self.draft, "assemble") as operation,
+        ):
+            for mode, valid in (
+                ("assemble", {}),
+                ("assemble-with-recovery", recovery),
+                ("assemble-with-bundle", bundle),
+                ("assemble-with-security", env),
+            ):
+                for value in (env[field], ""):
+                    with self.subTest(mode=mode, empty=not value):
+                        operation.reset_mock()
+                        result = self._command(valid | {field: value}, [mode])
+                        self.assertEqual(result, (1, "primary_draft=refused"))
+                        self.assertFalse(operation.called)
+
+    def test_statistics_command_refuses_without_retry_or_diagnostics(self):
+        env = self._statistics_env()
+
+        def fail(*args, **kwargs):
+            print("private diagnostic")
+            print("private error", file=sys.stderr)
+            raise RuntimeError(kwargs["statistical_pin"])
+
+        with (
+            patch.object(self.draft, "PrivateClient"),
+            patch.object(self.draft, "assemble", side_effect=fail) as operation,
+        ):
+            result = self._command(env, ["assemble-with-statistics"])
+        self.assertEqual(result, (1, "primary_draft=refused"))
+        self._check_statistics_forwarded(operation, "recovery_pins")
+
+    def test_command_has_no_writer_or_public_receipt(self):
+        command = self._command
+        with (
+            patch.object(self.draft, "PrivateClient") as private,
             patch.object(self.draft, "assemble") as operation,
         ):
             for change in (
@@ -225,13 +394,7 @@ class ParallelRead(unittest.TestCase):
             private.assert_called_once_with("reader", write=False)
             self.assertIsNone(operation.call_args.kwargs.get("recovery_pins"))
             operation.reset_mock()
-            pins = dict(
-                M16_REPORT_SHA256=digest(b"M16"),
-                T19_PRIMARY_SHA256=digest(b"traffic"),
-                T19_ROLLBACK_SHA256=digest(b"rollback"),
-                M17_REPORT_SHA256=digest(b"M17"),
-                M17_PRIMARY_SHA256=digest(b"recovery"),
-            )
+            pins = self._recovery_env()
             for field in pins:
                 partial = pins.copy()
                 del partial[field]
@@ -385,6 +548,7 @@ class RecoveryJoin(unittest.TestCase):
         from scripts import m18_all_reports_qualification as reports
 
         self.draft = draft
+        self.statistical_check = draft.combined.adversarial.check
         fx = self.fx = reports.AllReports()
         self.addCleanup(fx.doCleanups)
         with patch.object(reports, "ROOT", None):
@@ -438,7 +602,10 @@ class RecoveryJoin(unittest.TestCase):
     def test_security_archive_and_bundle_reopen_eleven_without_fallback(self):
         self.exercise_bundle(secured=True)
 
-    def exercise_bundle(self, *, secured):
+    def test_producer_statistics_require_two_originals_with_the_same_isolation(self):
+        self.exercise_bundle(secured=True, statistics=True)
+
+    def exercise_bundle(self, *, secured, statistics=False):
         import shutil
 
         from scripts.ci_producer_cluster_qualification import OWNER
@@ -464,6 +631,22 @@ class RecoveryJoin(unittest.TestCase):
             shutil.rmtree(fx.state / reader.STORE)
 
         options = {}
+        if statistics:
+            from scripts import ci_original_statistical_qualification as original
+            from scripts import m18_adversarial_retention_qualification as fixtures
+            from scripts import m18_delivery_plan
+
+            # Register actual M08/M09 inventories before creating either report.
+            plan = m18_delivery_plan.inventory(fixtures.ROOT)
+            for name in ("cases", "artifacts"):
+                for gate in ("M08", "M09"):
+                    fx.plan[name][gate] = plan[name][gate]
+            fx.plan_path.write_bytes(canonical(fx.plan) + b"\n")
+            fx.args["plan_pin"] = digest(fx.plan_path.read_bytes())
+            for name, value in fixtures.fixture_values("M08", "M09").items():
+                fx.values.setdefault(name, value)
+            fx.values["source"] = fx.values["source_fingerprint"]
+            fx.adversarial.side_effect = self.statistical_check
         if secured:
             from scripts import ci_original_security as producer
 
@@ -504,7 +687,80 @@ class RecoveryJoin(unittest.TestCase):
                 **options,
             )
 
-        if secured:
+        if statistics:
+            from scripts import ci_original_statistical as statistical
+
+            store()
+            receipt = fx.state / statistical.RECEIPT
+            proof_ref, campaigns = original.capture_pair(fx.root, owner, fx.values, criteria)
+            stats = fx.state / statistical.archive.STORE
+            proof = decode(self.draft.final.pinned(receipt, proof_ref["receipt_pin"]))
+            group = proof["pins"]
+            for gate, folder in statistical.archive.NAMES.items():
+                shutil.rmtree(fx.state / folder)
+                (fx.state / f"evidence/{gate}.json").unlink()
+
+            def save_stats(**changes):
+                receipt.write_bytes(canonical(proof | changes) + b"\n")
+                options["statistical_pin"] = digest(receipt.read_bytes())
+
+            other = digest(b"other")
+            for change in (
+                dict(isolation_pin=other),
+                dict(freeze_pin=other),
+                dict(criteria_sha256=other),
+                dict(run_owner=dict(OWNER, run_attempt=2)),
+                dict(status="pass"),
+                dict(release_ready=True),
+                dict(statistical_pin=record["security_pin"]),
+                dict(statistical_pin=record["isolation_pin"]),
+                dict(pins={"M09": group["M09"]}),
+                dict(pins=dict(group, M08=group["M09"])),
+                dict(pins=dict(group, M09=other)),
+                dict(counts=dict(proof["counts"], M08=True)),
+                dict(counts=dict(proof["counts"], M09=0)),
+                dict(extra=other),
+            ):
+                save_stats(**change)
+                with self.subTest(change=change), self.assertRaises(Rejected):
+                    assemble()
+            save_stats()
+            with patch.dict(options, statistical_pin=other), self.assertRaises(Rejected):
+                assemble()
+            with patch.dict(options, security_pin=None), self.assertRaises(Rejected):
+                assemble()
+            receipt.write_bytes(canonical(proof))
+            with (
+                patch.dict(options, statistical_pin=digest(receipt.read_bytes())),
+                self.assertRaises(Rejected),
+            ):
+                assemble()
+            save_stats()
+            self.assertFalse(fx.output.exists())
+            self.assertFalse((fx.state / self.draft.STORE).exists())
+
+            def change_statistics(*args, **kwargs):
+                receipt.write_bytes(b"changed during replay")
+                return fx.security.return_value
+
+            with (
+                patch.object(fx.security, "side_effect", change_statistics),
+                self.assertRaises(Rejected),
+            ):
+                assemble()
+            self.assertFalse(fx.output.exists())
+            save_stats()
+            self.assertEqual(options["statistical_pin"], proof_ref["receipt_pin"])
+            for gate, pin in campaigns.items():
+                material = stats / self.draft.combined.transfer.CAS / pin
+                saved = material.read_bytes()
+                material.unlink()
+                with self.subTest(missing_material=gate), self.assertRaises(Rejected):
+                    assemble()
+                self.assertFalse(fx.output.exists())
+                self.assertFalse(material.exists())
+                material.write_bytes(saved)
+        elif secured:
             other = digest(b"other")
             for change in (
                 dict(freeze_pin=other),
@@ -551,7 +807,18 @@ class RecoveryJoin(unittest.TestCase):
         result = assemble()
         self.assertEqual(assemble(), result)
         joined, receipt = fx.read_draft(result)
-        self.assertEqual(len(joined["reports"]), 11 if secured else 10)
+        self.assertEqual(len(joined["reports"]), 10 + int(secured) + 2 * int(statistics))
+        if statistics:
+            self.assertEqual(receipt["adversarial_reports"], group)
+            for gate, pin in group.items():
+                self.assertEqual(joined["reports"][gate], pin)
+                source = stats / self.draft.combined.transfer.CAS / pin
+                original = source.read_bytes()
+                source.unlink()
+                with self.subTest(missing=gate), self.assertRaises(Rejected):
+                    assemble()
+                self.assertFalse(source.exists())
+                source.write_bytes(original)
         if secured:
             self.assertEqual(joined["reports"]["M23"], fx.pins["M23"])
             report = archive / self.draft.combined.transfer.CAS / fx.pins["M23"]

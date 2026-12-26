@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from mlsecops import final_evidence as final
 from mlsecops import signing
-from mlsecops.contracts import canonical, decode, digest, read_json, write_json
+from mlsecops.contracts import Rejected, canonical, decode, digest, read_json, write_json
 from scripts import ci_recovery_campaign_qualification as recovery_fixture
 from scripts import m18_combined_retention as combined
 from scripts import m18_criteria_qualification as criteria
@@ -361,12 +361,88 @@ class AllReports(unittest.TestCase):
         self.stub(combined.review, "replay", self.group("review"))
         receipt = self.state / ARCHIVE_RECEIPT
         receipt.write_bytes(b"changed")
+        self.reject_before_publication(
+            final.Invalid, "digest-mismatch", producer_security_pin=digest(b"original")
+        )
+
+    def producer_receipts(self):
+        from scripts.ci_original_security import ARCHIVE_RECEIPT
+        from scripts.ci_original_statistical import RECEIPT
+
+        self.stub(combined.review, "replay", self.group("review"))
+        paths = {
+            "producer_security_pin": self.state / ARCHIVE_RECEIPT,
+            "producer_statistical_pin": self.state / RECEIPT,
+        }
+        for name, path in paths.items():
+            path.write_bytes(name.encode())
+        return paths, tags(paths)
+
+    def reject_before_publication(self, error, reason, **options):
         with (
             patch.object(combined, "_publish", side_effect=AssertionError("premature publication")),
-            self.assertRaisesRegex(final.Invalid, "digest-mismatch"),
+            self.assertRaisesRegex(error, reason),
         ):
-            self.assemble(producer_security_pin=digest(b"original"))
+            self.assemble(**options)
         self.assertFalse(self.output.exists())
+
+    def test_statistical_pin_requires_security_pin_and_both_archive_groups(self):
+        _, pins = self.producer_receipts()
+        for missing, changes in (
+            ("security", dict(producer_security_pin=None)),
+            ("security", dict(security_archive=None, security_pins=None)),
+            ("statistical", dict(adversarial_archive=None, adversarial_pins=None)),
+        ):
+            with self.subTest(changes=changes):
+                self.reject_before_publication(
+                    final.Invalid, "combined-missing-producer-" + missing, **(pins | changes)
+                )
+
+    def test_each_producer_receipt_requires_a_valid_external_pin_and_original_file(self):
+        paths, pins = self.producer_receipts()
+        for name, path in paths.items():
+            with self.subTest(name=name):
+                self.reject_before_publication(
+                    Rejected, "storage_object_id_invalid", **(pins | {name: ""})
+                )
+                self.reject_before_publication(
+                    final.Invalid, "digest-mismatch", **(pins | {name: digest(b"foreign")})
+                )
+                path.unlink()
+                self.reject_before_publication(final.Missing, "material-missing", **pins)
+                path.write_bytes(name.encode())
+
+    def test_replacement_of_either_producer_receipt_after_replay_blocks_first_write(self):
+        paths, pins = self.producer_receipts()
+        for name, path in paths.items():
+            with self.subTest(name=name):
+                self.clean.side_effect = lambda *args, target=path: target.write_bytes(b"changed")
+                self.reject_before_publication(final.Invalid, "digest-mismatch", **pins)
+                path.write_bytes(name.encode())
+
+    def test_both_producer_pins_verify_originals_without_changing_the_draft_or_receipt(self):
+        paths, pins = self.producer_receipts()
+        with patch.object(final, "pinned", wraps=final.pinned) as checked:
+            result = self.assemble(**pins)
+        for name, path in paths.items():
+            checked.assert_any_call(path, pins[name])
+        draft, receipt = self.read_draft(result)
+        self.assertEqual(draft["reports"], self.pins)
+        for pin in pins.values():
+            self.assertNotIn(pin.encode(), canonical([result, draft, receipt]))
+        self.assertEqual(self.assemble(expected_draft_pin=result["index_sha256"]), result)
+
+    def test_security_pin_alone_still_works_without_statistical_archive_or_receipt(self):
+        paths, pins = self.producer_receipts()
+        paths["producer_statistical_pin"].unlink()
+        result = self.assemble(
+            producer_security_pin=pins["producer_security_pin"],
+            adversarial_archive=None,
+            adversarial_pins=None,
+        )
+        draft, receipt = self.read_draft(result)
+        self.assertEqual(draft["reports"]["M23"], self.pins["M23"])
+        self.assertNotIn("adversarial_reports", receipt)
 
     def test_all_22_reports_survive_one_private_join(self):
         review = self.stub(combined.review, "replay", self.group("review"))

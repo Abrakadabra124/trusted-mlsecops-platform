@@ -209,6 +209,7 @@ def assemble_draft(
     security_archive=None,
     security_pins=None,
     producer_security_pin=None,
+    producer_statistical_pin=None,
     intake_archive=None,
     intake_pins=None,
     inventory_archive=None,
@@ -258,6 +259,13 @@ def assemble_draft(
         for pin in pins.values():
             object_id(pin)
         groups[name] = (archive, pins)
+    if producer_security_pin is not None or producer_statistical_pin is not None:
+        final.need(
+            producer_security_pin is not None and "security" in groups,
+            "combined-missing-producer-security",
+        )
+    if producer_statistical_pin is not None:
+        final.need("adversarial" in groups, "combined-missing-producer-statistical")
     for a, b in combinations(locations, 2):
         final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
     path = safe_child(runtime, "evidence/M18-plan.json")
@@ -352,13 +360,16 @@ def assemble_draft(
     final.need(len(raw) <= final.LIMIT, "combined-draft-size")
     final.pinned(path, plan_pin)
     final.clean(root, left["expected"]["source_revision"], left["expected"]["source_fingerprint"])
+    # Producer receipts can change during replay. Re-open each externally pinned
+    # receipt before the first draft write, in addition to the caller's final read.
     if producer_security_pin is not None:
-        # The producer receipt can change while the archived evidence is being replayed.
-        # Re-open it before the first draft write, in addition to the caller's final read.
         from scripts.ci_original_security import ARCHIVE_RECEIPT
 
-        final.need("security" in groups, "combined-missing-producer-security")
         final.pinned(safe_child(runtime, ARCHIVE_RECEIPT), object_id(producer_security_pin))
+    if producer_statistical_pin is not None:
+        from scripts.ci_original_statistical import RECEIPT
+
+        final.pinned(safe_child(runtime, RECEIPT), object_id(producer_statistical_pin))
     return _publish(
         output, raw, serving_index_pin, shared_index_pin, plan_pin, groups, expected_draft_pin
     )

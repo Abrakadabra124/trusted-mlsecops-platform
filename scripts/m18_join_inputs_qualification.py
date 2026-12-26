@@ -134,22 +134,21 @@ class JoinInputs(unittest.TestCase):
             "join_pin",
             "expected_draft_pin",
             "producer_security_pin",
+            "producer_statistical_pin",
             *(r + "_archive" for r in GROUPS),
         ):
             with self.subTest(name=name):
                 self.reject(self.doc | {name: "../elsewhere"})
         self.reject(dict(schema_version=1, kwargs=self.doc))
 
-    def test_join_document_cannot_supply_the_operators_producer_receipt(self):
-        self.reject(self.doc | {"producer_security_pin": digest(b"private proof")})
-        self.reject(
-            self.doc
-            | {
-                "security_pins": dict(
-                    self.doc["security_pins"], producer_security_pin=digest(b"private proof")
-                )
-            }
-        )
+    def test_join_document_cannot_supply_the_operators_producer_receipts(self):
+        pins = tags(("producer_security_pin", "producer_statistical_pin"))
+        self.reject(self.doc | pins)
+        for name, pin in pins.items():
+            with self.subTest(name=name):
+                self.reject(self.doc | {name: pin})
+                for group in ("security_pins", "adversarial_pins"):
+                    self.reject(self.doc | {group: self.doc[group] | {name: pin}})
 
     def test_every_group_requires_exact_pins(self):
         for name, value in self.doc.items():
@@ -222,7 +221,8 @@ class JoinInputs(unittest.TestCase):
         expected = {k: v for k, v in self.doc.items() if k != "schema_version"}
         expected.update({role + "_archive": STORE / role for role in GROUPS})
         self.assertEqual(result, expected)
-        external = {"expected_draft_pin", "producer_security_pin"}
+        producers = tags(("producer_security_pin", "producer_statistical_pin"))
+        external = {"expected_draft_pin", *producers}
         self.assertEqual(set(ASSEMBLE.parameters), {"root", *result, *external})
         for name in external:
             self.assertNotIn(name, result)
@@ -230,3 +230,4 @@ class JoinInputs(unittest.TestCase):
             self.assertIsNone(ASSEMBLE.parameters[name].default)
         ASSEMBLE.bind(STATE.parent, **result)
         ASSEMBLE.bind(STATE.parent, **result, producer_security_pin=digest(b"private proof"))
+        ASSEMBLE.bind(STATE.parent, **result, **producers)

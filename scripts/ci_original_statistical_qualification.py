@@ -9,6 +9,56 @@ from mlsecops.contracts import Rejected, digest
 from scripts import ci_original_statistical as stats
 
 
+def capture_pair(root, owner, values, plan):
+    """Build synthetic primary files and pass them through the real archive producer."""
+    from scripts import m18_adversarial_retention_qualification as fixtures
+
+    runner = owner["run_owner"]
+    state = root / ".runtime"
+    fx = fixtures.AdversarialRetentionContracts()
+    fx.state = state
+    gates = stats.campaign.checks.GATES
+    pins, materials = {}, {}
+    for gate in gates:
+        base = Path("scripts") if gate == "M08" else Path(".")
+        for filename in stats.archive.contract_manifest(fixtures.ROOT, gate):
+            target = root / base / filename
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_bytes((fixtures.ROOT / base / filename).read_bytes())
+        _, report, pins[gate] = fx.build(gate, values, root)
+        # M08 binds the original bytes, M09 binds the canonical JSON representation.
+        materials[gate] = report["artifact_hashes"]["campaign"]
+    intake = digest(b"intake")
+    receipt = stats.producer.put(
+        state,
+        stats.campaign.RECEIPT,
+        dict(
+            schema_version=1,
+            run_owner=runner,
+            intake_pin=intake,
+            pins=pins,
+            release_ready=False,
+        ),
+    )
+    with (
+        patch.object(stats.producer, "hosted"),
+        patch.object(stats.producer, "run_owner", return_value=runner),
+        patch.object(stats.bridge, "_fresh", return_value=(values, 0)),
+        patch.object(
+            stats.campaign.isolation, "_read", return_value=dict(owner=owner, intake_pin=intake)
+        ),
+    ):
+        proof = stats.capture(
+            root,
+            state,
+            owner=owner,
+            plan=plan,
+            isolation_pin=digest(b"M05"),
+            statistical_pin=receipt,
+        )
+    return proof, materials
+
+
 class RetainedStatistics(unittest.TestCase):
     def test_unmocked_readers_reject_lost_material_from_either_campaign(self):
         from scripts import m18_adversarial_retention_qualification as fixtures
@@ -16,8 +66,6 @@ class RetainedStatistics(unittest.TestCase):
 
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         state = root / ".runtime"
-        fx = fixtures.AdversarialRetentionContracts()
-        fx.state = state
         gates = stats.campaign.checks.GATES
         values = fixtures.fixture_values(*gates)
         source = {k: values[k] for k in ("source_revision", "source_fingerprint")}
@@ -27,35 +75,14 @@ class RetainedStatistics(unittest.TestCase):
             **m18_delivery_plan.inventory(fixtures.ROOT),
             rejections=m18_foundation_plan.inventory(fixtures.ROOT)["rejections"],
         )
-        pins, materials = {}, {}
-        for gate in gates:
-            base = Path("scripts") if gate == "M08" else Path(".")
-            for filename in stats.archive.contract_manifest(fixtures.ROOT, gate):
-                target = root / base / filename
-                target.parent.mkdir(exist_ok=True, parents=True)
-                target.write_bytes((fixtures.ROOT / base / filename).read_bytes())
-            _, report, pins[gate] = fx.build(gate, values, root)
-            # M08 binds the original bytes, M09 binds the canonical JSON representation.
-            materials[gate] = report["artifact_hashes"]["campaign"]
-
         runner = dict(run_id=17, run_attempt=1, producer_job="producer")
         owner = dict(
             run_owner=runner,
             freeze_pin=digest(b"original"),
             expected=dict(source, image_id="sha256:" + digest(b"image")),
         )
+        proof, materials = capture_pair(root, owner, values, plan)
         intake = digest(b"intake")
-        receipt = stats.producer.put(
-            state,
-            stats.campaign.RECEIPT,
-            dict(
-                schema_version=1,
-                run_owner=runner,
-                intake_pin=intake,
-                pins=pins,
-                release_ready=False,
-            ),
-        )
         with (
             patch.object(stats.producer, "hosted"),
             patch.object(stats.producer, "run_owner", return_value=runner),
@@ -64,14 +91,6 @@ class RetainedStatistics(unittest.TestCase):
                 stats.campaign.isolation, "_read", return_value=dict(owner=owner, intake_pin=intake)
             ),
         ):
-            proof = stats.capture(
-                root,
-                state,
-                owner=owner,
-                plan=plan,
-                isolation_pin=digest(b"M05"),
-                statistical_pin=receipt,
-            )
             stats.recheck(root, state, owner=owner, proof=proof)
             for gate, pin in materials.items():
                 with self.subTest(gate=gate):
