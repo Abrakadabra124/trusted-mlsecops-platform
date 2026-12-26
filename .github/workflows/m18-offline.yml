@@ -226,7 +226,7 @@ jobs:
           PY
       - name: Check M13 feedback and M19 prediction scheduling without infrastructure
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/schedule.coverage" --source=scripts.inventory_fleet_native,scripts.feedback_privacy_native -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/schedule.coverage" --source=scripts.inventory_fleet_native,scripts.feedback_privacy_native -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification scripts.feedback_privacy_schedule_qualification
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/schedule.coverage" -o "$RUNNER_TEMP/schedule.json"
           uv run --locked python - <<'PY'
           import json, os

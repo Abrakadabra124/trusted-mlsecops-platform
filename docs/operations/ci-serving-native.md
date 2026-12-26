@@ -35,7 +35,7 @@
 Проверка без запуска инфраструктуры из корня подготовленной копии
 
 ```powershell
-python -B -W error -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification
+python -B -W error -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification scripts.feedback_privacy_schedule_qualification
 if ($LASTEXITCODE) { throw 'Scheduling contracts failed' }
 ```
 
