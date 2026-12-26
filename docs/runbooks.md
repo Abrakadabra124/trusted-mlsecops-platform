@@ -72,6 +72,7 @@ etcd хранит состояние Kubernetes. При изменении ве�
 [проверка происхождения пакета и остановки издателя](operations/campaign-handoff.md),
 [восстановление приватного хранилища](operations/private-assets.md),
 [подписанный приватный журнал](operations/ci-campaign-journal.md),
+[перенос семи архивов производителя и сценарии отказа](operations/ci-original-media.md),
 [проверка двух зашифрованных архивов и сборка черновика M18](operations/ci-primary-recovery.md),
 [проверка завершения и очистка](operations/ci-campaign-terminal.md),
 [отдельный получатель M13/M14/M15](operations/ci-serving-job.md),
