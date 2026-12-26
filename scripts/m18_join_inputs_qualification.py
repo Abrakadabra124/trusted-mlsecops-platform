@@ -135,6 +135,7 @@ class JoinInputs(unittest.TestCase):
             "expected_draft_pin",
             "producer_security_pin",
             "producer_statistical_pin",
+            "producer_controller_pins",
             *(r + "_archive" for r in GROUPS),
         ):
             with self.subTest(name=name):
@@ -143,11 +144,12 @@ class JoinInputs(unittest.TestCase):
 
     def test_join_document_cannot_supply_the_operators_producer_receipts(self):
         pins = tags(("producer_security_pin", "producer_statistical_pin"))
+        pins["producer_controller_pins"] = tags(("isolation", "intake"))
         self.reject(self.doc | pins)
         for name, pin in pins.items():
             with self.subTest(name=name):
                 self.reject(self.doc | {name: pin})
-                for group in ("security_pins", "adversarial_pins"):
+                for group in ("security_pins", "adversarial_pins", "isolation_pins", "intake_pins"):
                     self.reject(self.doc | {group: self.doc[group] | {name: pin}})
 
     def test_every_group_requires_exact_pins(self):
@@ -222,7 +224,7 @@ class JoinInputs(unittest.TestCase):
         expected.update({role + "_archive": STORE / role for role in GROUPS})
         self.assertEqual(result, expected)
         producers = tags(("producer_security_pin", "producer_statistical_pin"))
-        external = {"expected_draft_pin", *producers}
+        external = {"expected_draft_pin", "producer_controller_pins", *producers}
         self.assertEqual(set(ASSEMBLE.parameters), {"root", *result, *external})
         for name in external:
             self.assertNotIn(name, result)
@@ -231,3 +233,9 @@ class JoinInputs(unittest.TestCase):
         ASSEMBLE.bind(STATE.parent, **result)
         ASSEMBLE.bind(STATE.parent, **result, producer_security_pin=digest(b"private proof"))
         ASSEMBLE.bind(STATE.parent, **result, **producers)
+        ASSEMBLE.bind(
+            STATE.parent,
+            **result,
+            **producers,
+            producer_controller_pins=tags(("isolation", "intake")),
+        )

@@ -22,6 +22,7 @@ from scripts import ci_isolation_campaign as isolation
 from scripts import ci_operator_tip as operator_tip
 from scripts import ci_origin_backup as origin_backup
 from scripts import ci_origin_backup_qualification as origins
+from scripts import ci_original_controller as controller
 from scripts import ci_original_publish as cli
 from scripts import ci_private_assets_qualification as working
 from scripts import ci_tip_witness as tip_witness
@@ -191,6 +192,12 @@ class PublisherTests(unittest.TestCase):
             patch.object(m18_criteria, "bound_campaign", return_value=self.plan)
         )
         self.verify = self.enterContext(patch.object(m18_criteria, "verify_campaign_producer"))
+        self.controller_capture = self.enterContext(
+            patch.object(controller, "capture", autospec=True, return_value=None)
+        )
+        self.controller_verify = self.enterContext(
+            patch.object(controller, "verify", autospec=True, return_value=None)
+        )
         self.copies = {}
         self.copy = Mock(side_effect=self.copy_originals)
         self.witness_bytes = None
@@ -594,6 +601,8 @@ class PublisherTests(unittest.TestCase):
             self.publish_isolated(pin)
         store.assert_not_called()
         writer.assert_not_called()
+        self.controller_capture.assert_not_called()
+        self.controller_verify.assert_not_called()
         self.assertFalse((self.state / "ci-original-publish-claim").exists())
         self.isolated.assert_not_called()
         self.finish.assert_not_called()
@@ -953,6 +962,129 @@ class PublisherTests(unittest.TestCase):
         (self.state / producer.ISOLATION_CLAIM).mkdir()
         self.refuse_before_store(pin)
 
+    def assert_controller_call(self, operation, pin):
+        operation.assert_called_once_with(
+            self.root,
+            self.state,
+            run_owner=self.fx.run,
+            source=self.fx.source,
+            plan=self.plan,
+            isolation_pin=pin,
+        )
+        self.assertIs(operation.call_args.kwargs["plan"], self.plan)
+
+    def refuse_controller_capture(self):
+        pin = self.isolation()
+        self.isolated_env(pin)
+        with (
+            patch.object(cli.journal, "publisher", wraps=cli.journal.publisher) as writer,
+            patch.object(self.api, "backend", wraps=self.api.backend) as store,
+        ):
+            code, lines = self.invoke("publish-isolated")
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ["original_publish=refused"])
+        self.assertTrue((self.state / "ci-original-publish-claim").is_dir())
+        with self.assertRaises(FileExistsError):
+            self.publish_isolated(pin)
+        self.assert_controller_call(self.controller_capture, pin)
+        self.controller_verify.assert_not_called()
+        writer.assert_not_called()
+        store.assert_not_called()
+        self.isolated.assert_not_called()
+        self.handoff.assert_not_called()
+        self.copy.assert_not_called()
+        self.put_witness.assert_not_called()
+        self.cluster.assert_called_once_with(self.state)
+        self.stop.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+
+    def test_controller_capture_refusal_consumes_claim_before_journal(self):
+        self.controller_capture.side_effect = Rejected("private controller capture failure")
+        self.refuse_controller_capture()
+
+    def test_controller_capture_rejects_false(self):
+        self.controller_capture.return_value = False
+        self.refuse_controller_capture()
+
+    def test_controller_capture_rejects_true(self):
+        self.controller_capture.return_value = True
+        self.refuse_controller_capture()
+
+    def refuse_controller_verify(self):
+        pin = self.isolation()
+        self.isolated_env(pin)
+        with (
+            patch.object(cli.journal, "recover", wraps=cli.journal.recover) as recover,
+            patch.object(tip_witness, "seal", wraps=tip_witness.seal) as seal,
+        ):
+            code, lines = self.invoke("publish-isolated")
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ["original_publish=refused"])
+        self.assert_controller_call(self.controller_capture, pin)
+        self.assert_controller_call(self.controller_verify, pin)
+        self.handoff.assert_called_once()
+        self.assertEqual(len(self.api.working.contents), 5)
+        self.assertEqual(len(self.api.journal.uploads), 8)
+        recover.assert_called_once()
+        self.copy.assert_not_called()
+        seal.assert_not_called()
+        self.put_witness.assert_not_called()
+        self.assertEqual(self.cluster.call_args_list, [call(self.state)] * 2)
+        self.assertEqual(self.stop.call_args_list, [call(self.state)] * 2)
+        self.assertEqual(self.offline.call_args_list, [call(self.state)] * 4)
+
+    def test_controller_verify_refusal_withholds_backup_witness_and_key(self):
+        self.controller_verify.side_effect = Rejected("private controller readback failure")
+        self.refuse_controller_verify()
+
+    def test_controller_verify_rejects_false(self):
+        self.controller_verify.return_value = False
+        self.refuse_controller_verify()
+
+    def test_controller_verify_rejects_true(self):
+        self.controller_verify.return_value = True
+        self.refuse_controller_verify()
+
+    def test_controller_capture_and_verify_bracket_the_isolated_handoff(self):
+        pin = self.isolation()
+        order = Mock()
+        recheck = cli._recheck
+
+        def capture(*args, **kwargs):
+            self.assertTrue((self.state / "ci-original-publish-claim").is_dir())
+
+        def deliver(callback, value):
+            callback(value)
+            order.delivered()
+
+        def check_files(state, originals):
+            recheck(state, originals)
+            if originals == {producer.transfer.RECEIPT: self.fx.owner["freeze_pin"]}:
+                order.freeze_checked()
+
+        self.controller_capture.side_effect = capture
+        with (
+            patch.object(cli.journal, "publisher", wraps=cli.journal.publisher) as writer,
+            self.intercept_originals(deliver),
+            patch.object(cli, "_recheck", side_effect=check_files),
+        ):
+            order.attach_mock(self.controller_capture, "capture")
+            order.attach_mock(writer, "journal")
+            order.attach_mock(self.controller_verify, "verify")
+            order.attach_mock(self.copy, "copy")
+            self.publish_isolated(pin)
+        self.assertEqual(
+            [name for name, _, _ in order.method_calls],
+            ["capture", "journal", "delivered", "freeze_checked", "verify", "copy"],
+        )
+        self.assert_controller_call(self.controller_capture, pin)
+        self.assert_controller_call(self.controller_verify, pin)
+        for field in ("run_owner", "source"):
+            self.assertIs(
+                self.controller_verify.call_args.kwargs[field],
+                self.controller_capture.call_args.kwargs[field],
+            )
+
     def assert_no_handoff(self, stops):
         self.handoff.assert_not_called()
         self.assertFalse(self.api.working.mutations or self.api.journal.uploads)
@@ -1056,6 +1188,8 @@ class PublisherTests(unittest.TestCase):
         ):
             self.publish_isolated(pin)
         send.assert_called_once()
+        self.assert_controller_call(self.controller_capture, pin)
+        self.controller_verify.assert_not_called()
         self.assertEqual(len(self.api.journal.uploads), 8)
         self.copy.assert_not_called()
         seal.assert_not_called()
@@ -1388,6 +1522,8 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(lines, ["original_publish=pass", "producer_public=" + public])
         self.bound.assert_not_called()
         self.verify.assert_not_called()
+        self.controller_capture.assert_not_called()
+        self.controller_verify.assert_not_called()
         self.assertEqual(len(self.api.working.contents), 5)
         self.assertEqual(len(self.api.journal.uploads), 8)
         self.assertEqual(len(self.copies), 5)

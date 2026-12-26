@@ -386,6 +386,118 @@ class AllReports(unittest.TestCase):
             self.assemble(**options)
         self.assertFalse(self.output.exists())
 
+    def controller_receipts(self):
+        from scripts import ci_intake_campaign, ci_isolation_campaign
+
+        _, options = self.producer_receipts()
+        paths = {
+            "isolation": self.state / ci_isolation_campaign.RECEIPT,
+            "intake": self.state / ci_intake_campaign.RECEIPT,
+        }
+        write_json(paths["intake"], dict(report=self.pins["M21"]))
+        intake_pin = digest(paths["intake"].read_bytes())
+        write_json(paths["isolation"], dict(intake_pin=intake_pin))
+        options["producer_controller_pins"] = dict(
+            isolation=digest(paths["isolation"].read_bytes()), intake=intake_pin
+        )
+        return paths, options
+
+    def test_controller_pins_require_an_exact_valid_pair_before_replay(self):
+        _, options = self.producer_receipts()
+        pair = tags(("isolation", "intake"))
+        partial = [{k: v} for k, v in pair.items()]
+        for bad in ([], {}, *partial, dict(pair, extra=digest(b"x"))):
+            with self.subTest(bad=bad):
+                self.reject_before_publication(
+                    Rejected, "unexpected_fields", **options, producer_controller_pins=bad
+                )
+        for name in pair:
+            for bad in (None, "a" * 63, "A" * 64):
+                with self.subTest(name=name, bad=bad):
+                    self.reject_before_publication(
+                        Rejected,
+                        "storage_object_id_invalid",
+                        **options,
+                        producer_controller_pins=pair | {name: bad},
+                    )
+        combined.serving.replay.assert_not_called()
+
+    def test_controller_pins_require_both_producer_pins_and_all_six_groups(self):
+        _, options = self.controller_receipts()
+        for name in ("producer_security_pin", "producer_statistical_pin"):
+            with self.subTest(missing=name):
+                self.reject_before_publication(
+                    final.Invalid, "combined-missing-producer-", **(options | {name: None})
+                )
+        for name in ("security", "adversarial", "isolation", "intake", "canary", "recovery"):
+            with self.subTest(missing=name):
+                removed = {name + "_archive": None, name + "_pins": None}
+                self.reject_before_publication(
+                    final.Invalid, "combined-missing-producer-", **options, **removed
+                )
+        combined.serving.replay.assert_not_called()
+
+    def test_controller_foreign_pins_block_first_write(self):
+        _, options = self.controller_receipts()
+        pair = options["producer_controller_pins"]
+        for name, reason in (("isolation", "digest-mismatch"), ("intake", "controller-link")):
+            with self.subTest(name=name):
+                changed = dict(options, producer_controller_pins=pair | {name: digest(b"other")})
+                self.reject_before_publication(final.Invalid, reason, **changed)
+
+    def test_controller_matching_hashes_cannot_replace_the_m05_to_m21_link(self):
+        paths, options = self.controller_receipts()
+        write_json(paths["isolation"], dict(intake_pin=digest(b"another intake")))
+        options["producer_controller_pins"]["isolation"] = digest(paths["isolation"].read_bytes())
+        self.reject_before_publication(final.Invalid, "controller-link", **options)
+
+    def test_controller_receipt_replacement_after_replay_blocks_first_write(self):
+        paths, options = self.controller_receipts()
+        for name, path in paths.items():
+            with self.subTest(name=name):
+                original = path.read_bytes()
+                self.clean.side_effect = lambda *args, target=path: write_json(
+                    target, dict(read_json(target), changed=True)
+                )
+                self.reject_before_publication(final.Invalid, "digest-mismatch", **options)
+                path.write_bytes(original)
+
+    def test_controller_caller_cannot_repin_a_replacement_during_replay(self):
+        paths, options = self.controller_receipts()
+        pair = options["producer_controller_pins"]
+
+        def replace(*args):
+            write_json(paths["intake"], dict(report=digest(b"other")))
+            pair["intake"] = digest(paths["intake"].read_bytes())
+            write_json(paths["isolation"], dict(intake_pin=pair["intake"]))
+            pair["isolation"] = digest(paths["isolation"].read_bytes())
+
+        self.isolation.side_effect = replace
+        self.reject_before_publication(final.Invalid, "digest-mismatch", **options)
+        self.isolation.assert_called_once()
+
+    def test_controller_originals_preserve_the_exact_18_reports_and_legacy_format(self):
+        from scripts import ci_original_controller
+
+        _, options = self.controller_receipts()
+        for name in ("repeat", "promotion", "inventory", "review"):
+            del self.args[name + "_archive"]
+            del self.args[name + ("_pins" if name == "inventory" else "_pin")]
+        pair = options["producer_controller_pins"]
+        with patch.object(
+            ci_original_controller, "check_receipts", wraps=ci_original_controller.check_receipts
+        ) as checked:
+            result = self.assemble(**options)
+        checked.assert_called_once_with(self.state, pair)
+        self.assertIsNot(checked.call_args.args[1], pair)
+        draft, receipt = self.read_draft(result)
+        excluded = {"M06", "M10", "M19", "M22"}
+        expected = {g: p for g, p in self.pins.items() if g not in excluded}
+        self.assertEqual(draft["reports"], expected)
+        for pin in pair.values():
+            self.assertNotIn(pin.encode(), canonical([result, draft, receipt]))
+        self.assertEqual(self.assemble(expected_draft_pin=result["index_sha256"]), result)
+
     def test_statistical_pin_requires_security_pin_and_both_archive_groups(self):
         _, pins = self.producer_receipts()
         for missing, changes in (

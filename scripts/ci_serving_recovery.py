@@ -1,6 +1,7 @@
 """Private fixed-phase consumer ownership; unchanged exact-ID Recovery primitives."""
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from mlsecops import (
@@ -23,6 +24,7 @@ from mlsecops.contracts import (
     safe_child,
     write_json,
 )
+from mlsecops.kube_worker import load_image
 from mlsecops.security_events import hexadecimal
 from scripts import ci_consumer_recovery as recovery
 from scripts import serving_campaign as campaign
@@ -232,6 +234,30 @@ class Lifecycle:
             # Docker observation needs no consumer config; retain no credentials.
             witness.observe_cluster(witness.producer)
 
+    def _initial_node(self, state):
+        # Compare the live cluster with the cleanup witness before touching its image store.
+        entry = self._witness("M13").record["cluster"]
+        need(entry is not None and entry["observed"] is True)
+        node = campaign.owned_node(state)
+        handle = node["container"]
+        need(list(entry["containers"]) == [handle])
+        volumes = sorted(node["volumes"])
+        need(volumes == sorted(entry["volumes"]))
+        need(all(entry["volumes"][name]["container"] == handle for name in volumes))
+        return handle, node["namespace"], volumes
+
+    def _prepare_initial_storage(self, state):
+        before = self._initial_node(state)
+        image = self.owner["source"]["image_id"]
+        tag = "trusted-mlsecops:sha-" + image.removeprefix("sha256:")
+        # No workload starts here. The controller still loads and verifies the
+        # approved image itself. Join the loader before any failure can reach cleanup.
+        with ThreadPoolExecutor(max_workers=1) as loader:
+            pending = loader.submit(load_image, state, image)
+            kube_storage.bootstrap(state)
+            need(pending.result() == (tag, image))
+        need(self._initial_node(state) == before)
+
     def start(self, state, source_pin):
         self._open()
         state = self._state(state)
@@ -240,7 +266,7 @@ class Lifecycle:
             and all(v == "unused" for v in self.record["phases"].values())
         )
         self._bootstrap_cluster(state, "M13", source_pin)
-        kube_storage.bootstrap(state)
+        self._prepare_initial_storage(state)
         self._live_sql(state, source_pin)
         self.record["phases"]["M13"] = "active"
         self._save()

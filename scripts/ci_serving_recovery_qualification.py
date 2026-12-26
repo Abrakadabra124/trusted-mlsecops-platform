@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event, current_thread
 from unittest.mock import call, patch
 
 from mlsecops import cluster, kube_storage, storage_bootstrap, storage_pki
@@ -31,6 +32,9 @@ class LifecycleLoadTests(unittest.TestCase):
         self.fx.setUp()
         self.native = self.fx.m
         self.lifecycle = self.native.lifecycle.Lifecycle
+        self.enterContext(
+            patch.object(self.native.lifecycle, "load_image", side_effect=AssertionError("no load"))
+        )
         self.enterContext(patch.object(self.lifecycle, "load", self.fx.native_load))
         self.cleanup = self.enterContext(patch.object(self.lifecycle, "cleanup"))
 
@@ -111,6 +115,14 @@ class ServingRecoveryTests(unittest.TestCase):
         self.kube_boot = self.enterContext(
             patch.object(kube_storage, "bootstrap", side_effect=self.kube)
         )
+        image_id = SOURCE["image_id"]
+        self.load_image = self.enterContext(
+            patch.object(
+                self.module,
+                "load_image",
+                return_value=("trusted-mlsecops:sha-" + image_id.removeprefix("sha256:"), image_id),
+            )
+        )
         self.enterContext(patch.object(cluster, "command", side_effect=self.command))
         self.enterContext(patch.object(campaign, "command", side_effect=self.command))
         self.enterContext(
@@ -127,7 +139,9 @@ class ServingRecoveryTests(unittest.TestCase):
                 side_effect=lambda state: read_json(state / "kubernetes-storage/marker.json"),
             )
         )
-        self.enterContext(patch.object(campaign, "owned_node", side_effect=self.owned_node))
+        self.owned = self.enterContext(
+            patch.object(campaign, "owned_node", side_effect=self.owned_node)
+        )
         for target in ("subprocess.run", "subprocess.Popen", "socket.socket"):
             self.enterContext(patch(target, side_effect=AssertionError("no infrastructure")))
         self.life = self.module.Lifecycle.begin(
@@ -205,6 +219,131 @@ class ServingRecoveryTests(unittest.TestCase):
         pin = self.life.bootstrap_sql(self.state)
         self.life.start(self.state, pin)
         return pin
+
+    def assert_m13_recoverable(self):
+        self.assertTrue(self.record("M13")["cluster"]["observed"])
+        reloaded = self.load()
+        for life in (self.life, reloaded):
+            self.assertNotIn("active", life.record["phases"].values())
+        self.assertEqual(reloaded.cleanup(), dict.fromkeys((*PHASES, "SQL"), True))
+        self.assertNotIn(IDS["M13"], self.docker.rows)
+        self.assertFalse(self.docker.volumes)
+        self.assertFalse(self.docker.rows[SQL_ID]["State"]["Running"])
+
+    def test_unrecorded_m13_observation_blocks_both_operations(self):
+        pin = self.life.bootstrap_sql(self.state)
+        with patch.object(recovery.Recovery, "observe_cluster", return_value=None) as observe:
+            with self.assertRaises(Rejected):
+                self.life.start(self.state, pin)
+            observe.assert_called_once()
+        self.assertFalse(self.record("M13")["cluster"]["observed"])
+        self.load_image.assert_not_called()
+        self.kube_boot.assert_not_called()
+        self.assertNotIn("active", self.load().record["phases"].values())
+        self.assertFalse(self.load().cleanup()["M13"])
+        self.assertIn(IDS["M13"], self.docker.rows)
+
+    def assert_foreign_node_refused(self, **changes):
+        self.owned.side_effect = lambda state: self.owned_node(state) | changes
+        with self.assertRaises(Rejected):
+            self.active()
+        self.owned.assert_called_with(self.state)
+        self.load_image.assert_not_called()
+        self.kube_boot.assert_not_called()
+        self.assert_m13_recoverable()
+
+    def test_foreign_m13_container_blocks_both_operations(self):
+        self.assert_foreign_node_refused(container="f" * 64)
+
+    def test_foreign_m13_volume_blocks_both_operations(self):
+        self.assert_foreign_node_refused(volumes=["foreign-volume"])
+
+    def assert_preparation_refused(self):
+        with self.assertRaises(Rejected):
+            self.active()
+        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
+        self.kube_boot.assert_called_once_with(self.state)
+        marker = read_json(self.state / "kubernetes-storage/marker.json")
+        self.assertEqual(marker, {"volume_uid": "M13"})
+        self.assert_m13_recoverable()
+
+    def test_m13_namespace_change_during_preparation_blocks_activation(self):
+        def replace_namespace(state):
+            self.owned.assert_called_with(state)
+            self.kube(state)
+            self.owned.side_effect = lambda path: self.owned_node(path) | {"namespace": "foreign"}
+
+        self.kube_boot.side_effect = replace_namespace
+        self.assert_preparation_refused()
+
+    def test_m13_image_load_error_blocks_activation_after_storage(self):
+        self.load_image.side_effect = Rejected("image load failed")
+        self.assert_preparation_refused()
+
+    def test_changed_m13_image_id_with_expected_tag_blocks_activation(self):
+        tag, _ = self.load_image.return_value
+        self.load_image.return_value = tag, "sha256:" + "f" * 64
+        self.assert_preparation_refused()
+
+    def test_changed_m13_image_tag_with_expected_id_blocks_activation(self):
+        self.load_image.return_value = "trusted-mlsecops:sha-" + "f" * 64, SOURCE["image_id"]
+        self.assert_preparation_refused()
+
+    def test_m13_rechecks_source_pin_after_preparation(self):
+        def change_marker(state):
+            self.kube(state)
+            path = state / "storage.json"
+            path.write_bytes(bounded_read(path) + b" ")
+
+        self.kube_boot.side_effect = change_marker
+        self.assert_preparation_refused()
+
+    def synchronize_m13(self, *, fail_storage=False):
+        caller = current_thread()
+        loading, storage_done, loaded = Event(), Event(), Event()
+
+        def load(state, image):
+            self.assertIsNot(current_thread(), caller)
+            self.assertEqual(image, SOURCE["image_id"])
+            self.owned.assert_called_with(state)
+            loading.set()
+            self.assertTrue(storage_done.wait(timeout=5))
+            loaded.set()
+            return self.load_image.return_value
+
+        def storage(state):
+            try:
+                self.assertIs(current_thread(), caller)
+                self.owned.assert_called_with(state)
+                self.assertTrue(loading.wait(timeout=5))
+                if fail_storage:
+                    raise Rejected("storage bootstrap failed")
+                self.kube(state)
+            finally:
+                storage_done.set()
+
+        self.load_image.side_effect = load
+        self.kube_boot.side_effect = storage
+        return loaded
+
+    def test_m13_storage_failure_waits_for_image_before_cleanup(self):
+        loaded = self.synchronize_m13(fail_storage=True)
+        with self.assertRaisesRegex(Rejected, "storage bootstrap failed"):
+            self.active()
+        self.assertTrue(loaded.is_set())
+        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
+        self.kube_boot.assert_called_once_with(self.state)
+        self.assert_m13_recoverable()
+
+    def test_m13_overlaps_pinned_image_load_with_storage_on_calling_thread(self):
+        loaded = self.synchronize_m13()
+        self.active()
+        self.assertTrue(loaded.is_set())
+        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
+        self.kube_boot.assert_called_once_with(self.state)
+        self.assertEqual(
+            self.load().record["phases"], dict(M13="active", M14="unused", M15="unused")
+        )
 
     def test_wrong_run_source_and_producer_workspace_refuse_without_actions(self):
         for changes in (
@@ -384,6 +523,8 @@ class ServingRecoveryTests(unittest.TestCase):
         self.cluster_boot.side_effect = failed
         with self.assertRaises(Rejected):
             self.life.start(self.state, pin)
+        self.load_image.assert_not_called()
+        self.kube_boot.assert_not_called()
         self.assertTrue(self.record("M13")["cluster"]["observed"])
         shutil.rmtree(self.state)
         with patch.object(cluster, "validate_cluster", side_effect=AssertionError("no API")):
@@ -400,6 +541,8 @@ class ServingRecoveryTests(unittest.TestCase):
                 self.life.start(self.state, pin)
         with self.assertRaises(Rejected):
             self.load().start(self.state, pin)
+        self.load_image.assert_not_called()
+        self.kube_boot.assert_not_called()
         result = self.load().cleanup()
         self.assertFalse(result["M13"])
         self.assertTrue(result["SQL"])
@@ -407,6 +550,7 @@ class ServingRecoveryTests(unittest.TestCase):
 
     def test_all_phases_preserve_sql_pin_and_archive_before_bootstrap(self):
         pin = self.active()
+        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
         packets = []
         for phase in ("M13", "M14"):
             packets.append(self.life.transition(self.state, phase, pin))
@@ -415,6 +559,7 @@ class ServingRecoveryTests(unittest.TestCase):
             retired = self.state / "ci-serving-retired" / phase
             self.assertEqual(read_json(retired / "cluster.json")["namespace_uid"], phase)
         self.assertEqual(len(campaign.chain(packets, pin)), 3)
+        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
         directory = self.producer / self.module.DIRECTORY
         for name in ("SQL", *PHASES):
             owner = self.producer if name == "SQL" else self.state

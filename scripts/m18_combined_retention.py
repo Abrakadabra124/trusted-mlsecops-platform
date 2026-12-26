@@ -210,6 +210,7 @@ def assemble_draft(
     security_pins=None,
     producer_security_pin=None,
     producer_statistical_pin=None,
+    producer_controller_pins=None,
     intake_archive=None,
     intake_pins=None,
     inventory_archive=None,
@@ -223,6 +224,12 @@ def assemble_draft(
     expected_draft_pin=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
+    controller_pins = None
+    if producer_controller_pins is not None:
+        controller_pins = decode(canonical(producer_controller_pins), final.LIMIT)
+        require_fields(controller_pins, ("isolation", "intake"))
+        for pin in controller_pins.values():
+            object_id(pin)
     left, right = _owners(serving_owner, shared_owner)
     for pin in (serving_index_pin, shared_index_pin, plan_pin):
         object_id(pin)
@@ -266,6 +273,13 @@ def assemble_draft(
         )
     if producer_statistical_pin is not None:
         final.need("adversarial" in groups, "combined-missing-producer-statistical")
+    if controller_pins is not None:
+        # The statistical pin already requires the security pin and both archive groups.
+        final.need(
+            producer_statistical_pin is not None
+            and {"isolation", "intake", "canary", "recovery"} <= groups.keys(),
+            "combined-missing-producer-controller",
+        )
     for a, b in combinations(locations, 2):
         final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
     path = safe_child(runtime, "evidence/M18-plan.json")
@@ -370,6 +384,10 @@ def assemble_draft(
         from scripts.ci_original_statistical import RECEIPT
 
         final.pinned(safe_child(runtime, RECEIPT), object_id(producer_statistical_pin))
+    if controller_pins is not None:
+        from scripts import ci_original_controller
+
+        ci_original_controller.check_receipts(runtime, controller_pins)
     return _publish(
         output, raw, serving_index_pin, shared_index_pin, plan_pin, groups, expected_draft_pin
     )

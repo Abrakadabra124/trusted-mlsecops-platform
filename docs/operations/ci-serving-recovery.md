@@ -33,6 +33,30 @@ owns one hosted runner. It captures dependency stdout/stderr privately.
   the unchanged legacy transition. Require >=95% statements and branches for
   each changed security module, using only boundary fixtures locally.
 
+## First M13 image load and recovery
+
+After observing the M13 cluster, `Lifecycle.start` matches the live node and
+its exclusive volumes against the recorded cleanup witness. It reads the
+namespace UID through the cluster marker. The witness itself records Docker
+ownership only. One background thread loads the fixed source image ID while
+the caller prepares storage. The caller waits for both operations, checks
+the returned tag and ID, reopens the node, volumes and namespace, and checks
+the original SQL pin before marking M13 active. Normal controller image
+verification and all phase freshness checks still run.
+
+If loading, storage or identity checks fail, keep M13 in `starting`.
+Let the loader finish before cleanup. Keep the original owner journal and
+use the existing recovery procedure below. Confirm all four cleanup results,
+including SQL. Escalate conflicting ownership without deleting by name.
+Do not try another image or restart a phase in this workspace.
+
+Measure the producer issue time and the actual M14 and M15 entry checks
+on the same hosted attempt. Both need at least 600 seconds left on the
+original 1800 second window. Check the M13 cluster and transition durations
+separately. Synthetic concurrency tests establish ordering only. Preloading
+M14 or M15 before their respective time checks would itself consume that
+reserve. The two transitions therefore keep their original order.
+
 ## Intended caller API
 
 `Lifecycle.begin(producer, state, run_owner=..., source=...)` creates the durable

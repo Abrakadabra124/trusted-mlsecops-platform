@@ -12,6 +12,7 @@ from scripts import ci_campaign_journal as journal
 from scripts import ci_campaign_terminal as terminal
 from scripts import ci_operator_tip as operator
 from scripts import ci_origin_backup as backup
+from scripts import ci_original_controller as controller
 from scripts import ci_original_security as security
 from scripts import ci_original_statistical as statistical
 from scripts import ci_primary_carrier as carrier
@@ -121,7 +122,16 @@ def _security_group(root, views, plan_pin, receipt_pin, statistical_pin=None):
 
 
 def _from_bundle(
-    root, views, plan_pin, *, key, pins, bundle_pin, security_pin=None, statistical_pin=None
+    root,
+    views,
+    plan_pin,
+    *,
+    key,
+    pins,
+    bundle_pin,
+    security_pin=None,
+    statistical_pin=None,
+    isolation_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     trusted_pins = decode(canonical(pins), 4096)
@@ -138,6 +148,7 @@ def _from_bundle(
             private=private,
             security_pin=security_pin,
             statistical_pin=statistical_pin,
+            isolation_pin=isolation_pin,
         )
 
 
@@ -160,9 +171,11 @@ def _join(
     private=None,
     security_pin=None,
     statistical_pin=None,
+    isolation_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     _need(statistical_pin is None or security_pin is not None)
+    _need(isolation_pin is None or statistical_pin is not None)
     options = {}
     if recovery_pins is not None:
         # Same two pin maps as ci_recovery_campaign.capture. Neither receiver
@@ -181,6 +194,16 @@ def _join(
         _need(recovery_pins is not None and private is not None)
         options.update(_security_group(root, views, plan_pin, security_pin, statistical_pin))
         options["producer_security_pin"] = security_pin
+    if isolation_pin is not None:
+        serving = views["serving"]["owner"]
+        options.update(
+            controller.inputs(
+                root,
+                owner={k: serving[k] for k in combined.COMMON},
+                upstream={g: serving["report_pins"][g] for g in controller.producer.upstream.GATES},
+                isolation_pin=isolation_pin,
+            )
+        )
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
     # Claim the attempt once. Even an interrupted first import must never be
@@ -215,6 +238,10 @@ def _join(
         if statistical_pin is not None:
             final.pinned(safe_child(root / ".runtime", statistical.RECEIPT), statistical_pin)
             expected.update(options["adversarial_pins"])
+        if isolation_pin is not None:
+            controller.check_receipts(root / ".runtime", options["producer_controller_pins"])
+            expected.update(options["isolation_pins"])
+            expected["M21"] = options["intake_pins"]["report"]
         store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
         draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
         final.same(draft["reports"], expected, "parallel-draft-reports")
@@ -239,6 +266,7 @@ def _from_witness(root, views, plan_pin, *, key, originals):
         bundle_pin=originals["bundle_pin"],
         security_pin=originals["security_pin"],
         statistical_pin=originals["statistical_pin"],
+        isolation_pin=originals["isolation_pin"],
     )
 
 

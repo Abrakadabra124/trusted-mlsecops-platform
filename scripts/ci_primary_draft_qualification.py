@@ -402,7 +402,10 @@ class ParallelRead(unittest.TestCase):
                 dict(
                     key=campaign.KEY,
                     pins=proof["recovery_pins"],
-                    **{k: proof[k] for k in ("bundle_pin", "security_pin", "statistical_pin")},
+                    **{
+                        k: proof[k]
+                        for k in ("bundle_pin", "security_pin", "statistical_pin", "isolation_pin")
+                    },
                 ),
             )
         self.assertFalse(self.output.exists())
@@ -700,6 +703,39 @@ class RecoveryJoin(unittest.TestCase):
     def test_producer_statistics_require_two_originals_with_the_same_isolation(self):
         self.exercise_bundle(secured=True, statistics=True)
 
+    def controller_receipts(self, owner):
+        from scripts import ci_original_controller as controller
+
+        fx = self.fx
+        intake, isolation = controller.intake, controller.isolation
+        for name, reader in (("intake", intake.retention), ("isolation", isolation.lab)):
+            fx.archives[name] = fx.archives[name].rename(fx.state / reader.STORE)
+        intake_pin = controller.producer.put(
+            fx.state,
+            intake.RECEIPT,
+            dict(
+                schema_version=1,
+                run_owner=owner["run_owner"],
+                source_revision=owner["expected"]["source_revision"],
+                demo=owner["freeze"][intake.DEMO],
+                controller_reports={g: fx.pins[g] for g in intake.AUTHORITY_FIELDS},
+                pins=fx.args["intake_pins"],
+                release_ready=False,
+            ),
+        )
+        return controller.producer.put(
+            fx.state,
+            isolation.RECEIPT,
+            dict(
+                schema_version=1,
+                owner={k: owner[k] for k in self.draft.combined.COMMON},
+                reports=fx.group("isolation"),
+                upstream={k: owner["report_pins"][k] for k in controller.producer.upstream.GATES},
+                intake_pin=intake_pin,
+                release_ready=False,
+            ),
+        )
+
     def exercise_bundle(self, *, secured, statistics=False):
         import shutil
 
@@ -757,7 +793,7 @@ class RecoveryJoin(unittest.TestCase):
                 release_ready=False,
                 run_owner=owner["run_owner"],
                 freeze_pin=owner["freeze_pin"],
-                isolation_pin=digest(b"M05"),
+                isolation_pin=self.controller_receipts(owner) if statistics else digest(b"M05"),
                 security_pin=digest(b"M23"),
                 offline_pin=digest(b"offline"),
                 criteria_sha256=digest(canonical(criteria)),
@@ -787,7 +823,9 @@ class RecoveryJoin(unittest.TestCase):
 
             store()
             receipt = fx.state / statistical.RECEIPT
-            proof_ref, campaigns = original.capture_pair(fx.root, owner, fx.values, criteria)
+            proof_ref, campaigns = original.capture_pair(
+                fx.root, owner, fx.values, criteria, isolation_pin=record["isolation_pin"]
+            )
             stats = fx.state / statistical.archive.STORE
             proof = decode(self.draft.final.pinned(receipt, proof_ref["receipt_pin"]))
             group = proof["pins"]
@@ -931,7 +969,28 @@ class RecoveryJoin(unittest.TestCase):
                     originals=retained | updates,
                 )
 
-            self.assertEqual(read_record(), result)
+            from scripts import ci_original_controller as controller
+
+            witness_result = read_record()
+            self.assertEqual(read_record(), witness_result)
+            complete, _ = fx.read_draft(witness_result)
+            self.assertEqual(
+                complete["reports"], joined["reports"] | fx.group("isolation") | fx.group("intake")
+            )
+            self.assertEqual(len(complete["reports"]), 18)
+            for source in (
+                fx.state / controller.isolation.RECEIPT,
+                fx.state / controller.intake.RECEIPT,
+                fx.archives["isolation"] / self.draft.combined.transfer.CAS / fx.pins["M05"],
+                fx.archives["intake"] / self.draft.combined.transfer.CAS / fx.pins["M21"],
+            ):
+                original = source.read_bytes()
+                source.unlink()
+                with self.subTest(lost=source.name), self.assertRaises(Rejected):
+                    read_record()
+                self.assertFalse(source.exists())
+                source.write_bytes(original)
+            self.assertEqual(assemble(), result)
             for field in ("bundle_pin", "security_pin", "statistical_pin"):
                 with self.subTest(replaced=field), self.assertRaises(Rejected):
                     read_record(**{field: digest(b"substituted")})

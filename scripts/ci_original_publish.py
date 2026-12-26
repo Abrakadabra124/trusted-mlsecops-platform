@@ -366,6 +366,11 @@ def publish(
         # must never stop the winner's container before its freeze claim exists.
         safe_child(state, "ci-original-publish-claim").mkdir(mode=0o700)
         try:
+            if isolation_pin is not _UNSET:
+                from scripts import ci_original_controller as controller
+
+                controller_inputs = dict(plan=plan, isolation_pin=isolation_pin, **binding)
+                _need(controller.capture(root, state, **controller_inputs) is None)
             append = journal.publisher(api, key_path=signer, **params)
             tip = last = None
 
@@ -411,6 +416,7 @@ def publish(
                 freeze = campaign.producer.transfer.RECEIPT
                 _need(snapshot["freeze_pin"] == originals.get(freeze))
                 _recheck(state, {freeze: snapshot["freeze_pin"]})
+                _need(controller.verify(root, state, **controller_inputs) is None)
                 witness_inputs["originals"] = snapshot
             # copy_originals returns only after comparing every retained byte and
             # rechecking full membership in the independently pinned release.

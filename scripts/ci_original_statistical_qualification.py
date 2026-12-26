@@ -9,7 +9,7 @@ from mlsecops.contracts import Rejected, digest
 from scripts import ci_original_statistical as stats
 
 
-def capture_pair(root, owner, values, plan):
+def capture_pair(root, owner, values, plan, *, isolation_pin=digest(b"M05")):
     """Build synthetic primary files and pass them through the real archive producer."""
     from scripts import m18_adversarial_retention_qualification as fixtures
 
@@ -53,7 +53,7 @@ def capture_pair(root, owner, values, plan):
             state,
             owner=owner,
             plan=plan,
-            isolation_pin=digest(b"M05"),
+            isolation_pin=isolation_pin,
             statistical_pin=receipt,
         )
     return proof, materials
