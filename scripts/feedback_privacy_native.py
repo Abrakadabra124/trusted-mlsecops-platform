@@ -2,6 +2,7 @@
 
 import secrets
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from mlsecops import audit_evidence, audit_snapshot, feedback, signing, storage_snapshot
 from mlsecops.contracts import (
@@ -176,10 +177,12 @@ def qualify(state, report):
     outputs = []
     receipt = feedback.receipt(feedback.document(canonical(actual)))
 
-    def execute(arguments, expected=receipt):
-        result = storage_snapshot.binary_streams(
+    def capture(arguments):
+        return storage_snapshot.binary_streams(
             [sys.executable, "-m", "mlsecops.feedback", *arguments], output_limit=4096, timeout=30
         )
+
+    def accept(result, expected):
         check_output(result, needles, expected)
         outputs.append(
             {
@@ -188,6 +191,9 @@ def qualify(state, report):
             }
         )
         return expected
+
+    def execute(arguments, expected=receipt):
+        return accept(capture(arguments), expected)
 
     proof = feedback_native.qualify_record(state, destination, actual, invoke=execute)
     ingestor, curator = (
@@ -200,13 +206,19 @@ def qualify(state, report):
         ('{"private":"' + secret).encode(),
         marker.encode() + b"x" * feedback.MAX_BYTES,
     )
+    paths = []
     for index, payload in enumerate(payloads):
         path = destination / ("private-file-" + marker + "-" + str(index) + ".json")
         atomic_write(path, payload)
-        execute(["submit", "--client", ingestor, "--file", str(path)], None)
-    execute(
-        ["submit", "--client", ingestor, "--file", str(destination / ("missing-" + marker))], None
-    )
+        paths.append(path)
+    paths.append(destination / ("missing-" + marker))
+
+    # map preserves input order. On failure the context waits for running captures.
+    submissions = [["submit", "--client", ingestor, "--file", str(path)] for path in paths]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for result in pool.map(capture, submissions):
+            accept(result, None)
+
     execute(["submit", "--client", curator, "--file", str(destination / "submission.json")], None)
     execute(["inspect", "--client", curator, "--reference", marker], None)
     value = {

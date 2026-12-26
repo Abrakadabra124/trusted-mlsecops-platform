@@ -31,6 +31,9 @@ on:
       - 'scripts/ci_isolation*.py'
       - 'scripts/ci_decision*.py'
       - 'scripts/ci_inventory_*.py'
+      - 'scripts/feedback_privacy_*.py'
+      - 'scripts/inventory_fleet_*.py'
+      - 'scripts/inventory_delivery_qualification.py'
       - 'scripts/canary_candidate_native*.py'
       - 'scripts/canary_rollout_native*.py'
       - 'scripts/canary_stable_native*.py'
@@ -220,6 +223,23 @@ jobs:
                   print(name, covered, stats[covered], "/", stats[total])
                   if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
                       raise SystemExit(f"Owner evidence coverage below policy in {name}")
+          PY
+      - name: Check M13 feedback and M19 prediction scheduling without infrastructure
+        run: |
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/schedule.coverage" --source=scripts.inventory_fleet_native,scripts.feedback_privacy_native -m unittest scripts.inventory_fleet_schedule_qualification scripts.inventory_fleet_qualification scripts.inventory_fleet_evidence_qualification scripts.inventory_delivery_qualification scripts.feedback_privacy_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/schedule.coverage" -o "$RUNNER_TEMP/schedule.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "schedule.json").read_bytes())["files"]
+          if set(files) != {"scripts/inventory_fleet_native.py", "scripts/feedback_privacy_native.py"}:
+              raise SystemExit("Unexpected scheduling modules")
+          for name, item in files.items():
+              stats = item["summary"]
+              for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(name, covered, stats[covered], "/", stats[total])
+                  if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
+                      raise SystemExit(f"Scheduling coverage below policy in {name}")
           PY
       - name: Verify original report readers without release authority
         run: |

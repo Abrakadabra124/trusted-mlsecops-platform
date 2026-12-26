@@ -4,6 +4,7 @@ import asyncio
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 
@@ -25,6 +26,7 @@ from mlsecops.contracts import (
     decode,
     digest,
     read_json,
+    require_fields,
     safe_child,
 )
 from mlsecops.datasets import FEATURES
@@ -47,7 +49,7 @@ def pinned(state):
     return decode(read_pinned(safe_child(state, materials.FILE), hexadecimal(pin)))
 
 
-def prepare(state, client, report, policy, keys, campaign, expected, features):
+def _bind(state, client, report, policy, keys, expected, features):
     package = release_bundle.load(
         client, report["proposal_reference"], publisher_public=keys["approver"]
     )
@@ -60,8 +62,23 @@ def prepare(state, client, report, policy, keys, campaign, expected, features):
         expected=expected,
         clock=math.ceil(time.time()),
     )
-    batch = PredictionBatch(verified["model"], features)
-    output, execution = sandbox.run_worker(expected["image_id"], batch.request, timeout=30)
+    return context, package, verified, PredictionBatch(verified["model"], features)
+
+
+def _fresh(bound):
+    _, _, verified, _ = bound
+    require(math.ceil(time.time()) < verified["manifest"]["expires_at"])
+
+
+def _predict(image, bound):
+    # Scheduling may have crossed the validity boundary since submission.
+    _fresh(bound)
+    return sandbox.run_worker(image, bound[3].request, timeout=30)
+
+
+def _finish(state, report, campaign, expected, features, bound, result):
+    context, package, verified, batch = bound
+    output, execution = result
     scores, _, receipt = batch.consume(output)
     require(
         execution["image_id"] == expected["image_id"]
@@ -72,6 +89,7 @@ def prepare(state, client, report, policy, keys, campaign, expected, features):
         {**reference, "model": report["model_sha256"], "bundle": report["subject_sha256"]}
     )
     issued = int(time.time())
+    require(issued < verified["manifest"]["expires_at"])
     permit = dict(
         schema_version=1,
         purpose=KIND,
@@ -94,6 +112,41 @@ def prepare(state, client, report, policy, keys, campaign, expected, features):
         golden=reference,
     )
     return context, golden, sha(permit), item
+
+
+def prepare(state, client, report, policy, keys, campaign, expected, features):
+    bound = _bind(state, client, report, policy, keys, expected, features)
+    result = _predict(expected["image_id"], bound)
+    return _finish(state, report, campaign, expected, features, bound, result)
+
+
+def prepare_fleet(state, client, reports, policy, keys, campaign, expected, features):
+    """Overlap one isolated prediction with the next read. Never queue a second worker."""
+    require_fields(reports, set(ROLES.values()))
+    labels = iter(reports)
+    current = next(labels)
+    bound = _bind(state, client, reports[current], policy, keys, expected, features)
+    releases = {}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for following in (*labels, None):
+            # The previous worker may have been running when this proposal was verified.
+            _fresh(bound)
+            job = pool.submit(_predict, expected["image_id"], bound)
+            try:
+                if following is not None:
+                    prepared = _bind(
+                        state, client, reports[following], policy, keys, expected, features
+                    )
+            except BaseException:
+                # A worker failure (including cleanup) must not be suppressed by a read failure.
+                job.result()
+                raise
+            releases[current] = _finish(
+                state, reports[current], campaign, expected, features, bound, job.result()
+            )
+            if following is not None:
+                current, bound = following, prepared
+    return releases
 
 
 def observe(engine, port):
@@ -140,10 +193,9 @@ def capture(root, state, owner, files, campaign):
     public = inputs["qualification_root"]
     directory = safe_child(state, "evidence/M19-fleet-" + campaign)
     directory.mkdir(mode=0o700, exist_ok=False)
-    releases = {
-        k: prepare(state, client, r, policy, keys, campaign, expected, features)
-        for k, r in inputs["reports"].items()
-    }
+    releases = prepare_fleet(
+        state, client, inputs["reports"], policy, keys, campaign, expected, features
+    )
     key = safe_child(state, materials.KEY)
     roster = dict(
         schema_version=1,

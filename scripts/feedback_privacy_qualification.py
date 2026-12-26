@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -201,25 +202,42 @@ class FeedbackPrivacyContracts(unittest.TestCase):
                 with self.assertRaises(Rejected):
                     probe.reverify(state, changed)
 
-    def test_hosted_path_executes_three_ordinary_successes_and_eight_rejections(self):
+    def run_hosted(self, reject_file, *, failure=None):
         source, baseline, report, _, _ = fixture()
         receipt = baseline["quarantine"]["receipt"]
+        owner = threading.current_thread()
+        marker = "d" * 32
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary).resolve()
             destination = probe.directory(state, report)
             destination.parent.mkdir(parents=True)
-            count = 0
+            ingestor = str(state / "storage-clients/ingestor")
+            curator = str(state / "storage-clients/curator")
+            paths = [destination / f"private-file-{marker}-{i}.json" for i in range(5)]
+            missing = destination / ("missing-" + marker)
+            written, serial = [], []
+
+            def write(path, content):
+                self.assertIs(threading.current_thread(), owner)
+                atomic_write(path, content)
+                written.append(path)
 
             def execute(arguments, **options):
-                nonlocal count
                 self.assertEqual(arguments[:3], [sys.executable, "-m", "mlsecops.feedback"])
                 self.assertEqual(options, {"output_limit": 4096, "timeout": 30})
-                count += 1
-                return {
-                    "returncode": 0 if count <= 3 else 1,
-                    "stdout": canonical(receipt) + b"\n" if count <= 3 else b"",
-                    "stderr": b"" if count <= 3 else b"feedback_rejected\n",
-                }
+                args = arguments[3:]
+                if args[:4] == ["submit", "--client", ingestor, "--file"]:
+                    self.assertEqual(written, paths)
+                    self.assertIsNot(threading.current_thread(), owner)
+                    self.assertEqual(len(serial), 3)
+                    self.assertEqual(len(args), 5)
+                    self.assertFalse(missing.exists())
+                    return reject_file([*paths, missing].index(Path(args[4])))
+                self.assertIs(threading.current_thread(), owner)
+                serial.append(args)
+                if len(serial) <= 3:
+                    return {"returncode": 0, "stdout": canonical(receipt) + b"\n", "stderr": b""}
+                return {"returncode": 1, "stdout": b"", "stderr": b"feedback_rejected\n"}
 
             def qualify_record(state, destination, actual, *, invoke):
                 self.assertEqual(actual, source)
@@ -233,27 +251,127 @@ class FeedbackPrivacyContracts(unittest.TestCase):
             with (
                 patch.object(probe, "hosted"),
                 patch.object(probe, "source", return_value=source),
+                patch.object(probe, "secrets") as secrets,
+                patch.object(probe, "atomic_write", write),
                 patch.object(probe.source_sql_privacy, "Window", return_value=window),
-                patch.object(probe.storage_snapshot, "binary_streams", side_effect=execute),
+                patch.object(probe.storage_snapshot, "binary_streams", execute),
                 patch.object(probe.feedback_native, "qualify_record", side_effect=qualify_record),
                 patch.object(
                     probe.feedback_native, "ledger", return_value=baseline["after_rejections"]
-                ),
+                ) as ledger,
                 patch.object(
                     probe.feedback_native,
                     "promotion_snapshot",
                     return_value=baseline["promotion_after_rejections"],
-                ),
+                ) as promotion,
                 patch.object(probe, "reverify", return_value=probe.SUMMARY) as reverify,
             ):
+                secrets.token_hex.side_effect = (marker, "e" * 64)
+                if failure:
+                    with self.assertRaisesRegex(Rejected, failure):
+                        probe.qualify(state, report)
+                    self.assertEqual(serial, [["submit"], ["submit"], ["inspect"]])
+                    self.assertEqual(written, paths)
+                    self.assertFalse((destination / "privacy.json").exists())
+                    ledger.assert_not_called()
+                    promotion.assert_not_called()
+                    window.close.assert_not_called()
+                    reverify.assert_not_called()
+                    return
                 result = probe.qualify(state, report)
-            self.assertEqual(count, 11)
+            self.assertEqual(
+                serial,
+                [
+                    ["submit"],
+                    ["submit"],
+                    ["inspect"],
+                    ["submit", "--client", curator, "--file", str(destination / "submission.json")],
+                    ["inspect", "--client", curator, "--reference", marker],
+                ],
+            )
             self.assertEqual(result["summary"], probe.SUMMARY)
             self.assertEqual(
                 digest((destination / "privacy.json").read_bytes()), result["proof_sha256"]
             )
+            ledger.assert_called_once_with(state)
+            promotion.assert_called_once_with(state)
             window.close.assert_called_once()
             reverify.assert_called_once()
+
+    def test_failed_file_drains_running_peer_and_blocks_publication(self):
+        for fault, reason in (
+            ("capture", "controlled_capture_failure"),
+            ("stdout", "feedback_privacy_output_canary"),
+            ("stderr", "feedback_privacy_output_canary"),
+            ("returncode", "feedback_privacy_output_contract"),
+        ):
+            started, draining, finished = (threading.Event() for _ in range(3))
+
+            def reject_file(index):
+                reply = {"returncode": 1, "stdout": b"", "stderr": b"feedback_rejected\n"}
+                if index == 1:
+                    started.set()
+                    self.assertTrue(draining.wait(5))
+                    finished.set()
+                if index == 0:
+                    self.assertTrue(started.wait(5))
+                    if fault == "capture":
+                        raise Rejected(reason)
+                    reply[fault] = 0 if fault == "returncode" else b"d" * 32
+                return reply
+
+            class ObservedPool(ThreadPoolExecutor):
+                def shutdown(pool, wait=True, **options):
+                    # Keep the peer active until the caller starts draining the pool.
+                    draining.set()
+                    super().shutdown(wait=wait, **options)
+                    self.assertTrue(wait)
+                    self.assertTrue(finished.is_set())
+
+            with (
+                self.subTest(fault=fault),
+                patch.object(probe, "ThreadPoolExecutor", wraps=ObservedPool) as factory,
+            ):
+                self.run_hosted(reject_file, failure=reason)
+                factory.assert_called_once_with(max_workers=3)
+                self.assertTrue(finished.is_set())
+
+    def test_hosted_path_executes_three_ordinary_successes_and_eight_rejections(self):
+        owner = threading.current_thread()
+        workers = {}
+        lock = threading.Lock()
+        missing_started = threading.Event()
+        replies = [
+            {"returncode": 1, "stdout": b"", "stderr": b"feedback_rejected\n"} for _ in range(6)
+        ]
+
+        def reject_file(index):
+            with lock:
+                self.assertNotIn(index, workers)
+                workers[index] = threading.current_thread()
+            # Hold two slots until the third worker has handled the other files.
+            if index < 2:
+                self.assertTrue(missing_started.wait(5))
+            if index == 5:
+                missing_started.set()
+            return replies[index]
+
+        checked = []
+        check_output = probe.check_output
+
+        def check(result, needles, expected):
+            self.assertIs(threading.current_thread(), owner)
+            check_output(result, needles, expected)
+            checked.append(result)
+
+        with patch.object(probe, "check_output", check):
+            self.run_hosted(reject_file)
+        self.assertEqual(set(workers), set(range(6)))
+        self.assertEqual(len(set(workers.values())), 3)
+        # All six replies are equal in value. Check identity to detect reordering.
+        for actual, expected in zip(checked[3:9], replies, strict=True):
+            self.assertIs(actual, expected)
+
         with (
             patch.object(probe, "hosted", side_effect=Rejected("not-hosted")),
             patch.object(probe, "source") as read,
