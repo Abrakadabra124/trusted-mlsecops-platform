@@ -2,6 +2,8 @@
 
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 
 from mlsecops import (
@@ -145,8 +147,25 @@ def pinned(path, reference, limit=LIMIT):
     return raw
 
 
+_READS = ContextVar("verified_m18_reads", default=None)
+
+
+@contextmanager
+def observe_blobs(archives):
+    """Record digests in caller-owned sets for selected archive paths, scoped to this replay."""
+    token = _READS.set(archives)
+    try:
+        yield
+    finally:
+        _READS.reset(token)
+
+
 def blob(state, reference, limit=16 * LIMIT):
-    return pinned(state / "evidence/M18-objects" / object_id(reference), reference, limit)
+    raw = pinned(state / "evidence/M18-objects" / object_id(reference), reference, limit)
+    reads = _READS.get()
+    if reads is not None and state in reads:
+        reads[state].add(reference)
+    return raw
 
 
 def retain(state, raw):

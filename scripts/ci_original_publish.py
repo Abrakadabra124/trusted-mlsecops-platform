@@ -411,6 +411,10 @@ def publish(
             _need(canonical(campaign.storage_bootstrap.validate(state)) == canonical(marker))
             _need(canonical(_cluster(state, binding, marker)["cluster"]) == cluster)
             _recheck(state, originals)
+            if isolation_pin is not _UNSET:
+                from scripts import ci_original_custody as custody
+
+                reads = scope.enter_context(custody.observe(state))
             public, storage = campaign.publish_original(
                 root,
                 state,
@@ -467,6 +471,16 @@ def publish(
                 **binding,
                 **witness_inputs,
             )
+            if isolation_pin is not _UNSET:
+                # Keep the local inventory separate from the six encrypted cloud objects.
+                custody.seal(
+                    state,
+                    reads,
+                    packet=witness,
+                    originals=snapshot,
+                    trusted_public=trusted_public,
+                    key_path=signer,
+                )
             put_witness(api, witness, release=origin_release, checkpoint=closed, **binding)
             _live(root, source_api, api, closed, public, key, binding)
             return public

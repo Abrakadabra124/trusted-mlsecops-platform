@@ -18,6 +18,10 @@ on:
       - 'scripts/ci_original_controller*.py'
       - 'scripts/ci_original_decisions*.py'
       - 'scripts/ci_original_inventory*.py'
+      - 'scripts/ci_original_copy*.py'
+      - 'scripts/ci_original_media*.py'
+      - 'scripts/ci_original_receipts*.py'
+      - 'scripts/ci_original_custody*.py'
       - 'scripts/ci_original_review*.py'
       - 'scripts/m18_review_join_qualification.py'
       - 'scripts/ci_original_repeat*.py'
@@ -155,6 +159,21 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.m18_canary_retention_qualification scripts.m18_recovery_retention_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_original_publish_qualification scripts.ci_campaign_workflow_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_tip_witness_qualification scripts.ci_operator_tip_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/originals.coverage" --source=scripts.ci_original_copy,scripts.ci_original_receipts,scripts.ci_original_media,scripts.ci_original_custody -m unittest scripts.ci_original_copy_qualification scripts.ci_original_receipts_qualification scripts.ci_original_media_qualification scripts.ci_original_custody_qualification
+          uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/originals.coverage" -o "$RUNNER_TEMP/originals.json"
+          uv run --locked python - <<'PY'
+          import json, os
+          from pathlib import Path
+          files = json.loads((Path(os.environ["RUNNER_TEMP"]) / "originals.json").read_bytes())["files"]
+          if set(files) != {"scripts/ci_original_copy.py", "scripts/ci_original_receipts.py", "scripts/ci_original_media.py", "scripts/ci_original_custody.py"}:
+              raise SystemExit("Unexpected original custody modules")
+          for name, item in files.items():
+              stats = item["summary"]
+              for covered, total in (("covered_lines", "num_statements"), ("covered_branches", "num_branches")):
+                  print(name, covered, stats[covered], "/", stats[total])
+                  if stats[total] <= 0 or stats[covered] * 100 < 95 * stats[total]:
+                      raise SystemExit(f"Original custody coverage below policy in {name}")
+          PY
           uv run --locked python -B -W error -m unittest scripts.ci_original_controller_qualification scripts.ci_original_controller_archive_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_repeat_qualification scripts.ci_original_decisions_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_inventory_qualification
@@ -205,7 +224,7 @@ jobs:
           PY
       - name: Check frozen evidence and private index preparation in a clean process
         run: |
-          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/owner.coverage" --source=mlsecops.final_evidence,scripts.m18_index_inputs,scripts.m18_owner_index,scripts.m18_join_inputs,scripts.m18_owner_draft,scripts.m18_restore_files,scripts.m18_restore_freeze,scripts.m18_owner_restore,scripts.m18_primary_archives,scripts.m18_primary_witness -m unittest scripts.final_evidence_qualification scripts.m18_index_inputs_qualification scripts.m18_owner_index_qualification scripts.m18_join_inputs_qualification scripts.m18_owner_draft_qualification scripts.m18_restore_files_qualification scripts.m18_restore_freeze_qualification scripts.m18_owner_restore_qualification scripts.m18_primary_archives_qualification scripts.m18_primary_witness_qualification
+          uv run --locked python -B -W error -m coverage run --branch --data-file="$RUNNER_TEMP/owner.coverage" --source=mlsecops.final_evidence,scripts.m18_index_inputs,scripts.m18_owner_index,scripts.m18_join_inputs,scripts.m18_owner_draft,scripts.m18_restore_files,scripts.m18_restore_freeze,scripts.m18_owner_restore,scripts.m18_primary_archives,scripts.m18_primary_witness -m unittest scripts.final_evidence_qualification scripts.m18_index_inputs_qualification scripts.m18_owner_index_qualification scripts.m18_join_inputs_qualification scripts.m18_owner_draft_qualification scripts.m18_restore_files_qualification scripts.m18_restore_freeze_qualification scripts.m18_owner_restore_qualification scripts.m18_primary_archives_qualification scripts.m18_primary_witness_qualification scripts.ci_original_custody_qualification.Custody.test_scope_restored_on_failure_and_nested_reads_do_not_escape
           uv run --locked python -m coverage json --data-file="$RUNNER_TEMP/owner.coverage" -o "$RUNNER_TEMP/owner.json"
           uv run --locked python - <<'PY'
           import json, os

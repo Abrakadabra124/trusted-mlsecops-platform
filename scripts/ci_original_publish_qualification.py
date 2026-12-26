@@ -11,7 +11,7 @@ from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, Mock, call, patch
 
 from mlsecops import signing
 from mlsecops.contracts import Rejected, canonical, digest, write_json
@@ -24,6 +24,7 @@ from scripts import ci_operator_tip as operator_tip
 from scripts import ci_origin_backup as origin_backup
 from scripts import ci_origin_backup_qualification as origins
 from scripts import ci_original_controller as controller
+from scripts import ci_original_custody as custody
 from scripts import ci_original_decisions as decisions
 from scripts import ci_original_inventory as inventory
 from scripts import ci_original_publish as cli
@@ -228,6 +229,17 @@ class PublisherTests(unittest.TestCase):
         self.inventory_verify = self.enterContext(
             patch.object(inventory, "verify", autospec=True, return_value=None)
         )
+
+        # The role verifiers above are fixtures. Simulate their bounded CAS reads
+        # while still exercising the real producer inventory, signing and readback.
+        def verified_reads(root, state, **kwargs):
+            for name in custody.STORES:
+                archive = state / name
+                ref = custody.final.retain(archive, name.encode())
+                custody.final.blob(archive, ref)
+            return DEFAULT
+
+        self.inventory_verify.side_effect = verified_reads
         self.copies = {}
         self.copy = Mock(side_effect=self.copy_originals)
         self.witness_bytes = None
@@ -1851,6 +1863,11 @@ class PublisherTests(unittest.TestCase):
         for name, packet in self.fx.packets.items():
             self.assertEqual(cli.campaign.control.attach(record, name, self.copies[name]), packet)
         self.put_witness.assert_called_once()
+        local = (self.state / custody.FILE).read_bytes()
+        record = signing.verify(custody.decode(local), custody.KIND, self.public)
+        self.assertEqual(record["packet_sha256"], digest(self.witness_bytes))
+        self.assertEqual(record["archives"], {n: [digest(n.encode())] for n in custody.STORES})
+        self.assertFalse(record["release_ready"])
         self.isolated.assert_called_once_with(
             self.root, self.state, key=control.KEY, isolation_pin=pin
         )

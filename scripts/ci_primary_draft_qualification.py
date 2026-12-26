@@ -1203,9 +1203,14 @@ class RecoveryJoin(unittest.TestCase):
 
             # The two private paths expire at each exit. All other paths and pins must
             # match the original assembly, including every producer receipt and the join.
-            for _ in range(2):
+            from scripts import ci_original_custody as custody
+
+            for attempt in range(2):
                 witness.reset_mock()
-                with primary.opened(fx.root, **pins) as args:
+                with (
+                    custody.observe(fx.state.resolve()) as seen,
+                    primary.opened(fx.root, **pins) as args,
+                ):
                     private = args["recovery_archive"].parent
                     self.assertEqual(private.parent, fx.state.resolve())
                     self.assertTrue(private.name.startswith(".originals-"))
@@ -1225,6 +1230,53 @@ class RecoveryJoin(unittest.TestCase):
                 self.assertFalse(private.exists())
                 self.assertFalse(list(fx.state.rglob("data.dump")))
                 self.assertEqual(digest(bundle.read_bytes()), originals["bundle_pin"])
+                if attempt == 0:
+                    self.roundtrip_originals(originals, seen)
+
+    def roundtrip_originals(self, originals, seen):
+        """Remove the seven stores, receipts and encrypted bundle before the second replay."""
+        from tempfile import TemporaryDirectory
+
+        from scripts import ci_original_copy as copy
+        from scripts import ci_original_custody as custody
+
+        state = self.fx.state.resolve()
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            private = root / "private"
+            private.mkdir(mode=0o700)
+            # This receiver must never create keys or sign. Cross-check which files
+            # suffice for replay independently of the producer's signed transport test.
+            self.assertEqual(set(seen), set(custody.STORES))
+            self.assertTrue(all(seen.values()))
+            receipts = custody.receipts.files(state, originals)
+            manifest = {
+                **receipts,
+                custody.bundle.FILE: originals["bundle_pin"],
+                **{
+                    f"{store}/evidence/M18-objects/{ref}": ref
+                    for store, refs in seen.items()
+                    for ref in refs
+                },
+            }
+            copy.install(state, private, manifest)
+            self.assertEqual(custody.receipts.files(private, originals), receipts)
+            self.assertEqual(
+                {p.relative_to(private).as_posix() for p in private.rglob("*") if p.is_file()},
+                set(manifest),
+            )
+            # Move originals out of reach, including unobserved objects. The operator
+            # must be able to replay from the authenticated file list alone.
+            previous = Path(self.enterContext(TemporaryDirectory(dir=state)))
+            for name in (
+                *custody.STORES,
+                *receipts,
+                custody.bundle.FILE,
+            ):
+                (state / name).rename(previous / Path(name).name)
+            self.assertFalse(any((state / name).exists() for name in manifest))
+            copy.install(private, state, manifest)
+            self.assertEqual(custody.receipts.files(state, originals), receipts)
 
     def inventory_witness(self, owner, retained, read_record, decision_pin, v2, reports):
         fx, draft = self.fx, self.draft
