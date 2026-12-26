@@ -1,4 +1,5 @@
 import argparse
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -150,28 +151,18 @@ def execute(state, arguments, content=None, timeout=30, limit=65536):
     )
 
 
-def admin(state, statement, database=DATABASE):
-    return (
-        execute(
-            state,
-            [
-                "psql",
-                "-X",
-                "-qAt",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-h",
-                "/tmp",
-                "-U",
-                "postgres",
-                "-d",
-                database,
-            ],
-            statement.encode(),
-        )
-        .decode()
-        .strip()
-    )
+def admin(state, statement, database=DATABASE, *, single_row=False):
+    arguments = ["psql", "-X", "-qAt"]
+    if single_row:
+        arguments.extend(["-F", "|"])
+    arguments.extend(["-v", "ON_ERROR_STOP=1", "-h", "/tmp", "-U", "postgres", "-d", database])
+    output = execute(state, arguments, statement.encode())
+    if not single_row:
+        return output.decode().strip()
+    # Non-TTY psql emits one LF per row. Never strip extra rows or padding.
+    if type(output) is not bytes or not re.fullmatch(rb"[\x20-\x7e]+\n", output):
+        raise Rejected("cluster_storage_server_readback_invalid")
+    return output[:-1].decode("ascii")
 
 
 def volume_and_pod(state, volume_name, namespace):
@@ -234,15 +225,18 @@ def live_state(state, marker):
         )
     ):
         raise Rejected("cluster_storage_pod_not_ready_or_policy_changed")
-    if (
-        admin(
-            state,
-            "SELECT current_setting('server_version_num') || ':' || current_setting('data_checksums');",
-        )
-        != SERVER_VERSION_CHECKSUMS
-    ):
+    row = admin(
+        state,
+        "SELECT current_setting('server_version_num') || ':' || current_setting('data_checksums'), "
+        "count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;",
+        single_row=True,
+    )
+    if type(row) is not str or not re.fullmatch(r"[0-9]+:(?:on|off)\|(?:0|[1-9][0-9]*)", row):
+        raise Rejected("cluster_storage_server_readback_invalid")
+    server, errors = row.split("|")
+    if server != SERVER_VERSION_CHECKSUMS:
         raise Rejected("cluster_storage_server_version_or_checksums_invalid")
-    if admin(state, "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;") != "0":
+    if errors != "0":
         raise Rejected("cluster_storage_hba_invalid")
     return {"volume_uid": volume["metadata"]["uid"], "pod_uid": pod["metadata"]["uid"]}
 

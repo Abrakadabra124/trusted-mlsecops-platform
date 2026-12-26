@@ -6,7 +6,9 @@ import io
 import runpy
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -239,6 +241,21 @@ class AuditBootstrap(unittest.TestCase):
                             },
                         },
                     }
+                if document["kind"] == "Deployment":
+                    # Both live readers must see a fully populated, read-only inventory.
+                    namespace = observed["metadata"]["namespace"]
+                    self.objects[f"ReplicaSet/{namespace}/owned-rs"] = {
+                        "metadata": {
+                            "uid": "rs-owned",
+                            "ownerReferences": [
+                                {
+                                    "uid": observed["metadata"]["uid"],
+                                    "kind": "Deployment",
+                                    "controller": True,
+                                }
+                            ],
+                        },
+                    }
                 self.objects[key] = observed
                 return SimpleNamespace(stdout=canonical(observed))
             if operation == "delete":
@@ -258,18 +275,6 @@ class AuditBootstrap(unittest.TestCase):
                     for v in self.objects.values()
                     if v.get("kind") == "Deployment" and v["metadata"]["namespace"] == namespace
                 )
-                self.objects[f"ReplicaSet/{namespace}/owned-rs"] = {
-                    "metadata": {
-                        "uid": "rs-owned",
-                        "ownerReferences": [
-                            {
-                                "uid": deployment["metadata"]["uid"],
-                                "kind": "Deployment",
-                                "controller": True,
-                            }
-                        ],
-                    },
-                }
                 pod = {
                     "metadata": {
                         "name": "owned-pod",
@@ -484,8 +489,13 @@ class AuditBootstrap(unittest.TestCase):
             (pv, "readback_inventory", lambda xs: xs.append(xs[0])),
         ):
             self.batch_edits = {kind: edit}
-            with self.subTest(kind=kind, error=error), self.assertRaisesRegex(Rejected, error):
+            with (
+                self.subTest(kind=kind, error=error),
+                patch.object(self.subject, "live") as live,
+                self.assertRaisesRegex(Rejected, error),
+            ):
                 self.subject.validate(self.directory)
+            live.assert_not_called()
 
     def test_validate_rereads_four_claims_then_their_volumes_on_every_call(self):
         self.world()
@@ -500,6 +510,78 @@ class AuditBootstrap(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.subject.validate(self.directory), marker)
         self.assertEqual(self.reads, [inventory, "Service", claims, volumes] * 2)
+
+    def test_validate_overlaps_fresh_pod_reads_and_checks_readiness_on_retry(self):
+        self.world()
+        marker = self.bootstrap()
+        api = self.subject.kubectl
+        paired = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        seen = []
+        collector, trust = (resources.identity(role)[0] for role in ("collector", "trust"))
+
+        def read(state, arguments):
+            namespace = arguments[arguments.index("-n") + 1]
+            with lock:
+                seen.append(namespace)
+            paired.wait()
+            result = api(state, arguments)
+            if namespace == unready:
+                pods = decode(result.stdout)
+                pods["items"][0]["status"]["conditions"] = []
+                result.stdout = canonical(pods)
+            return result
+
+        with patch.object(self.subject, "kubectl", read):
+            unready = None
+            self.assertEqual(self.subject.validate(self.directory), marker)
+            self.assertCountEqual(seen, [collector, trust])
+            for unready in (trust, collector):
+                seen.clear()
+                with self.assertRaisesRegex(Rejected, "kube_security_runtime_not_owned_or_ready"):
+                    self.subject.validate(self.directory)
+                self.assertCountEqual(seen, [collector, trust])
+
+    def test_validate_joins_live_workers_and_reports_collector_error_first(self):
+        self.world()
+        self.bootstrap()
+        submit = ThreadPoolExecutor.submit
+        collector = resources.identity("collector")[0]
+
+        # Make the second rejection wait for the first future, not a timing estimate.
+        def observe(pool, function, state, document, marker, **options):
+            future = submit(pool, function, state, document, marker, **options)
+            if document["metadata"]["namespace"] == first:
+                future.add_done_callback(lambda _: finished.set())
+            return future
+
+        def fail(state, document, marker, **options):
+            namespace = document["metadata"]["namespace"]
+            with lock:
+                workers.append(threading.current_thread())
+            paired.wait()
+            if namespace != first:
+                self.assertTrue(finished.wait(5))
+            if namespace == collector:
+                raise error
+            raise Rejected("trust_failed")
+
+        for first in (resources.identity("trust")[0], collector):
+            error = Rejected("collector_failed")
+            paired = threading.Barrier(2, timeout=5)
+            finished = threading.Event()
+            workers = []
+            lock = threading.Lock()
+            with (
+                self.subTest(first=first),
+                patch.object(ThreadPoolExecutor, "submit", observe),
+                patch.object(self.subject, "live", fail),
+            ):
+                with self.assertRaises(Rejected) as raised:
+                    self.subject.validate(self.directory)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(len(workers), 2)
+                self.assertFalse(any(worker.is_alive() for worker in workers))
 
     def test_same_namespace_serving_and_observer_volumes_cannot_be_swapped_or_recreated(self):
         self.world()

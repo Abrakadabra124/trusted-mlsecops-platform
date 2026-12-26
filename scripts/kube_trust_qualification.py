@@ -6,7 +6,7 @@ import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 from cryptography import x509
 
@@ -305,7 +305,7 @@ class KubernetesTrustContracts(unittest.TestCase):
         return claim, volume, pod, {"volume_uid": "pv", "resources": {key: "pvc"}}
 
     @contextmanager
-    def live_transport(self, target, claim, items=None, *, responses=()):
+    def live_transport(self, target, claim, items=None, *, response=sentinel.no_sql):
         pvc = {"kind": "pvc", "metadata": {"name": "postgres-data", "namespace": target.namespace}}
 
         def get(state, document):
@@ -314,7 +314,7 @@ class KubernetesTrustContracts(unittest.TestCase):
 
         def kubectl(state, arguments, document):
             get_claim.assert_called_once_with(self.state, pvc)
-            admin.assert_not_called()
+            execute.assert_not_called()
             self.assertEqual(state, self.state)
             self.assertEqual(arguments, ["get", "-f", "-", "-o", "json"])
             pv = {
@@ -335,29 +335,53 @@ class KubernetesTrustContracts(unittest.TestCase):
         with (
             patch.object(kube_storage, "get", side_effect=get) as get_claim,
             patch.object(kube_resource_readback, "kubectl", side_effect=kubectl) as batch,
-            patch.object(kube_trust, "admin", side_effect=responses or None) as admin,
+            patch.object(kube_trust, "binary_command", return_value=response) as execute,
         ):
-            yield
+            yield execute
         get_claim.assert_called_once_with(self.state, pvc)
         if items is None:
             batch.assert_not_called()
         else:
             batch.assert_called_once()
-        if responses:
-            self.assertEqual(admin.call_count, len(responses))
-            for call in admin.call_args_list:
-                self.assertEqual(call.kwargs["target"], target)
-        else:
-            admin.assert_not_called()
+        if response is sentinel.no_sql:
+            execute.assert_not_called()
+            return
+        execute.assert_called_once()
+        args = execute.call_args.args[0]
+        self.assertEqual(args[args.index("-n") + 1], target.namespace)
+        self.assertEqual(args[args.index("exec") : args.index("-n")], ["exec", "-i", "postgres-0"])
+        self.assertEqual(
+            args[args.index("psql") :],
+            [
+                "psql",
+                "-X",
+                "-qAt",
+                "-F",
+                "|",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-h",
+                "/tmp",
+                "-U",
+                "postgres",
+                "-d",
+                "mlsecops",
+            ],
+        )
+        self.assertEqual(
+            " ".join(execute.call_args.kwargs["content"].decode().split()),
+            "SELECT current_setting('server_version_num') || ':' || current_setting('data_checksums'), "
+            "count(*), has_schema_privilege('ml_promoter','ml','USAGE') OR "
+            "has_schema_privilege('ml_serving','ml','USAGE') "
+            "FROM pg_hba_file_rules WHERE error IS NOT NULL;",
+        )
 
     def test_live_validation_requires_bound_owned_volume_restricted_ready_pod_and_sql(self):
         for target in kube_trust.Target:
             claim, volume, pod, marker = self.live_fixture(target)
             with (
                 self.subTest(target=target),
-                self.live_transport(
-                    target, claim, [pod, volume], responses=["180007:on", "0", "f"]
-                ),
+                self.live_transport(target, claim, [pod, volume], response=b"180007:on|0|f\n"),
             ):
                 self.assertEqual(
                     kube_trust.live(self.state, marker, target=target),
@@ -391,9 +415,7 @@ class KubernetesTrustContracts(unittest.TestCase):
             first = {"ready": False, "resources": marker["resources"]}
             with (
                 self.subTest(target=target),
-                self.live_transport(
-                    target, claim, [pod, volume], responses=["180007:on", "0", "f"]
-                ),
+                self.live_transport(target, claim, [pod, volume], response=b"180007:on|0|f\n"),
             ):
                 self.assertEqual(
                     kube_trust.live(self.state, first, target=target),
@@ -460,18 +482,84 @@ class KubernetesTrustContracts(unittest.TestCase):
                     kube_trust.live(self.state, marker, target=target)
 
     def test_live_rejects_sql_failures_after_readback(self):
-        for responses, code in (
-            (["170000:off"], "trust_server_version"),
-            (["180007:on", "1"], "trust_hba_invalid"),
-            (["180007:on", "0", "t"], "trust_reader_has_model_storage_access"),
+        for response, code in (
+            (b"170000:on|0|f\n", "trust_server_version_or_checksums"),
+            (b"180007:off|0|f\n", "trust_server_version_or_checksums"),
+            (b"180007:on|1|f\n", "trust_hba_invalid"),
+            (b"180007:on|0|t\n", "trust_reader_has_model_storage_access"),
+            (b"170000:off|2|t\n", "trust_server_version_or_checksums"),
+            (b"180007:on|2|t\n", "trust_hba_invalid"),
         ):
             for target in kube_trust.Target:
                 claim, volume, pod, marker = self.live_fixture(target)
                 with (
-                    self.subTest(target=target, code=code),
-                    self.live_transport(target, claim, [pod, volume], responses=responses),
-                    self.assertRaisesRegex(Rejected, code),
+                    self.subTest(target=target, response=response),
+                    self.live_transport(target, claim, [pod, volume], response=response),
+                    self.assertRaisesRegex(Rejected, f"^{code}$"),
                 ):
+                    kube_trust.live(self.state, marker, target=target)
+
+    def test_live_rejects_malformed_or_null_sql_output(self):
+        valid = b"180007:on|0|f\n"
+        for target in kube_trust.Target:
+            claim, volume, pod, marker = self.live_fixture(target)
+            for response in (
+                None,
+                b"",
+                b"\n",
+                b"180007:on|0",
+                b"180007:on|0\n",
+                b"180007:on|0|f|extra\n",
+                b"180007:on\t0\tf\n",
+                b"|0|f\n",
+                b"180007:on||f\n",
+                b"180007:on|0|\n",
+                b"NULL|0|f\n",
+                b"180007:on|NULL|f\n",
+                b"180007:on|0|NULL\n",
+                b"180007:on|00|f\n",
+                b"180007:on|0|false\n",
+                b"180007:on|0|f \n",
+                b"180007:on|0|f\r\n",
+                b"180007:on|0|f\x00\n",
+                b"\xff" + valid,
+                b" " + valid,
+                valid[:-1],
+                valid + valid,
+                b"\n" + valid,
+                valid + b"\n",
+            ):
+                with (
+                    self.subTest(target=target, response=response),
+                    self.live_transport(target, claim, [pod, volume], response=response),
+                    self.assertRaisesRegex(Rejected, "^trust_sql_result_invalid$"),
+                ):
+                    kube_trust.live(self.state, marker, target=target)
+
+    def test_live_rejects_missing_admin_result(self):
+        for target in kube_trust.Target:
+            claim, volume, pod, marker = self.live_fixture(target)
+            with (
+                self.subTest(target=target),
+                self.live_transport(target, claim, [pod, volume]),
+                patch.object(kube_trust, "admin", return_value=None) as admin,
+                self.assertRaisesRegex(Rejected, "^trust_sql_result_invalid$"),
+            ):
+                kube_trust.live(self.state, marker, target=target)
+            admin.assert_called_once()
+            self.assertEqual(admin.call_args.kwargs["target"], target)
+
+    def test_live_rereads_sql_and_propagates_command_failure(self):
+        for target in kube_trust.Target:
+            claim, volume, pod, marker = self.live_fixture(target)
+            with self.subTest(target=target):
+                with self.live_transport(target, claim, [pod, volume], response=b"180007:on|0|f\n"):
+                    kube_trust.live(self.state, marker, target=target)
+                with (
+                    self.live_transport(target, claim, [pod, volume], response=b"") as execute,
+                    self.assertRaisesRegex(Rejected, "^backup_process_failed_or_warned$"),
+                ):
+                    execute.side_effect = Rejected("backup_process_failed_or_warned")
                     kube_trust.live(self.state, marker, target=target)
 
     def test_operator_execution_uses_only_trust_namespace_and_constant_cli_errors(self):

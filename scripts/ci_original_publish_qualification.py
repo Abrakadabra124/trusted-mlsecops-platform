@@ -771,7 +771,7 @@ class PublisherTests(unittest.TestCase):
         self.assertCountEqual(steps[8:-1], ["offline", "verify"])
         self.assertEqual(steps[-1], "witness")
         inputs = dict(owner=self.fx.owner, plan=self.plan, isolation_pin=pin)
-        self.capture.assert_called_once_with(self.root, self.state, **inputs)
+        self.capture.assert_called_once_with(self.root, self.state, key=control.KEY, **inputs)
         self.assertIs(self.capture.call_args.kwargs["plan"], self.plan)
         check = call(
             self.root,

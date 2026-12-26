@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from mlsecops import kube_resource_readback
 from mlsecops.contracts import Rejected, canonical, digest, write_json
 from scripts.kube_serving_runtime_qualification import PROFILE
 
@@ -250,12 +251,12 @@ class PersistentServing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
             target = state / "kubernetes-serving-service/resources.json"
-            for field, value in (
-                ("ready", False),
-                ("workspace_id", "c" * 32),
-                ("config_sha256", "d" * 64),
-                ("audit_pin", "e" * 64),
-                ("resources", {}),
+            for field, value, reason in (
+                ("ready", False, "marker"),
+                ("workspace_id", "c" * 32, "marker"),
+                ("config_sha256", "d" * 64, "marker"),
+                ("audit_pin", "e" * 64, "audit_pin"),
+                ("resources", {}, "inventory"),
             ):
                 write_json(target, {**marker, field: value})
                 with (
@@ -266,11 +267,15 @@ class PersistentServing(unittest.TestCase):
                         return_value={"pins": {"serving": "b" * 64}},
                     ),
                     patch.object(self.subject, "kubectl") as api,
+                    patch.object(kube_resource_readback, "kubectl") as batch,
+                    patch.object(self.subject.kube_storage, "get") as single,
                     self.subTest(field=field),
-                    self.assertRaises(Rejected),
+                    self.assertRaisesRegex(Rejected, f"^kube_serving_service_{reason}$"),
                 ):
                     self.subject.validate(state)
                 api.assert_not_called()
+                batch.assert_not_called()
+                single.assert_not_called()
 
     def test_missing_or_changed_marker_never_adopts_or_restarts_service(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -282,51 +287,157 @@ class PersistentServing(unittest.TestCase):
                 self.subject.restart(state)
             api.assert_not_called()
 
-    def test_suspended_validation_requires_matching_ticket_and_zero_owned_replicas(self):
+    def prepare_validation(self, *, suspended=False):
         config = self.subject.configuration(self.promotion, PROFILE)
-        expected = self.subject.documents("a" * 32, PROFILE, config)
-        for document in expected:
+        self.observed = list(self.subject.documents("a" * 32, PROFILE, config))
+        for document in self.observed:
             document["metadata"]["uid"] = "owned-" + document["kind"]
-            if document["kind"] == "Deployment":
-                document["spec"]["replicas"] = 0
-        marker = dict(
+        self.marker = dict(
             schema_version=1,
-            ready=False,
-            handoff="c" * 32,
+            ready=not suspended,
             workspace_id="a" * 32,
             profile=PROFILE,
             config=config,
             config_sha256=digest(canonical(config)),
             audit_pin="b" * 64,
             resources={
-                self.subject.kube_storage.reference(d): d["metadata"]["uid"] for d in expected
+                self.subject.kube_storage.reference(d): d["metadata"]["uid"] for d in self.observed
             },
         )
-        with tempfile.TemporaryDirectory() as temporary:
-            state = Path(temporary)
-            write_json(state / "kubernetes-serving-service/resources.json", marker)
+        if suspended:
+            self.marker["handoff"] = "c" * 32
+            self.observed[1]["spec"]["replicas"] = 0
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_json(self.state / "kubernetes-serving-service/resources.json", self.marker)
+        self.enterContext(patch.object(self.subject, "workspace_id", return_value="a" * 32))
+        self.enterContext(
+            patch.object(
+                self.subject.kube_security_events,
+                "validate",
+                return_value={"pins": {"serving": "b" * 64}},
+            )
+        )
+
+        def read_batch(state, arguments, request):
+            self.assertEqual(state, self.state)
+            self.assertEqual(arguments, ["get", "-f", "-", "-o", "json"])
+            self.assertEqual(
+                [item["kind"] for item in request["items"]], ["ConfigMap", "Deployment"]
+            )
+            result = {"apiVersion": "v1", "kind": "List", "items": self.observed[::-1]}
+            return SimpleNamespace(stdout=canonical(result))
+
+        self.batch = self.enterContext(
+            patch.object(kube_resource_readback, "kubectl", side_effect=read_batch)
+        )
+        self.single = self.enterContext(
+            patch.object(
+                self.subject.kube_storage,
+                "get",
+                side_effect=AssertionError("unexpected single GET"),
+            )
+        )
+        self.api = self.enterContext(patch.object(self.subject, "kubectl"))
+
+    def test_reversed_batch_checks_both_uids_and_specs_in_request_order(self):
+        self.prepare_validation()
+        mapping, deployment = self.observed
+        for target, change, reason in (
+            (mapping["metadata"], {"uid": "other"}, "identity_changed:ConfigMap"),
+            (mapping["data"], {"config.json": "{}"}, "drift:ConfigMap"),
+            (deployment["metadata"], {"uid": "other"}, "identity_changed:Deployment"),
+            (deployment["spec"], {"replicas": 0}, "drift:Deployment"),
+            (
+                deployment["spec"]["template"]["spec"],
+                {"serviceAccountName": "other"},
+                "drift:Deployment",
+            ),
+        ):
             with (
-                patch.object(self.subject, "workspace_id", return_value="a" * 32),
-                patch.object(
-                    self.subject.kube_security_events,
-                    "validate",
-                    return_value={"pins": {"serving": "b" * 64}},
-                ),
-                patch.object(
-                    self.subject.kube_storage,
-                    "get",
-                    side_effect=lambda s, d: next(x for x in expected if x["kind"] == d["kind"]),
-                ),
-                patch.object(self.subject, "kubectl") as api,
+                self.subTest(reason=reason, change=change),
+                patch.dict(target, change),
+                self.assertRaisesRegex(Rejected, f"^cluster_storage_resource_{reason}/"),
             ):
-                for nonce in (None, "d" * 32, "c" * 31, True, "g" * 32):
-                    with self.subTest(nonce=nonce), self.assertRaisesRegex(Rejected, "marker"):
-                        self.subject.validate(state, suspended=nonce)
-                self.assertEqual(self.subject.validate(state, suspended="c" * 32), marker)
-                expected[1]["spec"]["replicas"] = 1
-                with self.assertRaises(Rejected):
-                    self.subject.validate(state, suspended="c" * 32)
-                api.assert_not_called()
+                self.subject.validate(self.state)
+        mapping["data"]["config.json"] = "{}"
+        deployment["metadata"]["uid"] = "other"
+        with self.assertRaisesRegex(Rejected, "^cluster_storage_resource_drift:ConfigMap/"):
+            self.subject.validate(self.state)
+
+    def test_failed_batch_cannot_reuse_previous_validation_or_retry_individually(self):
+        self.prepare_validation()
+        self.assertEqual(self.subject.validate(self.state), self.marker)
+        self.batch.assert_called_once()
+        self.batch.side_effect = Rejected("kubernetes_request_failed:get:not_found")
+        with self.assertRaisesRegex(Rejected, "^kubernetes_request_failed:get:not_found$"):
+            self.subject.validate(self.state)
+        self.assertEqual(self.batch.call_count, 2)
+        self.single.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_incomplete_or_duplicate_batch_is_rejected_without_single_reads(self):
+        self.prepare_validation()
+        mapping, deployment = self.observed
+        for items in ([mapping], [deployment], [mapping, mapping]):
+            self.observed = items
+            with (
+                self.subTest(kinds=[item["kind"] for item in items]),
+                self.assertRaisesRegex(Rejected, "^kube_resource_readback_inventory$"),
+            ):
+                self.subject.validate(self.state)
+        self.single.assert_not_called()
+        self.api.assert_not_called()
+
+    def test_restart_reads_both_resources_again_after_scaling(self):
+        self.prepare_validation()
+        mapping, deployment = self.observed
+        deployment["metadata"]["resourceVersion"] = "17"
+
+        def get_current(state, document):
+            self.assertEqual(document["kind"], "Deployment")
+            return copy.deepcopy(deployment)
+
+        def replace(state, arguments, value):
+            self.assertEqual(arguments, ["replace", "-f", "-", "-o", "json"])
+            self.assertEqual(
+                value["metadata"]["resourceVersion"], deployment["metadata"]["resourceVersion"]
+            )
+            deployment["spec"]["replicas"] = value["spec"]["replicas"]
+            deployment["metadata"]["resourceVersion"] = str(
+                int(value["metadata"]["resourceVersion"]) + 1
+            )
+            if value["spec"]["replicas"] == 1:
+                mapping["metadata"]["uid"] = "replaced"
+            return SimpleNamespace(stdout=canonical(deployment))
+
+        self.single.side_effect = get_current
+        self.api.side_effect = replace
+        with (
+            patch.object(self.subject, "pod", return_value={"metadata": {"uid": "old"}}),
+            patch.object(self.subject, "wait_empty"),
+            patch.object(self.subject, "wait_live", return_value="new"),
+            self.assertRaisesRegex(
+                Rejected, "^cluster_storage_resource_identity_changed:ConfigMap/"
+            ),
+        ):
+            self.subject.restart(self.state)
+        self.assertEqual(self.batch.call_count, 2)
+        self.assertEqual(self.single.call_count, 2)
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_suspended_validation_requires_matching_ticket_and_zero_owned_replicas(self):
+        self.prepare_validation(suspended=True)
+        for nonce in (None, "d" * 32, "c" * 31, True, "g" * 32):
+            with self.subTest(nonce=nonce), self.assertRaisesRegex(Rejected, "marker"):
+                self.subject.validate(self.state, suspended=nonce)
+        self.batch.assert_not_called()
+        self.assertEqual(self.subject.validate(self.state, suspended="c" * 32), self.marker)
+        self.batch.assert_called_once()
+        self.observed[1]["spec"]["replicas"] = 1
+        with self.assertRaisesRegex(Rejected, "^cluster_storage_resource_drift:Deployment/"):
+            self.subject.validate(self.state, suspended="c" * 32)
+        self.assertEqual(self.batch.call_count, 2)
+        self.api.assert_not_called()
 
     def test_bootstrap_checks_existing_audit_before_creating_any_service(self):
         with (

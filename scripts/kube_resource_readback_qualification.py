@@ -318,6 +318,140 @@ class StoragePreflight(unittest.TestCase):
         self.cli.assert_not_called()
 
 
+class StorageServerReadback(unittest.TestCase):
+    """Exercise live_state through psql argument construction, without child processes."""
+
+    def setUp(self):
+        self.marker = {
+            "resources": {f"PersistentVolumeClaim/{kube_storage.NAMESPACE}/postgres-data": "claim"}
+        }
+        claim = {
+            "metadata": {"uid": "claim"},
+            "spec": {"volumeName": "data"},
+            "status": {"phase": "Bound"},
+        }
+        volume = {
+            "metadata": {"uid": "volume"},
+            "spec": {
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": kube_storage.CLASS,
+                "claimRef": {
+                    "namespace": kube_storage.NAMESPACE,
+                    "name": "postgres-data",
+                    "uid": "claim",
+                },
+            },
+        }
+        spec = {"containers": [{"name": "postgres"}]}
+        pod = {
+            "metadata": {"uid": "pod"},
+            "spec": spec,
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }
+        template = {"kind": "StatefulSet", "spec": {"template": {"spec": spec}}}
+        self.enterContext(
+            patch.object(
+                kube_storage, "kubectl", return_value=SimpleNamespace(stdout=canonical(claim))
+            )
+        )
+        self.enterContext(patch.object(kube_storage, "volume_and_pod", return_value=(volume, pod)))
+        self.enterContext(patch.object(kube_storage, "desired", return_value=[template]))
+        self.streams = self.enterContext(patch("mlsecops.storage_snapshot.binary_streams"))
+        self.server = kube_storage.SERVER_VERSION_CHECKSUMS.encode("ascii")
+
+    def read(self, output, *, returncode=0, stderr=b""):
+        self.streams.reset_mock()
+        self.streams.return_value = {"stdout": output, "returncode": returncode, "stderr": stderr}
+        try:
+            return kube_storage.live_state("synthetic", self.marker)
+        finally:
+            self.streams.assert_called_once()
+
+    def test_rejects_malformed_or_multiple_rows(self):
+        row = self.server + b"|0\n"
+        for output in (
+            None,
+            row.decode(),
+            b"",
+            b"\n",
+            self.server + b"\n",
+            b"|0\n",
+            self.server + b"|\n",
+            self.server + b"\t0\n",
+            self.server + b"|0|0\n",
+            self.server + b"|00\n",
+            self.server + b"|+0\n",
+            self.server + b"|0 \n",
+            b" " + row,
+            row[:-1],
+            row + row,
+            b"\n" + row,
+            row + b"\n",
+            self.server + b"\n|0\n",
+            row + b"PRIVATE_CANARY\n",
+            self.server + b"|0\r\n",
+            b"\xff|0\n",
+        ):
+            with (
+                self.subTest(output=output),
+                self.assertRaisesRegex(Rejected, "^cluster_storage_server_readback_invalid$"),
+            ):
+                self.read(output)
+
+    def test_version_checksums_and_access_rule_failures(self):
+        for output in (b"180006:on|0\n", b"180007:off|0\n", b"180007:off|3\n"):
+            with (
+                self.subTest(output=output),
+                self.assertRaisesRegex(
+                    Rejected, "^cluster_storage_server_version_or_checksums_invalid$"
+                ),
+            ):
+                self.read(output)
+        with self.assertRaisesRegex(Rejected, "^cluster_storage_hba_invalid$"):
+            self.read(self.server + b"|12\n")
+
+    def test_failed_or_warned_process_cannot_supply_a_valid_row(self):
+        for code, error in ((3, b""), (0, b"permission denied")):
+            with (
+                self.subTest(code=code),
+                self.assertRaisesRegex(Rejected, "^backup_process_failed_or_warned$"),
+            ):
+                self.read(self.server + b"|0\n", returncode=code, stderr=error)
+
+    def test_other_admin_calls_keep_multiline_output_and_arguments(self):
+        self.streams.return_value = {"stdout": b"1\n2\n", "returncode": 0, "stderr": b""}
+        self.assertEqual(kube_storage.admin("synthetic", "SELECT 1 UNION ALL SELECT 2;"), "1\n2")
+        self.streams.assert_called_once()
+        args = self.streams.call_args.args[0]
+        self.assertEqual(
+            args[args.index("psql") :],
+            f"psql -X -qAt -v ON_ERROR_STOP=1 -h /tmp -U postgres -d {kube_storage.DATABASE}".split(),
+        )
+
+    def test_one_select_per_read_and_no_reuse(self):
+        self.assertEqual(
+            self.read(self.server + b"|0\n"), {"volume_uid": "volume", "pod_uid": "pod"}
+        )
+        args, sql, limit, timeout = self.streams.call_args.args
+        self.assertEqual((limit, timeout), (65536, 30))
+        self.assertEqual(
+            args[args.index("exec") :],
+            (
+                f"exec -i postgres-0 -n {kube_storage.NAMESPACE} -c postgres -- "
+                f"psql -X -qAt -F | -v ON_ERROR_STOP=1 -h /tmp -U postgres -d {kube_storage.DATABASE}"
+            ).split(),
+        )
+        self.assertEqual(
+            sql,
+            (
+                b"SELECT current_setting('server_version_num') || ':' || current_setting('data_checksums'), "
+                b"count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;"
+            ),
+        )
+        with self.assertRaisesRegex(Rejected, "^cluster_storage_hba_invalid$"):
+            self.read(self.server + b"|1\n")
+
+
 class StorageLiveState(unittest.TestCase):
     pvc_get = ["get", "pvc", "postgres-data", "-n", kube_storage.NAMESPACE, "-o", "json"]
     claim_key = f"PersistentVolumeClaim/{kube_storage.NAMESPACE}/postgres-data"
@@ -360,7 +494,9 @@ class StorageLiveState(unittest.TestCase):
         self.enterContext(patch.object(kube_storage, "desired", return_value=[template]))
         self.admin = self.enterContext(
             patch.object(
-                kube_storage, "admin", side_effect=[kube_storage.SERVER_VERSION_CHECKSUMS, "0"] * 2
+                kube_storage,
+                "admin",
+                side_effect=[kube_storage.SERVER_VERSION_CHECKSUMS + "|0"] * 2,
             )
         )
 
@@ -396,7 +532,8 @@ class StorageLiveState(unittest.TestCase):
             live = kube_storage.live_state("state", marker)
             self.assertEqual(live, {"volume_uid": "volume-1", "pod_uid": uid})
             marker.update(live, ready=True)
-            self.assertEqual(self.admin.call_count, 2)
+            self.assertEqual(self.admin.call_count, 1)
+            self.assertIs(self.admin.call_args.kwargs["single_row"], True)
             self.assertEqual(len(self.requests), 2)
             self.assertEqual(
                 self.requests,
@@ -425,7 +562,7 @@ class StorageLiveState(unittest.TestCase):
             metadata = {} if current is None else {"uid": current}
             self.requests.clear()
             self.admin.reset_mock()
-            self.admin.side_effect = [kube_storage.SERVER_VERSION_CHECKSUMS, "0"]
+            self.admin.side_effect = [kube_storage.SERVER_VERSION_CHECKSUMS + "|0"]
             with (
                 self.subTest(saved=saved, current=current),
                 patch.dict(self.marker, resources=resources),
@@ -468,8 +605,8 @@ class StorageLiveState(unittest.TestCase):
 
     def test_valid_readback_does_not_override_server_or_access_rule_failure(self):
         for responses, reason in (
-            (["180007:off"], "cluster_storage_server_version_or_checksums_invalid"),
-            ([kube_storage.SERVER_VERSION_CHECKSUMS, "1"], "cluster_storage_hba_invalid"),
+            (["180007:off|0"], "cluster_storage_server_version_or_checksums_invalid"),
+            ([kube_storage.SERVER_VERSION_CHECKSUMS + "|1"], "cluster_storage_hba_invalid"),
         ):
             with self.subTest(reason=reason):
                 self.admin.reset_mock()

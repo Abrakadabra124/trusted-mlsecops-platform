@@ -4,7 +4,13 @@ import copy
 import time
 from pathlib import Path
 
-from mlsecops import kube_promotion, kube_security_events, kube_security_resources, kube_storage
+from mlsecops import (
+    kube_promotion,
+    kube_resource_readback,
+    kube_security_events,
+    kube_security_resources,
+    kube_storage,
+)
 from mlsecops.cluster import kubectl
 from mlsecops.contracts import (
     Rejected,
@@ -172,12 +178,14 @@ def validate(state, *, suspended=None):
     desired = documents(marker["workspace_id"], profile, config)
     if set(marker["resources"]) != {kube_storage.reference(d) for d in desired}:
         raise Rejected("kube_serving_service_inventory")
-    for document in desired:
+    for document, observed in zip(
+        desired, kube_resource_readback.read(state, desired), strict=True
+    ):
         if suspended is not None and document["kind"] == "Deployment":
             document["spec"]["replicas"] = 0
         kube_storage.verify_resource(
             document,
-            kube_storage.get(state, document),
+            observed,
             marker["resources"][kube_storage.reference(document)],
         )
     return marker

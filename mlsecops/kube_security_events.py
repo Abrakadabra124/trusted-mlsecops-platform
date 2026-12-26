@@ -2,6 +2,7 @@
 
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -377,9 +378,15 @@ def validate(state, *, profile=None, environment=None, initial_root=None, author
         uid = marker["resources"][kube_storage.reference(claim)]
         if _volume_binding(claim, observed, uid) != marker["volumes"][role]:
             raise Rejected("kube_security_volume_changed")
-    for document in documents:
-        if document["kind"] == "Deployment":
-            live(state, document, marker)
+    # Keep collector-first diagnostics and join both fresh reads even on rejection.
+    with ThreadPoolExecutor(max_workers=2) as readers:
+        checks = [
+            readers.submit(live, state, document, marker)
+            for document in documents
+            if document["kind"] == "Deployment"
+        ]
+        for check in checks:
+            check.result()
     return marker
 
 

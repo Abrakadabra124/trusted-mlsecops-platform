@@ -1,5 +1,6 @@
 """Separate, owned Kubernetes trust authority using the existing PostgreSQL image."""
 
+import re
 import sys
 from functools import partial
 from pathlib import Path
@@ -193,7 +194,7 @@ def desired(state, *, target=Target.PRIMARY):
     return resources(workspace, server, clients, target=target)
 
 
-def admin(state, statement, database=DATABASE, *, target=Target.PRIMARY):
+def admin(state, statement, database=DATABASE, *, target=Target.PRIMARY, single_row=False):
     target = select(target)
     arguments = kube_storage.command_arguments(
         state,
@@ -201,6 +202,8 @@ def admin(state, statement, database=DATABASE, *, target=Target.PRIMARY):
             "psql",
             "-X",
             "-qAt",
+            "-F",
+            "|",
             "-v",
             "ON_ERROR_STOP=1",
             "-h",
@@ -212,11 +215,43 @@ def admin(state, statement, database=DATABASE, *, target=Target.PRIMARY):
         ],
         namespace=target.namespace,
     )
-    return (
-        binary_command(arguments, content=statement.encode(), timeout=30, output_limit=65536)
-        .decode()
-        .strip()
+    output = binary_command(arguments, content=statement.encode(), timeout=30, output_limit=65536)
+    if not single_row:
+        return output.decode().strip()
+    # Remove only the psql record terminator. strip() would hide extra empty rows.
+    if (
+        not isinstance(output, bytes)
+        or not output.isascii()
+        or not output.endswith(b"\n")
+        or output.count(b"\n") != 1
+    ):
+        raise Rejected("trust_sql_result_invalid")
+    return output[:-1].decode("ascii")
+
+
+def _verify_server(state, target):
+    # An aggregate without GROUP BY returns one row even when there are no HBA errors.
+    row = admin(
+        state,
+        "SELECT current_setting('server_version_num') || ':' || current_setting('data_checksums'), "
+        "count(*), has_schema_privilege('ml_promoter','ml','USAGE') OR "
+        "has_schema_privilege('ml_serving','ml','USAGE') "
+        "FROM pg_hba_file_rules WHERE error IS NOT NULL;",
+        target=target,
+        single_row=True,
     )
+    if not isinstance(row, str):
+        raise Rejected("trust_sql_result_invalid")
+    match = re.fullmatch(r"([0-9]+:(?:on|off))\|(0|[1-9][0-9]*)\|([tf])", row)
+    if match is None:
+        raise Rejected("trust_sql_result_invalid")
+    version, errors, access = match.groups()
+    if version != SERVER_VERSION_CHECKSUMS:
+        raise Rejected("trust_server_version_or_checksums")
+    if errors != "0":
+        raise Rejected("trust_hba_invalid")
+    if access != "f":
+        raise Rejected("trust_reader_has_model_storage_access")
 
 
 def live(state, marker, *, target=Target.PRIMARY):
@@ -251,31 +286,7 @@ def live(state, marker, *, target=Target.PRIMARY):
         )
     ):
         raise Rejected("trust_pod_not_ready_or_changed")
-    if (
-        admin(
-            state,
-            "SELECT current_setting('server_version_num') || ':' || current_setting('data_checksums');",
-            target=target,
-        )
-        != SERVER_VERSION_CHECKSUMS
-    ):
-        raise Rejected("trust_server_version_or_checksums")
-    if (
-        admin(
-            state, "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;", target=target
-        )
-        != "0"
-    ):
-        raise Rejected("trust_hba_invalid")
-    if (
-        admin(
-            state,
-            "SELECT has_schema_privilege('ml_promoter','ml','USAGE') OR has_schema_privilege('ml_serving','ml','USAGE');",
-            target=target,
-        )
-        != "f"
-    ):
-        raise Rejected("trust_reader_has_model_storage_access")
+    _verify_server(state, target)
     return {"volume_uid": volume["metadata"]["uid"], "pod_uid": pod["metadata"]["uid"]}
 
 
