@@ -80,6 +80,8 @@ class RecoveryHandoff(unittest.TestCase):
             patch.object(job.bridge, "_fresh", return_value=(values, 2200)),
             patch.object(job.campaign, "capture", side_effect=simulate) as capture,
             patch("scripts.ci_original_security.finish", return_value={"receipt_pin": "4" * 64}),
+            patch("scripts.ci_original_statistical.capture"),
+            patch("scripts.ci_original_statistical.recheck"),
             patch.object(publish.handoff, "publish", side_effect=upload) as mutation,
         ):
             with self.assertRaisesRegex(Rejected, "digest-mismatch"):
@@ -96,6 +98,7 @@ class RecoveryHandoff(unittest.TestCase):
                     checkpoint=lambda record: None,
                     isolation_pin="9" * 64,
                     security_pin=digest(b"security original"),
+                    statistical_pin=digest(b"statistical original"),
                     recovery_plan=fx.plan,
                 )
             capture.assert_called_once()

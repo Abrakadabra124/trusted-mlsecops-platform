@@ -19,6 +19,7 @@ from scripts import ci_isolation_campaign as isolation
 from scripts import ci_original_bootstrap as adapter
 from scripts import ci_security_campaign as security
 from scripts import ci_security_clusters as clusters
+from scripts import ci_statistical_campaign as statistical
 from scripts.ci_campaign_guard_qualification import SourceRun
 
 
@@ -75,6 +76,7 @@ class BootstrapFixture(unittest.TestCase):
         self.cluster_cleanup = self.replace(
             adapter.cluster_owner, "cleanup", lambda state: self.event("cluster-clean")
         )
+        self.statistical = self.enterContext(patch.object(statistical, "start"))
         self.security = self.replace(security, "start", self.security_start)
         self.real_generation_cleanup = clusters.cleanup
         self.generations = self.replace(clusters, "cleanup", lambda root: self.event("generations"))
@@ -247,6 +249,7 @@ class OriginalBootstrapTests(BootstrapFixture):
         self.sql.assert_called_once_with(self.state)
         self.assertEqual(read_json(self.state / "storage.json"), self.marker)
         self.assertFalse((self.state / adapter.producer.CLAIM).exists())
+        self.statistical.assert_not_called()
         self.security.assert_not_called()
         self.generations.assert_not_called()
         with self.assertRaises((Rejected, OSError)):
@@ -481,6 +484,7 @@ class OriginalBootstrapTests(BootstrapFixture):
             self.assertEqual(adapter.main(["prepare"]), 0)
             client.assert_called_once_with("fixture-public")
         self.assertEqual(output.getvalue(), "original_bootstrap=pass\n")
+        self.statistical.assert_not_called()
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(adapter.main(["build"]), 1)
@@ -498,10 +502,12 @@ class IsolatedBootstrapTests(BootstrapFixture):
             R1_ISOLATION_PROPOSAL_SHA256="e" * 64,
             ISOLATION_PIN="f" * 64,
             SECURITY_PIN="a" * 64,
+            STATISTICAL_PIN="9" * 64,
             M23_ORIGINAL_RECEIPT="b" * 64,
         )
         self.before = self.env.copy()
         self.evaluate = self.enterContext(patch.object(intake, "evaluate", wraps=intake.evaluate))
+        self.statistical.side_effect = self.statistical_start
         self.isolate = self.enterContext(patch.object(isolation, "start", wraps=isolation.start))
         self.resume = self.enterContext(patch.object(isolation, "resume", wraps=isolation.resume))
         # Exercise the campaign readers and receipt writers. Substitute the hosted
@@ -529,6 +535,16 @@ class IsolatedBootstrapTests(BootstrapFixture):
             },
         )
         self.replace(isolation.lab, "capture", lambda *args, **kw: kw["pins"])
+
+    def statistical_start(self, root, *, intake_pin):
+        self.event("M08_M09")
+        self.assertNotIn("STATISTICAL_PIN", os.environ)
+        self.assertEqual((root, intake_pin), (self.root, self.pin(intake.RECEIPT)))
+        self.isolate.assert_not_called()
+        self.issue.assert_not_called()
+        self.security.assert_not_called()
+        adapter.producer.require_unproposed(self.state)
+        return digest(b"statistical")
 
     def security_start(self, root, *, isolation_pin, overlap):
         self.event("M23")
@@ -690,34 +706,26 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.assertEqual(errors.getvalue(), "")
         return status, output.getvalue()
 
-    def test_cli_rejects_untrusted_pin_or_extra_arguments_before_success(self):
-        refused = (1, "original_bootstrap=refused\n")
+    def test_cli_rejects_extra_arguments_before_prepare(self):
         with patch.object(adapter, "prepare") as prepare:
-            self.assertEqual(self.invoke("extra"), refused)
+            self.assertEqual(self.invoke("extra"), (1, "original_bootstrap=refused\n"))
             prepare.assert_not_called()
-            for pin in (None, b"a" * 64, "A" * 64, "a" * 63, "a" * 65, "1" * 64 + "\n"):
-                prepare.return_value = dict(isolation_pin=pin, security_pin="b" * 64)
-                self.assertEqual(self.invoke(), refused)
-                self.assertIs(prepare.call_args.kwargs["with_isolation"], True)
 
-    def test_cli_never_prints_partial_bindings_for_missing_bad_or_reused_security_pin(self):
+    def test_cli_never_prints_partial_bindings_for_missing_bad_or_reused_pins(self):
+        pins = dict(isolation_pin="a" * 64, security_pin="b" * 64, statistical_pin="c" * 64)
+        invalid = (None, b"a" * 64, "A" * 64, "g" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n")
         refused = (1, "original_bootstrap=refused\n")
         with patch.object(adapter, "prepare") as prepare:
-            prepare.return_value = dict(isolation_pin="a" * 64)
-            self.assertEqual(self.invoke(), refused)
-            for pin in (
-                None,
-                b"b" * 64,
-                "B" * 64,
-                "g" * 64,
-                "b" * 63,
-                "b" * 65,
-                "b" * 64 + "\n",
-                "a" * 64,
-            ):
-                with self.subTest(pin=pin):
-                    prepare.return_value = dict(isolation_pin="a" * 64, security_pin=pin)
+            for field in pins:
+                others = {key: value for key, value in pins.items() if key != field}
+                with self.subTest(missing=field):
+                    prepare.return_value = others
                     self.assertEqual(self.invoke(), refused)
+                for pin in (*invalid, *others.values()):
+                    with self.subTest(field=field, pin=pin):
+                        prepare.return_value = pins | {field: pin}
+                        self.assertEqual(self.invoke(), refused)
+                        self.assertIs(prepare.call_args.kwargs["with_isolation"], True)
 
     def test_m07_failure_restores_output_before_owned_cleanup(self):
         def abort(*args, **kwargs):
@@ -763,8 +771,50 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.evaluate.side_effect = ["A" * 64]
         with self.assertRaises(Rejected):
             self.prepare(with_isolation=True)
+        self.statistical.assert_not_called()
         self.isolate.assert_not_called()
         self.offline.assert_called_once_with(self.state)
+
+    def assert_statistical_abort(self, exception_class):
+        self.statistical.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
+        self.isolate.assert_not_called()
+        self.issue.assert_not_called()
+        self.security.assert_not_called()
+        self.generations.assert_not_called()
+        self.connect.assert_not_called()
+        self.resume.assert_not_called()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.stop.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+        self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
+        self.assertFalse((self.state / adapter.producer.CLAIM).exists())
+        self.assertEqual(self.env, self.before)
+        self.assert_diagnostic("M08_M09", exception_class)
+
+    def test_statistical_refusal_blocks_proposal_and_preserves_primary(self):
+        original = Rejected("private measurement failure")
+        self.statistical.side_effect = original
+        with self.assertRaises(Rejected) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, original)
+        self.assert_statistical_abort("Rejected")
+
+    def test_bad_statistical_pin_never_issues_or_prints_a_proposal(self):
+        self.statistical.side_effect = ["a" * 64 + "\n"]
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.assert_statistical_abort("Rejected")
+
+    def test_m05_reusing_statistical_pin_blocks_m23(self):
+        self.isolate.side_effect = [digest(b"statistical")]
+        self.security.side_effect = AssertionError("duplicate M05 pin reached M23")
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.security.assert_not_called()
+        self.generations.assert_not_called()
+        self.resume.assert_not_called()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+        self.assert_diagnostic("M05", "Rejected")
 
     def test_bad_isolation_pin_stops_sql_and_never_reaches_resume(self):
         self.isolate.side_effect = ["a" * 64 + "\n"]
@@ -817,6 +867,13 @@ class IsolatedBootstrapTests(BootstrapFixture):
     def test_m23_cannot_return_m05_pin_or_emit_partial_success(self):
         self.security.side_effect = lambda root, **kw: kw["isolation_pin"]
         self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.assert_m23_abort()
+        self.assert_diagnostic("M23", "Rejected")
+
+    def test_m23_reusing_statistical_pin_aborts_before_handoff(self):
+        self.security.side_effect = [digest(b"statistical")]
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
         self.assert_m23_abort()
         self.assert_diagnostic("M23", "Rejected")
 
@@ -958,6 +1015,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
                 "M21-start",
                 "M07",
                 "M21",
+                "M08_M09",
                 "proposal",
                 "M05",
                 "M23",
@@ -974,6 +1032,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
                 run_owner=self.run.owner,
                 isolation_pin=pin,
                 security_pin=digest(b"security"),
+                statistical_pin=digest(b"statistical"),
             ),
         )
         self.security.assert_called_once_with(self.root, isolation_pin=pin, overlap=True)
@@ -981,6 +1040,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.cluster_cleanup.assert_called_once_with(self.state)
         self.offline.assert_not_called()
         self.evaluate.assert_called_once_with(self.root)
+        self.statistical.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
         self.isolate.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
         self.issue.assert_called_once()
         self.resume.assert_called_once_with(
@@ -994,7 +1054,14 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.connect.assert_called_once_with(self.state / "storage-clients/publisher")
         self.stop.assert_not_called()
 
-    def test_private_adapter_only_receives_status_and_both_original_pins(self):
+    def test_private_adapter_only_receives_status_and_three_original_pins(self):
+        def noisy_statistical(*args, **kwargs):
+            print("private M08 stdout")
+            print("private M09 stderr", file=sys.stderr)
+            return self.statistical_start(*args, **kwargs)
+
+        self.statistical.side_effect = noisy_statistical
+
         def noisy(*args, **kwargs):
             print("private M23 stdout")
             print("private M23 stderr", file=sys.stderr)
@@ -1007,5 +1074,6 @@ class IsolatedBootstrapTests(BootstrapFixture):
             output,
             "original_bootstrap=pass\n"
             f"isolation_pin={self.pin(isolation.RECEIPT)}\n"
-            f"security_pin={digest(b'security')}\n",
+            f"security_pin={digest(b'security')}\n"
+            f"statistical_pin={digest(b'statistical')}\n",
         )

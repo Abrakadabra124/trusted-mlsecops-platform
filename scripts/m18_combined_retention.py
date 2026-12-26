@@ -208,6 +208,7 @@ def assemble_draft(
     promotion_pin=None,
     security_archive=None,
     security_pins=None,
+    producer_security_pin=None,
     intake_archive=None,
     intake_pins=None,
     inventory_archive=None,
@@ -351,6 +352,13 @@ def assemble_draft(
     final.need(len(raw) <= final.LIMIT, "combined-draft-size")
     final.pinned(path, plan_pin)
     final.clean(root, left["expected"]["source_revision"], left["expected"]["source_fingerprint"])
+    if producer_security_pin is not None:
+        # The producer receipt can change while the archived evidence is being replayed.
+        # Re-open it before the first draft write, in addition to the caller's final read.
+        from scripts.ci_original_security import ARCHIVE_RECEIPT
+
+        final.need("security" in groups, "combined-missing-producer-security")
+        final.pinned(safe_child(runtime, ARCHIVE_RECEIPT), object_id(producer_security_pin))
     return _publish(
         output, raw, serving_index_pin, shared_index_pin, plan_pin, groups, expected_draft_pin
     )

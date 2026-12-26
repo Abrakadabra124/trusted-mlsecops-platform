@@ -420,7 +420,7 @@ jobs:
                       "original_bootstrap", None, trust, "SOURCE_IMAGE_RECEIPT"),
                   ("scripts.ci_original_publish", "publish-isolated"): (
                       "original_publish", "producer_public", signer,
-                      "SOURCE_IMAGE_RECEIPT CANDIDATE_ISOLATION_PIN CANDIDATE_SECURITY_PIN "
+                      "SOURCE_IMAGE_RECEIPT CANDIDATE_ISOLATION_PIN CANDIDATE_SECURITY_PIN CANDIDATE_STATISTICAL_PIN "
                       "CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY CANDIDATE_JOURNAL_RELEASE "
                       "CANDIDATE_JOURNAL_PUBLIC CANDIDATE_ORIGIN_RELEASE"),
                   ("scripts.ci_primary_job", "capture"): (
@@ -442,9 +442,14 @@ jobs:
                   need(re.fullmatch(r"[0-9a-f]{64}", criteria) is not None)
                   env["M18_CRITERIA_SHA256"] = criteria
               if status == "original_publish":
-                  for name in ("CANDIDATE_ISOLATION_PIN", "CANDIDATE_SECURITY_PIN"):
-                      need(re.fullmatch(r"[0-9a-f]{64}", env[name]) is not None)
-                  need(env["CANDIDATE_ISOLATION_PIN"] != env["CANDIDATE_SECURITY_PIN"])
+                  pins = (
+                      env["CANDIDATE_ISOLATION_PIN"],
+                      env["CANDIDATE_SECURITY_PIN"],
+                      env["CANDIDATE_STATISTICAL_PIN"],
+                  )
+                  for pin in pins:
+                      need(re.fullmatch(r"[0-9a-f]{64}", pin) is not None)
+                  need(len(set(pins)) == 3)
               folder = Path(env["RUNNER_TEMP"]) / "campaign-keys"
               info = folder.lstat()
               need(folder == folder.resolve(strict=True) and not folder.is_relative_to(Path.cwd()))
@@ -476,18 +481,23 @@ jobs:
                       need(not os.path.lexists(path))
               if status == "original_bootstrap":
                   match = re.fullmatch(
-                      rb"original_bootstrap=pass\nisolation_pin=([0-9a-f]{64})\nsecurity_pin=([0-9a-f]{64})\n",
+                      rb"original_bootstrap=pass\nisolation_pin=([0-9a-f]{64})\n"
+                      rb"security_pin=([0-9a-f]{64})\nstatistical_pin=([0-9a-f]{64})\n",
                       result.stdout,
                   )
                   need(match is not None)
-                  need(match[1] != match[2])
-                  isolation, security = match[1].decode("ascii"), match[2].decode("ascii")
+                  pins = tuple(value.decode("ascii") for value in match.groups())
+                  need(len(set(pins)) == 3)
                   with output.open("a", encoding="ascii") as stream:
                       current = os.fstat(stream.fileno())
                       need(os.path.samestat(channel, current) and current.st_nlink == 1)
-                      print("::add-mask::" + isolation, flush=True)
-                      print("::add-mask::" + security, flush=True)
-                      print(f"isolation_pin={isolation}\nsecurity_pin={security}", file=stream)
+                      for pin in pins:
+                          print("::add-mask::" + pin, flush=True)
+                      isolation, security, statistical = pins
+                      print(
+                          f"isolation_pin={isolation}\nsecurity_pin={security}\nstatistical_pin={statistical}",
+                          file=stream,
+                      )
               else:
                   public = public_output(result.stdout, status, field)
                   if public is not None:
@@ -509,6 +519,7 @@ jobs:
           M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}
           CANDIDATE_ISOLATION_PIN: ${{ steps.prepare.outputs.isolation_pin }}
           CANDIDATE_SECURITY_PIN: ${{ steps.prepare.outputs.security_pin }}
+          CANDIDATE_STATISTICAL_PIN: ${{ steps.prepare.outputs.statistical_pin }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_WRITE: ${{ secrets.CANDIDATE_STORE_WRITE }}
           CANDIDATE_TRANSFER_KEY: ${{ secrets.CANDIDATE_TRANSFER_KEY }}

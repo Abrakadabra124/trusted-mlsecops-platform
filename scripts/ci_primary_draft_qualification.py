@@ -533,6 +533,21 @@ class RecoveryJoin(unittest.TestCase):
                 assemble()
             self.assertFalse(fx.output.exists())
             self.assertFalse((fx.state / self.draft.STORE).exists())
+            # A changed proof during the final archive replay must not issue even a draft.
+            receipt_path = fx.state / producer.ARCHIVE_RECEIPT
+            original = receipt_path.read_bytes()
+
+            def change_proof(*args, **kwargs):
+                receipt_path.write_bytes(original + b" ")
+                return fx.security.return_value
+
+            with (
+                patch.object(fx.security, "side_effect", change_proof),
+                self.assertRaises(Rejected),
+            ):
+                assemble()
+            self.assertFalse(fx.output.exists())
+            receipt_path.write_bytes(original)
         result = assemble()
         self.assertEqual(assemble(), result)
         joined, receipt = fx.read_draft(result)

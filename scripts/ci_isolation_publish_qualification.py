@@ -99,6 +99,8 @@ class IsolationPublishTests(unittest.TestCase):
             patch("scripts.ci_original_security.finish", return_value={"receipt_pin": "3" * 64})
         )
         self.read_security = self.enterContext(patch("scripts.ci_original_security.recheck"))
+        self.enterContext(patch("scripts.ci_original_statistical.capture"))
+        self.enterContext(patch("scripts.ci_original_statistical.recheck"))
 
         def stop(args):
             self.capture_recovery.assert_called_once()
@@ -198,6 +200,7 @@ class IsolationPublishTests(unittest.TestCase):
             checkpoint=self.journal.append,
             isolation_pin=pin,
             security_pin=digest(b"original security"),
+            statistical_pin=digest(b"original statistical"),
             recovery_plan=self.plan,
         )
 

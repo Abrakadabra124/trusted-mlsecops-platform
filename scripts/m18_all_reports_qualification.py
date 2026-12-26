@@ -355,6 +355,19 @@ class AllReports(unittest.TestCase):
             self.assemble(expected_draft_pin=pin)
         self.assertFalse(receipt.exists())
 
+    def test_changed_producer_receipt_blocks_draft_before_any_publication(self):
+        from scripts.ci_original_security import ARCHIVE_RECEIPT
+
+        self.stub(combined.review, "replay", self.group("review"))
+        receipt = self.state / ARCHIVE_RECEIPT
+        receipt.write_bytes(b"changed")
+        with (
+            patch.object(combined, "_publish", side_effect=AssertionError("premature publication")),
+            self.assertRaisesRegex(final.Invalid, "digest-mismatch"),
+        ):
+            self.assemble(producer_security_pin=digest(b"original"))
+        self.assertFalse(self.output.exists())
+
     def test_all_22_reports_survive_one_private_join(self):
         review = self.stub(combined.review, "replay", self.group("review"))
         result = self.assemble()

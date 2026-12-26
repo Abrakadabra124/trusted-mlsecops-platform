@@ -62,6 +62,10 @@ class PublishOriginalTests(unittest.TestCase):
         self.capture = observe(campaign, "capture_recovery", "9" * 64, create=True)
         self.verify = observe(campaign, "verify_recovery", None, create=True)
         self.security_pin = "6" * 64
+        self.statistical_pin = "8" * 64
+        self.statistical_proof = {"receipt_pin": "4" * 64}
+        self.statistics = observe(campaign.statistical, "capture", self.statistical_proof)
+        self.read_statistics = observe(campaign.statistical, "recheck", None)
         from scripts import ci_original_security
 
         self.proof = {"receipt_pin": "7" * 64}
@@ -89,6 +93,7 @@ class PublishOriginalTests(unittest.TestCase):
         if self.prepare_args:
             args["recovery_plan"] = self.plan
             args["security_pin"] = self.security_pin
+            args["statistical_pin"] = self.statistical_pin
         return campaign.publish_original("root", "state", **(args | self.prepare_args | changes))
 
     def test_single_prepare_stop_observation_and_signed_publication(self):
@@ -100,15 +105,15 @@ class PublishOriginalTests(unittest.TestCase):
                 "validate",
                 "cleanup",
                 self.prepare_name,
-                *(["capture_recovery"] if self.prepare_args else []),
+                *(["capture", "capture_recovery"] if self.prepare_args else []),
                 "stop_owned",
                 "validate",
                 "offline_pin",
-                *(["verify_recovery", "finish", "fresh"] if self.prepare_args else []),
+                *(["verify_recovery", "finish", "recheck", "fresh"] if self.prepare_args else []),
                 "run_metadata",
                 "publish",
                 "offline_pin",
-                *(["verify_recovery", "recheck"] if self.prepare_args else []),
+                *(["verify_recovery", "recheck", "recheck"] if self.prepare_args else []),
                 "run_metadata",
                 "fresh",
             ],
@@ -131,6 +136,16 @@ class PublishOriginalTests(unittest.TestCase):
             self.verify.assert_not_called()
             self.m23.assert_not_called()
             self.read_security.assert_not_called()
+
+    def test_wrong_or_duplicate_statistical_pins_stop_before_authorization(self):
+        invalid = (None, self.security_pin, "5" * 64, "bad")
+        if self.prepare_args:
+            invalid += (campaign._UNSET,)
+        for pin in invalid:
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.run_campaign(statistical_pin=pin)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.metadata.requests, [])
 
     def test_missing_unexpected_or_reused_security_receipt_is_never_accepted(self):
         pins = (
@@ -328,8 +343,31 @@ class PublishFromIsolationTests(PublishOriginalTests):
             step.side_effect = None
             step.return_value = self.proof
 
+    def test_statistics_must_survive_both_checks(self):
+        for before in (True, False):
+            self.publish.reset_mock()
+            self.read_statistics.side_effect = (
+                [Rejected("statistical-refused")]
+                if before
+                else [None, Rejected("statistical-refused")]
+            )
+            with self.assertRaisesRegex(Rejected, "statistical-refused"):
+                self.run_campaign()
+            self.assertEqual(self.publish.call_count, int(not before))
+
     def test_same_recovery_receipt_is_mandatory_on_both_sides_of_handoff(self):
         self.run_campaign()
+        self.statistics.assert_called_once_with(
+            "root",
+            "state",
+            owner=self.prepared["owner"],
+            plan=self.plan,
+            statistical_pin=self.statistical_pin,
+            **self.prepare_args,
+        )
+        self.assertEqual(self.read_statistics.call_count, 2)
+        for invocation in self.read_statistics.call_args_list:
+            self.assertIs(invocation.kwargs["proof"], self.statistical_proof)
         binding = dict(owner=self.prepared["owner"], plan=self.plan, **self.prepare_args)
         self.capture.assert_called_once_with("root", "state", key=self.key, **binding)
         self.assertEqual(self.verify.call_count, 2)

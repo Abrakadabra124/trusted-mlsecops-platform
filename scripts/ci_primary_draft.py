@@ -111,6 +111,7 @@ def _join(root, views, plan_pin, *, recovery_pins=None, private=None, security_p
     if security_pin is not None:
         _need(recovery_pins is not None and private is not None)
         options.update(_security_group(root, views, plan_pin, security_pin))
+        options["producer_security_pin"] = security_pin
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
     # Claim the attempt once. Even an interrupted first import must never be

@@ -2,8 +2,8 @@
 
 Run `python -B -m scripts.ci_original_bootstrap prepare` after image receipt.
 Supply CANDIDATE_PUBLIC_TOKEN, CANDIDATE_TRUST_FILE and SOURCE_IMAGE_RECEIPT.
-Only use prepare-isolated over the private CI pipe. Its stdout includes both
-the M05 and M23 receipt pins for the same proposal.
+Only use prepare-isolated over the private CI pipe. Its stdout includes the
+M05, M23 and pre-proposal M08/M09 receipt pins for the same candidate.
 In a separate publish or recovery step, prepend "$GITHUB_WORKSPACE/.runtime/bin"
 to PATH. A CLI process cannot export its PATH to the next step.
 
@@ -61,9 +61,9 @@ def _need(condition):
         raise Rejected("original_bootstrap_refused")
 
 
-def _security_pin(value, isolation_pin):
+def _distinct_pin(value, *previous):
     pin = hexadecimal(value)
-    _need(pin != isolation_pin)
+    _need(pin not in previous)
     return pin
 
 
@@ -227,9 +227,18 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
         if with_isolation:
             progress["stage"] = "M21"
             intake_pin = hexadecimal(intake.evaluate(root))
+            progress["stage"] = "M08_M09"
+            from scripts import ci_statistical_campaign as statistical
+
+            statistical_pin = hexadecimal(statistical.start(root, intake_pin=intake_pin))
+            prepared["statistical_pin"] = statistical_pin
+
             # M05 freezes the only proposal and needs the original running cluster.
             progress["stage"] = "M05"
-            prepared["isolation_pin"] = hexadecimal(isolation.start(root, intake_pin=intake_pin))
+            isolation_pin = _distinct_pin(
+                isolation.start(root, intake_pin=intake_pin), statistical_pin
+            )
+            prepared["isolation_pin"] = isolation_pin
 
             progress["stage"] = "M23"
             from scripts import ci_security_campaign as security
@@ -237,8 +246,8 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
 
             # M23 can replace the live cluster before it returns a receipt.
             security_pending = True
-            pin = security.start(root, isolation_pin=prepared["isolation_pin"], overlap=True)
-            prepared["security_pin"] = _security_pin(pin, prepared["isolation_pin"])
+            pin = security.start(root, isolation_pin=isolation_pin, overlap=True)
+            prepared["security_pin"] = _distinct_pin(pin, isolation_pin, statistical_pin)
             progress["stage"] = "security_cluster_cleanup"
             security_pending = False
             security_clusters.cleanup(root)
@@ -303,7 +312,7 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
 
 
 def prepare(root, *, source_api, trust_key_path, image_receipt, with_isolation=False):
-    """Return live SQL bindings and, in isolated mode, both original receipt pins."""
+    """Return live SQL bindings and, in isolated mode, three original receipt pins."""
     _need(type(with_isolation) is bool)
     # Close the isolation scope normally: the trusted caller retains the original
     # exception and cleanup notes, while inherited environment and fds stay private.
@@ -337,8 +346,14 @@ def main(arguments=None):
         message = "original_bootstrap=pass"
         if isolated:
             isolation_pin = hexadecimal(prepared["isolation_pin"])
-            security_pin = _security_pin(prepared["security_pin"], isolation_pin)
-            message += f"\nisolation_pin={isolation_pin}\nsecurity_pin={security_pin}"
+            security_pin = _distinct_pin(prepared["security_pin"], isolation_pin)
+            statistical_pin = _distinct_pin(
+                prepared["statistical_pin"], isolation_pin, security_pin
+            )
+            message += (
+                f"\nisolation_pin={isolation_pin}\nsecurity_pin={security_pin}"
+                f"\nstatistical_pin={statistical_pin}"
+            )
     except (Exception, KeyboardInterrupt, SystemExit):
         print("original_bootstrap=refused")
         return 1
