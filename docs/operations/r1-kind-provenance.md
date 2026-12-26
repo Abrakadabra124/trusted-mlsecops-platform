@@ -189,6 +189,15 @@ kubeadm. Само значение `(devel)` не доказывает заме�
 `bb14dabeb7185bb72c8c86735d090dcb20f36587`, для kubeadm
 `bb826b1d48562f110659e64e8ec444327433db95`.
 
+Теперь [парсер](../../scripts/image_node_go_evidence.py) отклоняет
+несовпадение с ревизией соответствующей программы и любое значение `vcs.modified`,
+кроме точного `false`. Для автономной сверки в закреплённом окружении
+запустите `python -B -W error -m unittest scripts.image_node_go_evidence_qualification`.
+Ожидайте `OK`. При расхождении с наблюдением оставьте опись неполной,
+проверьте источник файла, версию Go и принадлежность слоя образу.
+Не переносите эталон кандидата runc v1.4.4 в штатный v1.4.3.
+Соответствие метаданных не заменяет независимую проверку бинарника.
+
 | Что хешируется | SHA-256 runc | SHA-256 kubeadm |
 | --- | --- | --- |
 | Байты исполняемого файла | `cd10ed79df34b18565ab59e0f877ce2533b33d76f5e8321fb3afb960cf139e48` | `10d054585907f2c8bb823c84f6a66b3bd2a474c3d795475f04e9a44f78650fe6` |
@@ -229,9 +238,11 @@ registry = decode(raw)
 staging = {m["module"] for m in registry["modules"]
            if m["source_path"] == "staging/src/" + m["module"]}
 check(registry["source_revision"] == go["files"]["/usr/bin/kubeadm"]["revision"])
+check(go["files"]["/usr/local/sbin/runc"]["revision"] == "bb14dabeb7185bb72c8c86735d090dcb20f36587")
 check(aliases.resolve(obs, node.CONFIG) is None)
 for path, size, exact in (("/usr/local/sbin/runc", 25, 25), ("/usr/bin/kubeadm", 96, 84)):
     f = go["files"][path]
+    check(f["vcs_modified"] is False)
     rows = [r for r in obs["packages"] if path in r["paths"]]
     check(len(rows) == len(f["modules"]) == size)
     check(all(r["type"] == "go-module" and r["paths"] == [path] for r in rows))

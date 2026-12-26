@@ -15,11 +15,20 @@ from scripts import image_node_openssl as node
 from scripts import image_node_runc as runc
 from scripts.image_audit_publication import render
 
-# Expected main path, module, version, Go toolchain and rows including stdlib.
+# Stock v1.4.3 from docs/operations/r1-kind-provenance.md, run 51732398576.
+STOCK_RUNC_REVISION = "bb14dabeb7185bb72c8c86735d090dcb20f36587"
 KUBEADM = "usr/bin/kubeadm"
+# Expected main path, module, version, Go toolchain, rows including stdlib and Git revision.
 TARGETS = {
-    runc.PATH: (runc.MODULE, runc.MODULE, "v1.4.3", "go1.26.7", 25),
-    KUBEADM: ("k8s.io/kubernetes/cmd/kubeadm", "k8s.io/kubernetes", "v1.36.4", "go1.26.5", 96),
+    runc.PATH: (runc.MODULE, runc.MODULE, "v1.4.3", "go1.26.7", 25, STOCK_RUNC_REVISION),
+    KUBEADM: (
+        "k8s.io/kubernetes/cmd/kubeadm",
+        "k8s.io/kubernetes",
+        "v1.36.4",
+        "go1.26.5",
+        96,
+        kubectl.REVISION,
+    ),
 }
 PARENTS = {p for name in TARGETS for p in PurePosixPath(name).parents}
 FILE_LIMIT = 128 * 1024**2
@@ -135,12 +144,12 @@ def read_archive(path, details):
 
 def build_info(name, path, raw):
     # Never publish a command transcript, host filename, build flag or environment value.
-    root, module, version, go, count = TARGETS[name]
+    root, module, version, go, count, expected_revision = TARGETS[name]
     lines = raw.decode("utf-8").splitlines()
     need(lines and lines[0] == f"{path}: {go}" and len(raw) <= INFO_LIMIT, "toolchain")
     paths, mains, settings, modules = [], [], {}, {"stdlib": go}
     for line in lines[1:]:
-        match line.strip().split("\t"):
+        match line.lstrip().split("\t"):
             case ["path", value]:
                 paths.append(value)
             case [("mod" | "dep") as kind, key, value, *check]:
@@ -172,9 +181,8 @@ def build_info(name, path, raw):
         and settings.get("GOARCH") == "amd64"
         and settings.get("GOOS") == "linux"
         and settings.get("vcs") == "git"
-        and re.fullmatch("[0-9a-f]{40}", revision)
-        and modified in ("true", "false")
-        and (name != KUBEADM or (revision == kubectl.REVISION and modified == "false")),
+        and revision == expected_revision
+        and modified == "false",
         "build_identity",
     )
     rows = [[key, modules[key]] for key in sorted(modules)]

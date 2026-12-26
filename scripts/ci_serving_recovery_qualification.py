@@ -298,7 +298,7 @@ class ServingRecoveryTests(unittest.TestCase):
         self.kube_boot.side_effect = change_marker
         self.assert_preparation_refused()
 
-    def synchronize_m13(self, *, fail_storage=False):
+    def synchronize_preload(self, *, fail_storage=False):
         caller = current_thread()
         loading, storage_done, loaded = Event(), Event(), Event()
 
@@ -327,7 +327,7 @@ class ServingRecoveryTests(unittest.TestCase):
         return loaded
 
     def test_m13_storage_failure_waits_for_image_before_cleanup(self):
-        loaded = self.synchronize_m13(fail_storage=True)
+        loaded = self.synchronize_preload(fail_storage=True)
         with self.assertRaisesRegex(Rejected, "storage bootstrap failed"):
             self.active()
         self.assertTrue(loaded.is_set())
@@ -336,7 +336,7 @@ class ServingRecoveryTests(unittest.TestCase):
         self.assert_m13_recoverable()
 
     def test_m13_overlaps_pinned_image_load_with_storage_on_calling_thread(self):
-        loaded = self.synchronize_m13()
+        loaded = self.synchronize_preload()
         self.active()
         self.assertTrue(loaded.is_set())
         self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
@@ -344,6 +344,84 @@ class ServingRecoveryTests(unittest.TestCase):
         self.assertEqual(
             self.load().record["phases"], dict(M13="active", M14="unused", M15="unused")
         )
+
+    def test_both_transitions_join_preloads_before_activation(self):
+        pin = self.active()
+        for phase, successor in (("M13", "M14"), ("M14", "M15")):
+            self.load_image.reset_mock()
+            self.kube_boot.reset_mock()
+            loaded = self.synchronize_preload()
+            self.life.transition(self.state, phase, pin)
+            self.assertTrue(loaded.is_set())
+            self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
+            self.kube_boot.assert_called_once_with(self.state)
+            current = self.load().record
+            self.assertIsNone(current["pending"])
+            self.assertEqual(current["phases"][phase], "retired")
+            self.assertEqual(current["phases"][successor], "active")
+        self.assertEqual(self.load().cleanup(), dict.fromkeys((*PHASES, "SQL"), True))
+
+    def assert_pending_cleanup(self, phase, successor, pin):
+        reloaded = self.load()
+        self.assertEqual(reloaded.record["pending"], [phase, successor])
+        self.assertEqual(reloaded.record["phases"][phase], "retired")
+        self.assertEqual(reloaded.record["phases"][successor], "starting")
+        self.assertNotIn("active", reloaded.record["phases"].values())
+        with self.assertRaises(Rejected):
+            reloaded.transition(self.state, phase, pin)
+        self.assertEqual(reloaded.cleanup(), dict.fromkeys((*PHASES, "SQL"), True))
+        self.assertFalse(self.docker.volumes)
+        self.assertFalse(self.docker.rows[SQL_ID]["State"]["Running"])
+
+    def test_m14_wrong_image_blocks_activation_and_retry(self):
+        pin = self.active()
+        self.load_image.reset_mock()
+        tag, _ = self.load_image.return_value
+        self.load_image.return_value = tag, "sha256:" + "f" * 64
+        with self.assertRaises(Rejected):
+            self.life.transition(self.state, "M13", pin)
+        self.assert_pending_cleanup("M13", "M14", pin)
+        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
+
+    def test_m15_foreign_node_blocks_preload_and_storage(self):
+        pin = self.active()
+        self.life.transition(self.state, "M13", pin)
+        self.load_image.reset_mock()
+        self.kube_boot.reset_mock()
+
+        def foreign(state):
+            node = self.owned_node(state)
+            if node["namespace"] == "M15":
+                node["container"] = IDS["M14"]
+            return node
+
+        self.owned.side_effect = foreign
+        with self.assertRaises(Rejected):
+            self.life.transition(self.state, "M14", pin)
+        self.load_image.assert_not_called()
+        self.kube_boot.assert_not_called()
+        self.assert_pending_cleanup("M14", "M15", pin)
+
+    def test_m14_changed_namespace_during_preload_is_not_activated(self):
+        pin = self.active()
+
+        def change_namespace(state):
+            self.kube(state)
+            self.owned.side_effect = lambda path: self.owned_node(path) | {"namespace": "foreign"}
+
+        self.kube_boot.side_effect = change_namespace
+        with self.assertRaises(Rejected):
+            self.life.transition(self.state, "M13", pin)
+        self.assert_pending_cleanup("M13", "M14", pin)
+
+    def test_m15_waits_for_image_when_storage_fails(self):
+        pin = self.active()
+        self.life.transition(self.state, "M13", pin)
+        loaded = self.synchronize_preload(fail_storage=True)
+        with self.assertRaisesRegex(Rejected, "storage bootstrap failed"):
+            self.life.transition(self.state, "M14", pin)
+        self.assertTrue(loaded.is_set())
+        self.assert_pending_cleanup("M14", "M15", pin)
 
     def test_wrong_run_source_and_producer_workspace_refuse_without_actions(self):
         for changes in (
@@ -559,7 +637,9 @@ class ServingRecoveryTests(unittest.TestCase):
             retired = self.state / "ci-serving-retired" / phase
             self.assertEqual(read_json(retired / "cluster.json")["namespace_uid"], phase)
         self.assertEqual(len(campaign.chain(packets, pin)), 3)
-        self.load_image.assert_called_once_with(self.state, SOURCE["image_id"])
+        self.assertEqual(
+            self.load_image.call_args_list, [call(self.state, SOURCE["image_id"])] * len(PHASES)
+        )
         directory = self.producer / self.module.DIRECTORY
         for name in ("SQL", *PHASES):
             owner = self.producer if name == "SQL" else self.state

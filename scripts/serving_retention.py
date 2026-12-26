@@ -8,6 +8,8 @@ import math
 import os
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from mlsecops import final_evidence, storage_bootstrap
@@ -34,6 +36,20 @@ CANDIDATE = (
 )
 
 
+_OBSERVATION = ContextVar("serving_window_observation", default=None)
+
+
+@contextmanager
+def observe_remaining(gate, samples):
+    """Time only this caller's first check, including refusal. No clock override."""
+    delivery.require(gate in ("M13", "M14", "M15"))
+    token = _OBSERVATION.set((gate, samples))
+    try:
+        yield
+    finally:
+        _OBSERVATION.reset(token)
+
+
 def window(values, clock, minimum=MINIMUM_SECONDS):
     """Reserve the existing maximum qualification window, without changing expiry."""
     current = math.ceil(time.time()) if clock is None else clock
@@ -42,6 +58,10 @@ def window(values, clock, minimum=MINIMUM_SECONDS):
     delivery.require(type(current) is int and issued <= current)
     delivery.require(current < expires)
     delivery.require(current >= values["captured_at"])
+    observation = _OBSERVATION.get()
+    if observation is not None and type(expires) is int and expires - current <= 1800:
+        gate, samples = observation
+        samples.setdefault(gate, expires - current)
     delivery.require(expires - current >= minimum)
     return current
 

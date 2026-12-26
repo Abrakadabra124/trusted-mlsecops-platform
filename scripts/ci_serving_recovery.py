@@ -2,6 +2,7 @@
 
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from mlsecops import (
@@ -234,9 +235,9 @@ class Lifecycle:
             # Docker observation needs no consumer config; retain no credentials.
             witness.observe_cluster(witness.producer)
 
-    def _initial_node(self, state):
+    def _observed_node(self, state, phase):
         # Compare the live cluster with the cleanup witness before touching its image store.
-        entry = self._witness("M13").record["cluster"]
+        entry = self._witness(phase).record["cluster"]
         need(entry is not None and entry["observed"] is True)
         node = campaign.owned_node(state)
         handle = node["container"]
@@ -246,17 +247,18 @@ class Lifecycle:
         need(all(entry["volumes"][name]["container"] == handle for name in volumes))
         return handle, node["namespace"], volumes
 
-    def _prepare_initial_storage(self, state):
-        before = self._initial_node(state)
+    @contextmanager
+    def _preload(self, state, phase):
+        before = self._observed_node(state, phase)
         image = self.owner["source"]["image_id"]
         tag = "trusted-mlsecops:sha-" + image.removeprefix("sha256:")
         # No workload starts here. The controller still loads and verifies the
         # approved image itself. Join the loader before any failure can reach cleanup.
         with ThreadPoolExecutor(max_workers=1) as loader:
             pending = loader.submit(load_image, state, image)
-            kube_storage.bootstrap(state)
+            yield
             need(pending.result() == (tag, image))
-        need(self._initial_node(state) == before)
+        need(self._observed_node(state, phase) == before)
 
     def start(self, state, source_pin):
         self._open()
@@ -266,7 +268,8 @@ class Lifecycle:
             and all(v == "unused" for v in self.record["phases"].values())
         )
         self._bootstrap_cluster(state, "M13", source_pin)
-        self._prepare_initial_storage(state)
+        with self._preload(state, "M13"):
+            kube_storage.bootstrap(state)
         self._live_sql(state, source_pin)
         self.record["phases"]["M13"] = "active"
         self._save()
@@ -294,13 +297,21 @@ class Lifecycle:
         self._save()
         archive = safe_child(state, "ci-serving-retired")
         archive.mkdir(mode=0o700, exist_ok=True)
-        packet = campaign.transition(
-            state,
-            safe_child(archive, phase),
-            source_pin,
-            delete=lambda: self._retire(state, phase, source_pin),
-            bootstrap=lambda: self._bootstrap_cluster(state, successor, source_pin),
-        )
+        # Only the post-retirement hook may start a load. Keep it scoped to this
+        # transition, including failure of storage bootstrap or identity checks.
+        with ExitStack() as preparation:
+
+            def bootstrap():
+                self._bootstrap_cluster(state, successor, source_pin)
+                preparation.enter_context(self._preload(state, successor))
+
+            packet = campaign.transition(
+                state,
+                safe_child(archive, phase),
+                source_pin,
+                delete=lambda: self._retire(state, phase, source_pin),
+                bootstrap=bootstrap,
+            )
         self._live_sql(state, source_pin)
         self.record["phases"][successor] = "active"
         self.record["pending"] = None

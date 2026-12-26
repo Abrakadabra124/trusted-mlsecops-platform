@@ -68,6 +68,15 @@ TO_M13 = (
     "M13_fresh",
     "M13_report_start",
 )
+M14_TO_M15 = (
+    "M14_check",
+    "M14_fresh",
+    "M14_report_start",
+    "M14_report_end",
+    "transition_M14",
+    "M15_check",
+    "M15_fresh",
+)
 
 
 class DriverTests(unittest.TestCase):
@@ -469,6 +478,11 @@ class DriverTests(unittest.TestCase):
         campaign = self.m.recovery_campaign
         self.faults[fault] = KeyboardInterrupt("PRIVATE-interrupted")
 
+        def fresh(root, state, owner):
+            values, current = self.fresh(root, state, owner)
+            clock = dict(proposal_issued_at=900, captured_at=901, proposal_expires_at=2700)
+            return values, self.m.serving_retention.window(clock, current)
+
         def report(gate, profile, root, *, state):
             if gate in campaign.READERS:
                 return dict(gate=gate, status="pass", exit_code=0, release_ready=False)
@@ -485,6 +499,7 @@ class DriverTests(unittest.TestCase):
             patch.object(campaign.rollout, "controlled_rollback", return_value={}),
             patch.object(campaign.restore, "capture", return_value={}),
             patch.object(campaign.restore, "stop"),
+            patch.object(self.m.bridge, "_fresh", fresh),
             patch.object(self.m.acceptance, "report", report),
             patch.object(self.m, "__file__", str(self.root / "scripts/ci_serving_native.py")),
             patch.object(self.m, "monotonic_ns", side_effect=count(98765432101234, 10**9)),
@@ -499,6 +514,9 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(len(err.getvalue().splitlines()), 1)
         row = decode(err.getvalue().encode())
         offsets = (*phases, "failure", "total")
+        samples = {gate: 1700 for gate in GATES if gate + "_fresh" in offsets}
+        if samples:
+            self.assertEqual(row.pop("remaining_seconds"), samples)
         self.assertEqual(
             row,
             dict(
@@ -531,6 +549,16 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
         self.assertEqual(self.gates_done, ["M13"])
         self.assertNotIn("preflight_M14", self.events)
+
+    def test_timing_interrupted_during_m15_has_no_report_end(self):
+        result = self.timed_interruption(
+            "M15",
+            "M15",
+            (*TO_M13, "M13_report_end", "transition_M13", *M14_TO_M15, "M15_report_start"),
+        )
+        self.assertEqual(result["cleanup_counts"], dict(required=4, verified=4))
+        self.assertEqual(self.gates_done, ["M13", "M14"])
+        self.assertFalse(self.state.exists())
 
     def test_timing_is_bounded_and_local_to_one_run(self):
         start = 12345678901234
@@ -996,13 +1024,18 @@ class DriverTests(unittest.TestCase):
             ):
                 self.assertEqual(self.execute(cleanup=True)["status"], "fail")
 
-    def execute_with_reserve(self, *, after_start, after_m13=600):
+    def execute_with_reserve(self, *, after_start, after_m13=600, after_m14=600):
         self.values.update(proposal_issued_at=900, captured_at=900, proposal_expires_at=2700)
 
         def fresh(root, state, owner):
             values, now = self.fresh(root, state, owner)
             if "start" in self.events:
-                remaining = after_m13 if "transition_M13" in self.events else after_start
+                if "transition_M14" in self.events:
+                    remaining = after_m14
+                elif "transition_M13" in self.events:
+                    remaining = after_m13
+                else:
+                    remaining = after_start
                 now = values["proposal_expires_at"] - remaining
             with patch.object(self.m.serving_retention.time, "time", return_value=now):
                 return values, self.m.serving_retention.window(values, None)
@@ -1025,9 +1058,27 @@ class DriverTests(unittest.TestCase):
         self.m.exporter.retain.assert_not_called()
         self.m.exporter.replay.assert_not_called()
 
+    def assert_m15_attempt(self, completed):
+        self.assertEqual(self.gates_done, completed)
+        self.assertEqual(self.m.acceptance.report.call_count, len(completed))
+        for event in (
+            "freeze",
+            "import_candidate",
+            "import_validation",
+            "transition_M13",
+            "transition_M14",
+        ):
+            self.assertEqual(self.events.count(event), 1, event)
+        self.assertEqual(self.events[self.events.index("transition_M14") :].count("fresh"), 1)
+        for gate in completed:
+            report = dict(gate=gate, status="pass", exit_code=0, cases=[{"id": "ordinary"}])
+            path = self.producer / self.m.DIRECTORY / f"{gate}.json"
+            self.assertEqual(bounded_read(path), canonical(report) + b"\n")
+
     def test_actual_fractional_boundary_after_bootstrap_blocks_m13_without_renewal(self):
         with self.m.timing() as offsets:
             result = self.execute_with_reserve(after_start=599.99)
+        self.assertEqual(offsets.remaining, dict(M13=599))
         self.assertIn("M13_check", offsets)
         self.assertIn("M13_fresh", offsets)
         self.assertNotIn("M13_report_start", offsets)
@@ -1038,6 +1089,7 @@ class DriverTests(unittest.TestCase):
     def test_599_seconds_before_m14_preserves_only_m13_without_renewal(self):
         with self.m.timing() as offsets:
             result = self.execute_with_reserve(after_start=600, after_m13=599)
+        self.assertEqual(offsets.remaining, dict(M13=600, M14=599))
         self.assertEqual(
             list(offsets)[-9:],
             [
@@ -1063,12 +1115,23 @@ class DriverTests(unittest.TestCase):
             report, dict(gate="M13", status="pass", exit_code=0, cases=[{"id": "ordinary"}])
         )
 
+    def test_599_seconds_before_m15_preserves_m13_and_m14_without_renewal(self):
+        with self.m.timing() as offsets:
+            result = self.execute_with_reserve(after_start=601, after_m13=600, after_m14=599)
+        self.assertEqual(offsets.remaining, dict(M13=601, M14=600, M15=599))
+        self.assert_reserve_refusal(result, "M15")
+        self.assertEqual(result["gate_counts"], dict(M13=1, M14=1, M15=0))
+        self.assert_m15_attempt(["M13", "M14"])
+        self.assertNotIn("preflight_M15", self.events)
+        self.assertFalse((self.producer / self.m.DIRECTORY / "M15.json").exists())
+        self.assertEqual(list(offsets)[-9:], [*M14_TO_M15, "failure", "total"])
+
     def test_exactly_600_seconds_before_m14_allows_remaining_gates(self):
         with self.m.timing() as offsets:
             result = self.execute_with_reserve(after_start=601, after_m13=600)
         self.assertEqual(
-            list(offsets)[-5:],
-            ["M14_check", "M14_fresh", "M14_report_start", "M14_report_end", "total"],
+            list(offsets)[-10:],
+            [*M14_TO_M15, "M15_report_start", "M15_report_end", "total"],
         )
         self.assertNotIn("failure", offsets)
         self.assertEqual((result["status"], result["stage"]), ("pass", "complete"))
@@ -1076,6 +1139,20 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.gates_done, list(GATES))
         start = self.events.index("transition_M13")
         self.assertIn("fresh", self.events[start : self.events.index("preflight_M14")])
+
+    def test_exactly_600_seconds_before_m15_allows_one_report_without_renewal(self):
+        with self.m.timing() as offsets:
+            result = self.execute_with_reserve(after_start=602, after_m13=601, after_m14=600)
+        self.assertEqual(offsets.remaining, dict(M13=602, M14=601, M15=600))
+        self.assertEqual((result["status"], result["stage"]), ("pass", "complete"))
+        self.assertEqual(result["gate_counts"], dict.fromkeys(GATES, 1))
+        self.assert_m15_attempt(list(GATES))
+        self.assertEqual(list(offsets)[-3:], ["M15_report_start", "M15_report_end", "total"])
+        self.assertNotIn("failure", offsets)
+        start = self.events.index("transition_M14")
+        self.assertIn("fresh", self.events[start : self.events.index("preflight_M15")])
+        self.m.exporter.retain.assert_called_once()
+        self.m.exporter.replay.assert_called_once()
 
     def test_primary_exception_survives_cleanup_and_offline_failures(self):
         primary = KeyboardInterrupt("PRIVATE-primary")

@@ -15,6 +15,8 @@ from scripts import image_node_go_evidence as evidence
 
 RUNC = "usr/local/sbin/runc"
 ADM = "usr/bin/kubeadm"
+RUNC_REVISION = "bb14dabeb7185bb72c8c86735d090dcb20f36587"
+ADM_REVISION = "bb826b1d48562f110659e64e8ec444327433db95"
 ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00\x3e\x00" + bytes(44)
 PARENTS = ["usr", "usr/bin", "usr/local", "usr/local/sbin"]
 
@@ -39,11 +41,11 @@ def pack(entries):
 def transcript(path):
     if path.name == "runc":
         root = module = "github.com/opencontainers/runc"
-        version, go, revision, count = "v1.4.3", "go1.26.7", "a" * 40, 25
+        version, go, revision, count = "v1.4.3", "go1.26.7", RUNC_REVISION, 25
     else:
         root = "k8s.io/kubernetes/cmd/kubeadm"
         module = "k8s.io/kubernetes"
-        version, go, revision, count = "v1.36.4", "go1.26.5", evidence.kubectl.REVISION, 96
+        version, go, revision, count = "v1.36.4", "go1.26.5", ADM_REVISION, 96
     lines = [
         f"{path}: {go}",
         f"\tpath\t{root}",
@@ -127,9 +129,12 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "inconclusive")
         self.assertIs(result["release_ready"], False)
         self.assertIs(result["diagnostic_only"], True)
+        self.assertEqual(result["node_profile"], "unapproved-system")
         self.assertEqual(set(result["files"]), {"/" + ADM, "/" + RUNC})
-        for name, count in ((RUNC, 25), (ADM, 96)):
+        for name, count, revision in ((RUNC, 25, RUNC_REVISION), (ADM, 96, ADM_REVISION)):
             info = result["files"]["/" + name]
+            self.assertEqual(info["revision"], revision)
+            self.assertIs(info["vcs_modified"], False)
             self.assertEqual(info["elf_sha256"], digest(ELF + Path(name).name.encode()))
             self.assertEqual(len(info["modules"]), count)
             self.assertEqual(info["modules_sha256"], digest(canonical(info["modules"])))
@@ -186,6 +191,22 @@ class EvidenceTests(unittest.TestCase):
         with patch.object(evidence, "FILE_LIMIT", 64), self.assertRaises(Rejected):
             evidence.read_archive(self.path, self.details)
 
+    def test_reject_wrong_runc_build_identity(self):
+        path = self.run_dir / "runc"
+        raw = transcript(path)
+        revision = RUNC_REVISION.encode()
+        for old, new in (
+            (revision, evidence.runc.REVISION.encode()),
+            (revision, revision + b" "),
+            (b"vcs.modified=false", b"vcs.modified=true"),
+            (b"vcs.modified=false", b"vcs.modified=false "),
+        ):
+            with (
+                self.subTest(new=new),
+                self.assertRaisesRegex(Rejected, "^node_go_build_identity$"),
+            ):
+                evidence.build_info(RUNC, path, raw.replace(old, new, 1))
+
     def test_reject_wrong_or_unprintable_build_info(self):
         path = self.run_dir / "kubeadm"
         raw = transcript(path)
@@ -195,7 +216,7 @@ class EvidenceTests(unittest.TestCase):
             (b"cmd/kubeadm", b"cmd/kubectl"),
             (b"GOARCH=amd64", b"GOARCH=arm64"),
             (b"GOOS=linux", b"GOOS=linux\n\tbuild\tGOOS=linux"),
-            (evidence.kubectl.REVISION.encode(), b"a" * 40),
+            (ADM_REVISION.encode(), b"a" * 40),
             (b"vcs.modified=false", b"vcs.modified=true"),
             (b"m1\t", b"m0\t"),
             (b"example.org/m0", b"/private/build"),
@@ -206,7 +227,11 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(Rejected):
                 evidence.build_info(ADM, path, raw.replace(old, new, 1))
         path = self.run_dir / "runc"
-        for old, new in ((b"v1.4.3", b"v1.4.4"), (b"go1.26.7", b"go1.26.11"), (b"a" * 40, b"bad")):
+        for old, new in (
+            (b"v1.4.3", b"v1.4.4"),
+            (b"go1.26.7", b"go1.26.11"),
+            (RUNC_REVISION.encode(), b"bad"),
+        ):
             with self.assertRaises(Rejected):
                 evidence.build_info(RUNC, path, transcript(path).replace(old, new))
 

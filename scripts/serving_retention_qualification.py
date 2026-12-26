@@ -14,6 +14,43 @@ from scripts import final_evidence_qualification as fixtures
 from scripts import serving_retention as retention
 
 
+class WindowObservationTests(unittest.TestCase):
+    values = dict(proposal_issued_at=900, proposal_expires_at=2700, captured_at=901)
+
+    def test_refusal_preserves_first_sample_and_scope_is_restored(self):
+        observed = {}
+        with self.assertRaises(Rejected), retention.observe_remaining("M14", observed):
+            retention.window(self.values, 2101)
+        self.assertEqual(observed, {"M14": 599})
+        retention.window(self.values, 2000)
+        with retention.observe_remaining("M14", observed):
+            self.assertEqual(retention.window(self.values, 2100), 2100)
+        self.assertEqual(observed, {"M14": 599})
+
+    def test_observation_never_emits_untrusted_or_absolute_values(self):
+        observed = {}
+        with self.assertRaises(Rejected), retention.observe_remaining("OTHER", observed):
+            retention.window(self.values, 2100)
+        with retention.observe_remaining("M15", observed):
+            with self.assertRaises(Rejected):
+                retention.window(self.values, 899)
+            retention.window(self.values | {"proposal_expires_at": 10**12}, 2000)
+            with self.assertRaises(Rejected):
+                retention.window(self.values, 2701)
+        self.assertEqual(observed, {})
+
+    def test_clock_is_read_exactly_once_including_fractional_refusal(self):
+        observed = {}
+        with (
+            patch.object(retention.time, "time", return_value=2100.01) as clock,
+            retention.observe_remaining("M13", observed),
+            self.assertRaises(Rejected),
+        ):
+            retention.window(self.values, None)
+        clock.assert_called_once_with()
+        self.assertEqual(observed, {"M13": 599})
+
+
 class RetentionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

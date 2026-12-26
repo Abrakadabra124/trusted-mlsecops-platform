@@ -120,6 +120,11 @@ _PHASES = (
     "M14_fresh",
     "M14_report_start",
     "M14_report_end",
+    "transition_M14",
+    "M15_check",
+    "M15_fresh",
+    "M15_report_start",
+    "M15_report_end",
     "failure",
     "total",
 )
@@ -134,9 +139,15 @@ def _mark(phase):
             elapsed[phase] = min(5400, max(0, (monotonic_ns() - started) // 1_000_000_000))
 
 
+class _Offsets(dict):
+    def __init__(self):
+        super().__init__()
+        self.remaining = {}
+
+
 @contextmanager
 def timing():
-    elapsed = {}
+    elapsed = _Offsets()
     token = _TIMING.set((monotonic_ns(), elapsed))
     try:
         yield elapsed
@@ -156,7 +167,7 @@ class _Progress(dict):
                 _mark("restore_recheck")
             elif value in ("M16", "M17"):
                 _mark(value + "_report_capture")
-            elif value in ("M13", "M14"):
+            elif value in GATES:
                 _mark(value + "_check")
             else:
                 _mark(value)
@@ -301,7 +312,13 @@ def consumer(
         os.environ["SERVING_RETENTION"] = retention_pin
         need(driver.source(root, driver.IMAGE) == original)
         _mark(gate + "_fresh")
-        values, current = bridge._fresh(root, state, owner)
+        active = _TIMING.get()
+        with (
+            serving_retention.observe_remaining(gate, active[1].remaining)
+            if active is not None
+            else nullcontext()
+        ):
+            values, current = bridge._fresh(root, state, owner)
         for packet in sealed.values():
             bridge._window(packet["context"], values, current)
         serving_retention.preflight(root, state, retention_pin, original["source_revision"], gate)
@@ -545,7 +562,11 @@ def main(argv=None):
                 with_isolation=isolated,
             )
         if elapsed is not None:
-            row = dict(scope="serving-timing-only", elapsed_seconds=elapsed, release_ready=False)
+            row = dict(
+                scope="serving-timing-only", elapsed_seconds=dict(elapsed), release_ready=False
+            )
+            if elapsed.remaining:
+                row["remaining_seconds"] = elapsed.remaining
             with suppress(OSError, ValueError):
                 print(canonical(row).decode(), file=sys.stderr)
     print(canonical(result).decode())
