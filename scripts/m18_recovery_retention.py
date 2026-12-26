@@ -147,20 +147,24 @@ def _verify(root, store, view, *, pins, values, freeze, run_owner, live):
     return objects, backup_id, manifest
 
 
+def _backup_files(backup_id, envelope):
+    backup = "backups/" + backup_id + "/"
+    metadata = decode(signing.decode64(envelope["payload"]))["archive"]
+    return (
+        (backup + "manifest.json", digest(canonical(envelope) + b"\n"), final.LIMIT),
+        (backup + "data.dump", metadata["sha256"], storage_backup.MAX_ARCHIVE),
+    )
+
+
 def capture(root, state, **owner):
     with TemporaryDirectory(prefix="m17-original-", dir=state) as tmp:
         objects, backup_id, envelope = _verify(root, state, Path(tmp), live=True, **owner)
     archive = safe_child(state, STORE)
     # Never place the dump in the shared M18 CAS. Only the signed statement belongs there.
-    backup = "backups/" + backup_id + "/"
-    metadata = decode(signing.decode64(envelope["payload"]))["archive"]
-    for name, ref, limit in (
-        ("manifest.json", digest(canonical(envelope) + b"\n"), final.LIMIT),
-        ("data.dump", metadata["sha256"], storage_backup.MAX_ARCHIVE),
-    ):
-        path = safe_child(archive, backup + name)
+    for name, ref, limit in _backup_files(backup_id, envelope):
+        path = safe_child(archive, name)
         if not path.exists():
-            atomic_write(path, final.pinned(safe_child(state, backup + name), ref, limit))
+            atomic_write(path, final.pinned(safe_child(state, name), ref, limit))
         final.pinned(path, ref, limit)
     report = objects.pop(owner["pins"]["report"])
     for raw in objects.values():
@@ -173,12 +177,22 @@ def capture(root, state, **owner):
     return result
 
 
-def replay(root, archive, **owner):
-    """Read only the isolated archive. No SQL, running service or runner temporary directory."""
+def verified_objects(root, archive, **owner):
+    """Return only the required CAS objects, backup ID and separate private backup bytes."""
     with TemporaryDirectory(prefix="m17-replay-", dir=archive.parent) as tmp:
-        objects, _, _ = _verify(root, archive, Path(tmp), live=False, **owner)
+        objects, backup_id, envelope = _verify(root, archive, Path(tmp), live=False, **owner)
     for pin, raw in objects.items():
         final.need(final.blob(archive, pin) == raw, "recovery-original")
+    manifest_raw, dump_raw = (
+        final.pinned(safe_child(archive, name), ref, limit)
+        for name, ref, limit in _backup_files(backup_id, envelope)
+    )
+    return objects, backup_id, manifest_raw, dump_raw
+
+
+def replay(root, archive, **owner):
+    """Read only the isolated archive. No SQL, running service or runner temporary directory."""
+    verified_objects(root, archive, **owner)
     return {"M17": owner["pins"]["report"]}
 
 

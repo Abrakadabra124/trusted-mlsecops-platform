@@ -10,6 +10,8 @@ on:
       - 'scripts/ci_campaign_publish_qualification.py'
       - 'scripts/ci_producer_recovery.py'
       - 'scripts/ci_producer_recovery_qualification.py'
+      - 'scripts/ci_recovery_bundle.py'
+      - 'scripts/ci_recovery_bundle_qualification.py'
       - 'scripts/ci_isolation_publish_qualification.py'
       - 'scripts/ci_campaign_workflow_qualification.py'
       - 'scripts/ci_original_bootstrap.py'
@@ -122,7 +124,8 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.ci_serving_recovery_qualification scripts.r1_walkthrough_qualification scripts.ci_store_access_qualification
           uv run --locked python -B -W error -m unittest scripts.kube_security_outage_operator_qualification scripts.kube_promotion_native_qualification scripts.reproducibility_gate_qualification.HostSourceTests
           uv run --locked python -B -W error -m unittest scripts.ci_campaign_producer_qualification scripts.ci_campaign_publish_qualification scripts.ci_isolation_publish_qualification
-          uv run --locked python -B -W error -m unittest scripts.ci_producer_recovery_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_producer_recovery_qualification scripts.ci_recovery_bundle_qualification
+          uv run --locked python -B -W error -m unittest scripts.m18_canary_retention_qualification scripts.m18_recovery_retention_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_original_publish_qualification scripts.ci_campaign_workflow_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_primary_job_qualification scripts.ci_primary_handoff_qualification
       - name: Refuse missing private owner inputs on a clean checkout

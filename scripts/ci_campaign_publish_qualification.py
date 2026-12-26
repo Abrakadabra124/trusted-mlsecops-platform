@@ -284,7 +284,7 @@ class PublishFromIsolationTests(PublishOriginalTests):
     def test_same_recovery_receipt_is_mandatory_on_both_sides_of_handoff(self):
         self.run_campaign()
         binding = dict(owner=self.prepared["owner"], plan=self.plan, **self.prepare_args)
-        self.capture.assert_called_once_with("root", "state", **binding)
+        self.capture.assert_called_once_with("root", "state", key=self.key, **binding)
         self.assertEqual(self.verify.call_count, 2)
         for call in self.verify.call_args_list:
             self.assertEqual(call.args, ("root", "state"))

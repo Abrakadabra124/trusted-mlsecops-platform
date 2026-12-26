@@ -114,6 +114,7 @@ class Retention(unittest.TestCase):
         for pin in self.refs.values():
             self.assertEqual(digest(final.blob(copy, pin)), pin)
         for item in (
+            copy / "backups" / self.f.pin / "manifest.json",
             copy / "backups" / self.f.pin / "data.dump",
             copy / "evidence/M18-objects" / self.refs["revoked_approver"],
             copy / "evidence/M18-objects" / self.refs["golden_features"],
@@ -127,6 +128,57 @@ class Retention(unittest.TestCase):
                 with self.assertRaises((Rejected, FileNotFoundError)):
                     retained.replay(self.root, copy, **self.owner)
             item.write_bytes(raw)
+
+    def test_replay_rejects_manifest_without_the_original_newline(self):
+        self.capture()
+        path = self.archive / "backups" / self.f.pin / "manifest.json"
+        path.write_bytes(canonical(self.packet["recovery"]["manifest"]))
+        with self.assertRaisesRegex(Rejected, "digest-mismatch"):
+            retained.replay(self.root, self.archive, **self.owner)
+
+    def test_verified_objects_rejects_dump_replaced_after_verification(self):
+        self.capture()
+        verify = retained._verify
+
+        def replace_dump(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            path = self.archive / "backups" / self.f.pin / "data.dump"
+            raw = path.read_bytes()
+            path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            return result
+
+        with (
+            patch.object(retained, "_verify", side_effect=replace_dump),
+            self.assertRaisesRegex(Rejected, "digest-mismatch"),
+        ):
+            retained.verified_objects(self.root, self.archive, **self.owner)
+
+    def test_verified_objects_returns_exact_originals_and_ignores_foreign_object(self):
+        self.capture()
+        expected = {
+            *self.refs.values(),
+            self.owner["pins"]["report"],
+            self.owner["values"]["validation"],
+            self.owner["freeze"][retained.KEYS],
+            digest(bounded_read(self.f.vault / "owner.json")),
+        }
+        foreign = final.retain(self.archive, b"unrelated packet")
+        with patch.object(final, "pinned", wraps=final.pinned) as read:
+            objects, backup_id, manifest_raw, dump_raw = retained.verified_objects(
+                self.root, self.archive, **self.owner
+            )
+        self.assertNotIn(foreign, [call.args[1] for call in read.call_args_list])
+        self.assertEqual(objects, {pin: final.blob(self.state, pin) for pin in expected})
+        self.assertEqual(backup_id, self.f.pin)
+        self.assertEqual(manifest_raw, bounded_read(self.f.archive / "manifest.json"))
+        self.assertEqual(dump_raw, self.f.shared.archive_bytes)
+        backup = self.archive / "backups" / backup_id
+        read.assert_any_call(backup / "manifest.json", digest(manifest_raw), final.LIMIT)
+        read.assert_any_call(
+            backup / "data.dump", digest(dump_raw), retained.storage_backup.MAX_ARCHIVE
+        )
+        for store in (self.archive, self.state):
+            self.assertFalse((store / "evidence/M18-objects" / digest(dump_raw)).exists())
 
     def test_foreign_attempt_changed_frozen_input_and_edited_numbers_never_commit(self):
         owner = self.owner

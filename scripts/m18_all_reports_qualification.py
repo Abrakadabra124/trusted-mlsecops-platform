@@ -8,17 +8,18 @@ M22 stays inconclusive with zero challenges. Only its routing is simulated in th
 """
 
 import unittest
-from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlsecops import final_evidence as final
 from mlsecops import signing
 from mlsecops.contracts import canonical, decode, digest, read_json, write_json
+from scripts import ci_recovery_campaign_qualification as recovery_fixture
 from scripts import m18_combined_retention as combined
 from scripts import m18_criteria_qualification as criteria
 
-ROOT = Path(__file__).resolve().parents[1]
+# Keep the synthetic backup outside the checkout, including on long Windows paths.
+ROOT = None
 GROUPS = {
     "serving": ("M02", "M03", "M07", "M13", "M14", "M15"),
     "shared": ("M11", "M12"),
@@ -231,7 +232,7 @@ class AllReports(unittest.TestCase):
             name: self.stub(getattr(combined, name), "_verify", result)
             for name, result in (
                 ("canary", {}),
-                ("recovery", ({}, None, None)),
+                ("recovery", recovery_fixture.synthetic_backup(self.archives["recovery"], {})),
                 ("intake", None),
                 ("inventory", {}),
             )

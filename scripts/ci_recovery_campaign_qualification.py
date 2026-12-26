@@ -14,6 +14,20 @@ from scripts import ci_recovery_campaign as joint
 from scripts.ci_producer_cluster_qualification import OWNER, SOURCE
 
 
+def synthetic_backup(archive, objects):
+    """Supply separate on-disk bytes for tests that control the native signature reader."""
+    from mlsecops import signing
+    from mlsecops.contracts import atomic_write, write_json
+
+    raw = b"PGDMP-synthetic-backup"
+    envelope = dict(payload=signing.encode64(canonical(dict(archive=dict(sha256=digest(raw))))))
+    backup_id = digest(canonical(envelope))
+    folder = archive / "backups" / backup_id
+    write_json(folder / "manifest.json", envelope)
+    atomic_write(folder / "data.dump", raw)
+    return objects, backup_id, envelope
+
+
 class Campaign(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -468,7 +482,9 @@ class ArchiveVerification(unittest.TestCase):
         self.assertEqual(final.retain(self.state / reader.STORE, raw), pin)
         self.pins[gate]["report"] = pin
         objects = {pin: raw}
-        self.checks[gate].return_value = objects if gate == "M16" else (objects, None, None)
+        self.checks[gate].return_value = (
+            objects if gate == "M16" else synthetic_backup(self.state / reader.STORE, objects)
+        )
 
     def verify(self, **changes):
         args = dict(owner=self.owner, pins=self.pins, values=self.values, plan=self.plan)

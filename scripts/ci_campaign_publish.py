@@ -77,7 +77,7 @@ def publish_original(
         raise Rejected("campaign_frozen_identity")
     if isolated:
         recovery_inputs = dict(owner=owner, plan=recovery_plan, isolation_pin=isolation_pin)
-        pin = capture_recovery(root, state, **recovery_inputs)
+        pin = capture_recovery(root, state, key=key, **recovery_inputs)
     recovery.stop_owned(state)
     if storage_bootstrap.validate(state) != marker:
         raise Rejected("campaign_producer_storage_changed")

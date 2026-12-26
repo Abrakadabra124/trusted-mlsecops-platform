@@ -165,8 +165,8 @@ def capture(root, state, **owner):
     return replay(root, archive, **owner)
 
 
-def replay(root, archive, **owner):
-    """Only the named archive may supply the mandatory original bytes."""
+def verified_objects(root, archive, **owner) -> dict[str, bytes]:
+    """Return only M16 originals verified against the named archive."""
 
     def read(name, pin):
         return final.blob(archive, pin, storage.LIMIT)
@@ -175,6 +175,11 @@ def replay(root, archive, **owner):
         objects = _verify(root, read, Path(tmp), **owner)
     for pin, raw in objects.items():
         final.need(final.blob(archive, pin) == raw, "canary-original")
+    return objects
+
+
+def replay(root, archive, **owner):
+    verified_objects(root, archive, **owner)
     return {"M16": owner["pins"]["report"]}
 
 

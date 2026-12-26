@@ -6,6 +6,7 @@ from mlsecops.contracts import canonical, decode, digest, read_json, require_fie
 from mlsecops.storage import object_id
 from scripts import ci_campaign_producer as producer
 from scripts import ci_candidate_transfer as bridge
+from scripts import ci_recovery_bundle as bundle
 from scripts import ci_recovery_campaign as campaign
 from scripts import m17_recovery_native as restore
 from scripts import shared_serving_receipt as receipt
@@ -55,14 +56,23 @@ def _stopped(state, pins):
     return stopped
 
 
-def capture_recovery(root, state, *, owner, plan, isolation_pin):
+def capture_recovery(root, state, *, owner, plan, isolation_pin, key):
     """The caller holds the exclusive isolation claim. Never mint another proposal."""
     binding = _binding(owner, plan, isolation_pin)
     final.need(not safe_child(state, RECEIPT).exists(), "producer-recovery-repeat")
+    final.need(
+        not safe_child(state, bundle.FILE).parent.exists(), "producer-recovery-existing-copy"
+    )
     final.need(not safe_child(state, restore.TARGET).exists(), "producer-recovery-existing-target")
     pins = campaign.capture(root, state, owner, {})
     stopped = _stopped(state, pins)
-    return producer.put(state, RECEIPT, dict(**binding, pins=pins, stopped=stopped))
+    values, _ = bridge._fresh(root, state, owner)
+    bundle_pin = bundle.seal(root, state, owner=owner, values=values, pins=pins, key=key)
+    return producer.put(
+        state,
+        RECEIPT,
+        dict(**binding, pins=pins, stopped=stopped, bundle_pin=object_id(bundle_pin)),
+    )
 
 
 def verify_recovery(root, state, *, owner, plan, isolation_pin, receipt_pin, offline_pin):
@@ -70,13 +80,14 @@ def verify_recovery(root, state, *, owner, plan, isolation_pin, receipt_pin, off
     binding = _binding(owner, plan, isolation_pin)
     path = safe_child(state, RECEIPT)
     record = decode(final.pinned(path, receipt_pin))
-    require_fields(record, (*binding, "pins", "stopped"))
+    require_fields(record, (*binding, "pins", "stopped", "bundle_pin"))
     final.subset(record, binding, "producer-recovery-binding")
     pins = record["pins"]
     final.same(record["stopped"]["source"], object_id(offline_pin), "producer-recovery-origin")
     final.same(_stopped(state, pins), record["stopped"], "producer-recovery-before")
     values, _ = bridge._fresh(root, state, owner)
     campaign.verify_archives(root, state, owner=owner, pins=pins, values=values, plan=plan)
+    final.pinned(safe_child(state, bundle.FILE), record["bundle_pin"], bundle.LIMIT)
     final.same(_stopped(state, pins), record["stopped"], "producer-recovery-after")
     final.pinned(path, receipt_pin)
 

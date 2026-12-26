@@ -13,6 +13,7 @@ from scripts import ci_campaign_terminal as terminal
 from scripts import ci_operator_tip as operator
 from scripts import ci_origin_backup as backup
 from scripts import ci_primary_carrier as carrier
+from scripts import ci_recovery_bundle as bundle
 from scripts import ci_terminal_primary as receivers
 from scripts import m18_combined_retention as combined
 from scripts.ci_asset_http import Client as PrivateClient
@@ -29,7 +30,18 @@ def _need(condition):
         raise Rejected("parallel_draft_unconfirmed")
 
 
-def _join(root, views, plan_pin, *, recovery_pins=None):
+def _from_bundle(root, views, plan_pin, *, key, pins, bundle_pin):
+    require_fields(views, receivers.ROLES)
+    trusted_pins = decode(canonical(pins), 4096)
+    left, _ = combined._owners(views["serving"]["owner"], views["shared"]["owner"])
+    values, _ = combined._frozen_values(root, views["serving"]["archive"], left)
+    with bundle.restored(
+        root, owner=left, values=values, pins=trusted_pins, key=key, bundle_pin=bundle_pin
+    ) as private:
+        return _join(root, views, plan_pin, recovery_pins=trusted_pins, private=private)
+
+
+def _join(root, views, plan_pin, *, recovery_pins=None, private=None):
     require_fields(views, receivers.ROLES)
     options = {}
     if recovery_pins is not None:
@@ -44,7 +56,8 @@ def _join(root, views, plan_pin, *, recovery_pins=None):
             require_fields(pins[gate], reader.FIELDS)
             for pin in pins[gate].values():
                 object_id(pin)
-            options[role + "_archive"] = root / ".runtime" / reader.STORE
+            base = root / ".runtime" if private is None else private
+            options[role + "_archive"] = base / reader.STORE
             options[role + "_pins"] = pins[gate]
     run = views["shared"]["owner"]["run_owner"]
     final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
@@ -82,7 +95,9 @@ def _join(root, views, plan_pin, *, recovery_pins=None):
     return result
 
 
-def assemble(root, *, reader_api, source_api, key, tip_folder, config, recovery_pins=None):
+def assemble(
+    root, *, reader_api, source_api, key, tip_folder, config, recovery_pins=None, bundle_pin=None
+):
     """Check independent job IDs, journal witness and the pre-registered plan before joining."""
     cfg = decode(canonical(config), 4096)
     require_fields(cfg, FIELDS)
@@ -131,13 +146,17 @@ def assemble(root, *, reader_api, source_api, key, tip_folder, config, recovery_
     with restore(terminal=observed, **context) as views:
         _need(terminal._public_observation(source_api, run, sha, names) == before)
         final.pinned(plan, plan_pin)
+        if bundle_pin is not None:
+            return _from_bundle(
+                root, views, plan_pin, key=key, pins=recovery_pins, bundle_pin=object_id(bundle_pin)
+            )
         return _join(root, views, plan_pin, recovery_pins=recovery_pins)
 
 
 def main(arguments=None):
     try:
         args = sys.argv[1:] if arguments is None else arguments
-        _need(args in (["assemble"], ["assemble-with-recovery"]))
+        _need(args in (["assemble"], ["assemble-with-recovery"], ["assemble-with-bundle"]))
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
         root = Path(__file__).resolve().parents[1]
@@ -151,7 +170,12 @@ def main(arguments=None):
         private = env.pop("CANDIDATE_STORE_READ")
         _need(public and private and public != private)
         recovery_pins = None
-        if args == ["assemble-with-recovery"]:
+        bundle_pin = (
+            object_id(env.pop("CANDIDATE_RECOVERY_SHA256"))
+            if args == ["assemble-with-bundle"]
+            else None
+        )
+        if args != ["assemble"]:
             recovery_pins = dict(
                 M16=dict(
                     report=object_id(env.pop("M16_REPORT_SHA256")),
@@ -172,6 +196,7 @@ def main(arguments=None):
                 tip_folder=tip_folder,
                 config=record,
                 recovery_pins=recovery_pins,
+                bundle_pin=bundle_pin,
             )
     except (Exception, KeyboardInterrupt):
         print("primary_draft=refused")

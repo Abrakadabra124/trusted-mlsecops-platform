@@ -200,7 +200,9 @@ class IsolationPublishTests(unittest.TestCase):
         receipt = isolation._read(self.state, pin, self.run_owner)
         self.assertEqual(digest(canonical(self.plan)), self.plan_pin)
         inputs = dict(owner=receipt["owner"], plan=self.plan, isolation_pin=pin)
-        self.capture_recovery.assert_called_once_with(self.root, self.state, **inputs)
+        self.capture_recovery.assert_called_once_with(
+            self.root, self.state, key=packets.KEY, **inputs
+        )
         return inputs
 
     def assert_verification(self, pin, *, count):

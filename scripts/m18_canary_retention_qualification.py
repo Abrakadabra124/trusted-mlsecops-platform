@@ -147,9 +147,68 @@ class OriginalCanary(unittest.TestCase):
                 try:
                     with self.assertRaises(Rejected):
                         self.replay()
+                    with self.assertRaisesRegex(final.Missing, "^material-missing$"):
+                        archive.verified_objects(self.root, self.folder, **self.owner)
                     self.assertFalse(path.exists())
                 finally:
                     path.write_bytes(raw)
+
+    def test_verified_objects_reject_replaced_originals(self):
+        for name in ("traffic_rows", "method_materials"):
+            with self.subTest(name=name):
+                pin = self.report["artifact_hashes"][name]
+                path = self.folder / "evidence/M18-objects" / pin
+                raw = path.read_bytes()
+                try:
+                    path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+                    with self.assertRaisesRegex(final.Invalid, "^digest-mismatch$"):
+                        archive.verified_objects(self.root, self.folder, **self.owner)
+                finally:
+                    path.write_bytes(raw)
+
+    def test_verified_objects_reject_changed_bytes_on_final_read(self):
+        target = self.report["artifact_hashes"]["candidate_journal"]
+        blob = final.blob
+        seen = False
+
+        def read(folder, pin, *args):
+            nonlocal seen
+            raw = blob(folder, pin, *args)
+            if pin == target:
+                if seen:
+                    return raw + b" "
+                seen = True
+            return raw
+
+        with (
+            patch.object(final, "blob", side_effect=read),
+            self.assertRaisesRegex(final.Invalid, "^canary-original$"),
+        ):
+            archive.verified_objects(self.root, self.folder, **self.owner)
+
+    def test_verified_objects_ignore_unrelated_files(self):
+        with TemporaryDirectory() as temporary:
+            isolated = Path(temporary) / "originals"
+            shutil.copytree(self.folder, isolated)
+            extra = archive.storage.put(isolated, b"unreferenced object")
+            nested = archive.storage.put(isolated / "other", b"unrelated archive")
+            objects = archive.verified_objects(self.root, isolated, **self.owner)
+            self.assertNotIn(extra, objects)
+            self.assertNotIn(nested, objects)
+
+    def test_verified_objects_match_exact_original_bytes(self):
+        expected = {
+            self.env["M16_REPORT_SHA256"],
+            self.env["M16_DEMO_SHA256"],
+            *self.report["artifact_hashes"].values(),
+        }
+        objects = archive.verified_objects(self.root, self.folder, **self.owner)
+        self.assertIsInstance(objects, dict)
+        self.assertEqual(objects.keys(), expected)
+        for pin, raw in objects.items():
+            self.assertIsInstance(raw, bytes)
+            self.assertEqual(digest(raw), pin)
+            self.assertEqual(raw, final.blob(self.state, pin))
 
     def test_wrong_campaign_source_and_untrusted_workflow_pins(self):
         for group, key, value in (

@@ -164,6 +164,20 @@ class ParallelRead(unittest.TestCase):
         self.assertEqual(join.call_args.kwargs["recovery_pins"], pins)
         self.assertFalse(self.output.exists())
 
+    def test_local_bundle_after_two_verified_receiver_views(self):
+        with (
+            patch.object(self.draft, "_from_bundle", side_effect=Rejected("local-refused")) as read,
+            patch.object(self.draft, "_join") as join,
+            self.assertRaisesRegex(Rejected, "local-refused"),
+        ):
+            self.draft.assemble(
+                self.root, recovery_pins={}, bundle_pin=digest(b"copy"), **self.opts
+            )
+        self.assertEqual(self.fx.replayed, ["shared", "serving"])
+        read.assert_called_once()
+        self.assertEqual(read.call_args.kwargs["key"], campaign.KEY)
+        join.assert_not_called()
+
     def test_command_has_no_writer_or_public_receipt(self):
         env = dict(
             CANDIDATE_STORE_READ="reader",
@@ -228,6 +242,24 @@ class ParallelRead(unittest.TestCase):
                     ),
                 ),
             )
+            reference = digest(b"private-local")
+            original = operation.call_args.kwargs["recovery_pins"]
+            operation.reset_mock()
+            self.assertEqual(command(pins, ["assemble-with-bundle"]), (1, "primary_draft=refused"))
+            sealed = pins | dict(CANDIDATE_RECOVERY_SHA256=reference)
+            for name in pins:
+                self.assertEqual(
+                    command(
+                        {k: v for k, v in sealed.items() if k != name}, ["assemble-with-bundle"]
+                    ),
+                    (1, "primary_draft=refused"),
+                )
+            operation.assert_not_called()
+            self.assertEqual(
+                command(sealed, ["assemble-with-bundle"]), (0, "primary_draft=inconclusive")
+            )
+            self.assertEqual(operation.call_args.kwargs["bundle_pin"], reference)
+            self.assertEqual(operation.call_args.kwargs["recovery_pins"], original)
             operation.side_effect = RuntimeError("private diagnostic")
             self.assertEqual(command({}, ["assemble"]), (1, "primary_draft=refused"))
 
@@ -367,6 +399,70 @@ class RecoveryJoin(unittest.TestCase):
             with self.subTest(gates=tuple(pins)), self.assertRaises(Rejected):
                 self.join(pins)
         self.assertFalse(self.fx.output.exists())
+
+    def test_local_copy_reopens_ten_after_both_originals_are_gone(self):
+        import shutil
+
+        from scripts.ci_producer_cluster_qualification import OWNER
+
+        fx = self.fx
+        bundle = self.draft.bundle
+        for view in self.views.values():
+            view["owner"]["run_owner"] = OWNER.copy()
+        owner = self.views["serving"]["owner"]
+        for gate, role in (("M16", "canary"), ("M17", "recovery")):
+            pin = fx.pins[gate]
+            folder = fx.state / bundle.READERS[gate].STORE
+            contents = {pin: self.draft.final.blob(folder, pin)}
+            reader = fx.readers[role]
+            if gate == "M16":
+                reader.return_value = contents
+            else:
+                reader.return_value = (contents, *reader.return_value[1:])
+        copy_pin = bundle.seal(
+            fx.root, fx.state, key=campaign.KEY, owner=owner, pins=self.pins, values=fx.values
+        )
+        for reader in bundle.READERS.values():
+            shutil.rmtree(fx.state / reader.STORE)
+
+        def assemble():
+            return self.draft._from_bundle(
+                fx.root,
+                self.views,
+                fx.args["plan_pin"],
+                key=campaign.KEY,
+                pins=self.pins,
+                bundle_pin=copy_pin,
+            )
+
+        result = assemble()
+        self.assertEqual(assemble(), result)
+        joined, receipt = fx.read_draft(result)
+        self.assertEqual(len(joined["reports"]), 10)
+        self.assertFalse(result["release_ready"])
+        self.assertEqual(receipt["recovery_reports"], self.pins["M17"])
+        self.assertFalse(list(fx.state.glob(".originals-*")))
+        (fx.state / bundle.FILE).unlink()
+        with self.assertRaises(Rejected):
+            assemble()
+
+    def test_local_copy_is_exclusive_and_refusal_precedes_pair_creation(self):
+        fx = self.fx
+        with patch.object(
+            self.draft.bundle, "restored", side_effect=Rejected("untrusted-local")
+        ) as reopened:
+            with self.assertRaisesRegex(Rejected, "untrusted-local"):
+                self.draft._from_bundle(
+                    fx.root,
+                    self.views,
+                    fx.args["plan_pin"],
+                    key=campaign.KEY,
+                    pins=self.pins,
+                    bundle_pin=digest(b"copy"),
+                )
+        self.assertEqual(reopened.call_args.kwargs["pins"], self.pins)
+        self.assertFalse(fx.output.exists())
+        self.assertFalse((fx.state / self.draft.STORE).exists())
 
     def test_foreign_recovery_and_substitution_of_a_previous_eight_are_rejected(self):
         fx = self.fx

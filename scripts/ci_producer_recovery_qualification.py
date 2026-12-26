@@ -101,6 +101,14 @@ class RecoveryHandoff(unittest.TestCase):
             self.assertEqual([reader.call_count for reader in fx.replays.values()], [2, 2])
 
 
+def synthetic_copy(root, state, **kwargs):
+    raw = b"synthetic-local-packet"
+    path = state / job.bundle.FILE
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    return digest(raw)
+
+
 class StoppedPair(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -141,6 +149,8 @@ class StoppedPair(unittest.TestCase):
             return self.pins
 
         self.probe.side_effect = measured
+        self.pack = self.mock(job.bundle, "seal")
+        self.pack.side_effect = synthetic_copy
         self.read = self.mock(job.campaign, "verify_archives", {"M16": 8, "M17": 10})
         self.mock(job.storage_bootstrap, "validate").side_effect = self.ids.__getitem__
         self.mock(job.receipt, "offline_pin").side_effect = self.observed.__getitem__
@@ -154,7 +164,35 @@ class StoppedPair(unittest.TestCase):
         return digest(file.read_bytes())
 
     def capture(self):
-        return job.capture_recovery(self.root, self.state, **self.binding)
+        return job.capture_recovery(self.root, self.state, key=bytes(range(32)), **self.binding)
+
+    def test_missing_or_corrupt_private_copy_refuses_even_with_intact_receipt(self):
+        pin = self.capture()
+        copy = self.state / job.bundle.FILE
+        self.assertEqual(
+            job.read_json(self.state / job.RECEIPT)["bundle_pin"], digest(copy.read_bytes())
+        )
+        self.pack.assert_called_once_with(
+            self.root,
+            self.state,
+            key=bytes(range(32)),
+            owner=self.binding["owner"],
+            values=self.source,
+            pins=self.pins,
+        )
+        copy.write_bytes(b"changed")
+        with self.assertRaises(Rejected):
+            self.verify(pin)
+        copy.unlink()
+        with self.assertRaises(Rejected):
+            self.verify(pin)
+        self.pack.assert_called_once()
+
+    def test_record_never_issued_on_local_copy_failure(self):
+        self.pack.side_effect = Rejected("local-refused")
+        with self.assertRaisesRegex(Rejected, "local-refused"):
+            self.capture()
+        self.assertFalse((self.state / job.RECEIPT).exists())
 
     def verify(self, pin, **overrides):
         return job.verify_recovery(
