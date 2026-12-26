@@ -101,9 +101,9 @@ def _stage_reports(writer, options, draft, approved, values, keys):
     final.links(reports, draft["freeze"], lambda ref: final.blob(writer.state, ref, LIMIT), keys)
 
 
-def _stage(root, state, writer, pins):
+def _stage(root, state, writer, pins, *, primary_options=None):
     approved = owner._plan(root, state, pins["plan_pin"])
-    options = inputs.read(state, **pins)
+    options = inputs.read(state, **pins) if primary_options is None else primary_options
     store = safe_child(state, combined.DRAFTS)
     draft_pin = owner._pin("M18_DRAFT_SHA256")
     draft = index._draft(store, draft_pin, pins["plan_pin"])
@@ -120,25 +120,41 @@ def _stage(root, state, writer, pins):
     values, keys = freeze.stage(root, writer.state, options=options, draft=draft, put=writer.put)
     final.same(values["proposal_reference"], draft["proposal_reference"], "restore-proposal")
     _stage_reports(writer, options, draft, approved, values, keys)
-    inputs.read(state, **pins)
+    if primary_options is None:
+        inputs.read(state, **pins)
     final.pinned(safe_child(state, plan.OUTPUT), pins["plan_pin"])
     final.clean(root, draft["source_revision"], draft["source_fingerprint"])
     return draft_pin
 
 
-def checked_state(root, mode):
+def checked_state(root, mode, *, primary=False):
     final.need(mode in ("restore", "verify"), "restore-mode")
     pins = dict(plan_pin=owner._pin("M18_PLAN_SHA256"), join_pin=owner._pin("M18_JOIN_SHA256"))
     state = combined.serving.plain(safe_child(root, ".runtime"))
     with TemporaryDirectory(dir=state, prefix="m18-") as folder:
         writer = Writer(Path(folder))
-        pin = _stage(root, state, writer, pins)
+        if primary:
+            import scripts.m18_primary_archives as primary_archives
+
+            # Enter before _plan inspects Git. Keep the temporary originals alive through
+            # replay, then require the provider's final recheck before touching the target.
+            with primary_archives.opened(root, **pins) as options:
+                final.subset(
+                    options,
+                    dict(plan_pin=pins["plan_pin"], producer_join_pin=pins["join_pin"]),
+                    "restore-primary-pins",
+                )
+                pin = _stage(root, state, writer, pins, primary_options=options)
+            source = dict(schema_version=2, origin="primary")
+        else:
+            pin = _stage(root, state, writer, pins)
+            source = dict(schema_version=1)
         target = combined.serving.location(root, state / "m18-restored" / pin)
         receipt = files._path(target, RECEIPT)
         raw = (
             canonical(
                 dict(
-                    schema_version=1,
+                    **source,
                     **pins,
                     draft_pin=pin,
                     files_sha256=digest(canonical(writer.manifest)),
@@ -171,12 +187,13 @@ def cli(args, *, root=owner.criteria.ROOT):
         production_authorized=False,
     )
     try:
-        final.need(len(args) == 1, "restore-args")
-        checked_state(root, args[0])
+        final.need(len(args) == 1 or (len(args) == 2 and args[1] == "primary"), "restore-args")
+        checked_state(root, args[0], primary=len(args) == 2)
     except (FileNotFoundError, final.Missing):
         result.update(reason="missing-input")
         code = 2
     except (
+        ImportError,
         OSError,
         ValueError,
         TypeError,

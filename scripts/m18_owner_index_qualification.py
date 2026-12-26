@@ -73,6 +73,61 @@ class OwnerBoundary(unittest.TestCase):
         self.call("preview", expect=1)
         self.assertFalse(self.path.exists())
 
+    def test_ambiguous_source_cannot_open_either_tree(self):
+        with (
+            patch("scripts.m18_owner_restore.checked_state") as verify,
+            patch.object(tool, "compose") as compose,
+        ):
+            for restored, primary in ((True, True), (0, False), (False, "false")):
+                with self.assertRaisesRegex(final.Invalid, "index-source"):
+                    tool.check(self.root, "preview", restored=restored, primary=primary)
+            verify.assert_not_called()
+            compose.assert_not_called()
+
+    def test_primary_refusal_never_composes_from_default_or_restored_inputs(self):
+        self.env["M18_INDEX_SHA256"] = digest(b"index")
+        with (
+            patch(
+                "scripts.m18_owner_restore.checked_state", side_effect=final.Missing("PRIVATE")
+            ) as verify,
+            patch.object(tool, "compose") as compose,
+        ):
+            for mode in ("preview", "install", "verify"):
+                self.call(mode, "primary", "restored", expect=1)
+                self.call(mode, "restored", "primary", expect=1)
+                verify.assert_not_called()
+                self.call(mode, "primary", expect=2)
+                verify.assert_called_once_with(self.root, "verify", primary=True)
+                verify.reset_mock()
+            verify.side_effect = None
+            verify.return_value = None
+            self.call("install", "primary", expect=1)
+            compose.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_primary_cli_uses_verified_tree_and_separate_index_pin(self):
+        tree = self.state / "m18-restored" / digest(b"draft")
+        raw = b"{}\n"
+        pin = digest(raw)
+        with (
+            patch("scripts.m18_owner_restore.checked_state", return_value=tree) as verify,
+            patch.object(tool, "compose", return_value=raw) as compose,
+        ):
+            self.call("install", "primary", expect=2)
+            verify.assert_not_called()
+            for mode in ("preview", "install", "verify"):
+                row = self.call(mode, "primary", expect=0)
+                self.assertEqual(row["index_sha256"], pin)
+                verify.assert_called_once_with(self.root, "verify", primary=True)
+                compose.assert_called_once_with(self.root, state=tree)
+                verify.reset_mock()
+                compose.reset_mock()
+                if mode == "preview":
+                    self.assertFalse(tree.exists())
+                    self.env["M18_INDEX_SHA256"] = pin
+        self.assertEqual((tree / final.INDEX).read_bytes(), raw)
+        self.assertFalse(self.path.exists())
+
     def test_install_requires_external_approval_and_never_overwrites(self):
         raw = canonical({"PRIVATE": True}) + b"\n"
         pin = digest(raw)

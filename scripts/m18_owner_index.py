@@ -62,14 +62,20 @@ def compose(root, *, state=None):
     return raw
 
 
-def check(root, mode, *, restored=False):
+def check(root, mode, *, restored=False, primary=False):
     final.need(mode in ("preview", "install", "verify"), "index-mode")
+    final.need(
+        type(restored) is bool and type(primary) is bool and not (restored and primary),
+        "index-source",
+    )
     approved = None if mode == "preview" else _pin("M18_INDEX_SHA256")
     state = None
-    if restored:
+    if restored or primary:
         from scripts.m18_owner_restore import checked_state
 
-        state = checked_state(root, "verify")
+        state = checked_state(root, "verify", primary=primary)
+        # A missing tree must never select compose's default .runtime.
+        final.need(state, "index-restored-state")
     raw = compose(root, state=state)
     pin = digest(raw)
     if approved is not None:
@@ -86,11 +92,15 @@ def check(root, mode, *, restored=False):
 def cli(args, *, root=criteria.ROOT):
     result = dict(scope="M18-index-only", release_ready=False, production_authorized=False)
     try:
-        final.need(len(args) == 1 or (len(args) == 2 and args[1] == "restored"), "index-args")
-        pin = check(root, args[0], restored=len(args) == 2)
+        final.need(
+            len(args) == 1 or (len(args) == 2 and args[1] in ("restored", "primary")), "index-args"
+        )
+        source = args[1] if len(args) == 2 else None
+        pin = check(root, args[0], restored=source == "restored", primary=source == "primary")
     except (FileNotFoundError, final.Missing):
         result.update(status="inconclusive", reason="missing-input")
     except (
+        ImportError,
         OSError,
         ValueError,
         TypeError,

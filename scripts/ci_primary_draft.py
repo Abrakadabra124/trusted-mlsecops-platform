@@ -82,16 +82,13 @@ def _statistics_group(state, plan, security_record, receipt_pin):
     )
 
 
-def _security_group(root, views, plan_pin, receipt_pin, statistical_pin=None):
+def _security_group(root, frozen, stopped, plan_pin, receipt_pin, statistical_pin=None):
     """Authenticate the externally pinned proof before claiming either receiver archive."""
     state = safe_child(root, ".runtime")
     path = safe_child(state, security.ARCHIVE_RECEIPT)
     raw = final.pinned(path, object_id(receipt_pin))
     record = decode(raw)
     _need(raw == canonical(record) + b"\n")
-    frozen = views["serving"]["owner"]
-    stopped = object_id(views["serving"]["producer_offline_pin"])
-    _need(stopped == views["shared"]["producer_offline_pin"])
     plan = decode(final.pinned(safe_child(state, "evidence/M18-plan.json"), plan_pin))
     criteria = {
         k: plan[k]
@@ -172,6 +169,60 @@ def _recovery_pins(recovery_pins):
     return pins
 
 
+def _producer_options(
+    root,
+    serving,
+    plan_pin,
+    *,
+    stopped,
+    security_pin,
+    statistical_pin,
+    isolation_pin,
+    decision_pin,
+    inventory_pin,
+):
+    """Read the original producer receipts in both the online join and offline replay."""
+    group, criteria_sha256 = _security_group(
+        root, serving, stopped, plan_pin, security_pin, statistical_pin
+    )
+    options = dict(group, producer_security_pin=security_pin)
+    if isolation_pin is not None:
+        owner = {k: serving[k] for k in combined.COMMON}
+        options.update(
+            controller.inputs(
+                root,
+                owner=owner,
+                upstream={g: serving["report_pins"][g] for g in controller.producer.upstream.GATES},
+                isolation_pin=isolation_pin,
+            )
+        )
+        if decision_pin is not None:
+            options.update(
+                decisions.inputs(
+                    root, owner=owner, isolation_pin=isolation_pin, decision_pin=decision_pin
+                )
+            )
+        if inventory_pin is not None:
+            group = inventory.inputs(
+                root,
+                owner=owner,
+                isolation_pin=isolation_pin,
+                inventory_pin=inventory_pin,
+                offline_pin=stopped,
+                criteria_sha256=criteria_sha256,
+            )
+            require_fields(group, ("inventory_archive", "inventory_pins", "producer_inventory_pin"))
+            require_fields(group["inventory_pins"], combined.inventory.FIELDS)
+            _need(group["producer_inventory_pin"] == inventory_pin)
+            final.same(
+                group["inventory_pins"]["workspace"],
+                options["security_pins"]["workspace"],
+                "parallel-inventory-workspace",
+            )
+            options.update(group)
+    return options
+
+
 def _join(
     root,
     views,
@@ -208,46 +259,21 @@ def _join(
     final.same(run, views["serving"]["owner"]["run_owner"], "parallel-draft-owner")
     if security_pin is not None:
         _need(recovery_pins is not None and private is not None)
-        group, criteria_sha256 = _security_group(
-            root, views, plan_pin, security_pin, statistical_pin
-        )
-        options.update(group)
-        options["producer_security_pin"] = security_pin
-    if isolation_pin is not None:
-        serving = views["serving"]["owner"]
-        owner = {k: serving[k] for k in combined.COMMON}
+        stopped = object_id(views["serving"]["producer_offline_pin"])
+        _need(stopped == views["shared"]["producer_offline_pin"])
         options.update(
-            controller.inputs(
+            _producer_options(
                 root,
-                owner=owner,
-                upstream={g: serving["report_pins"][g] for g in controller.producer.upstream.GATES},
+                views["serving"]["owner"],
+                plan_pin,
+                stopped=stopped,
+                security_pin=security_pin,
+                statistical_pin=statistical_pin,
                 isolation_pin=isolation_pin,
+                decision_pin=decision_pin,
+                inventory_pin=inventory_pin,
             )
         )
-        if decision_pin is not None:
-            options.update(
-                decisions.inputs(
-                    root, owner=owner, isolation_pin=isolation_pin, decision_pin=decision_pin
-                )
-            )
-        if inventory_pin is not None:
-            group = inventory.inputs(
-                root,
-                owner=owner,
-                isolation_pin=isolation_pin,
-                inventory_pin=inventory_pin,
-                offline_pin=views["serving"]["producer_offline_pin"],
-                criteria_sha256=criteria_sha256,
-            )
-            require_fields(group, ("inventory_archive", "inventory_pins", "producer_inventory_pin"))
-            require_fields(group["inventory_pins"], combined.inventory.FIELDS)
-            _need(group["producer_inventory_pin"] == inventory_pin)
-            final.same(
-                group["inventory_pins"]["workspace"],
-                options["security_pins"]["workspace"],
-                "parallel-inventory-workspace",
-            )
-            options.update(group)
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
     # Claim the attempt once. Even an interrupted first import must never be
@@ -311,6 +337,15 @@ def _join(
     return result
 
 
+def _witness_binding(root, originals):
+    path = safe_child(root / ".runtime", security.ARCHIVE_RECEIPT)
+    record = decode(final.pinned(path, originals["security_pin"]))
+    context = {
+        k: originals[k] for k in ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
+    }
+    final.subset(record, context, "witness-producer-binding")
+
+
 def _from_witness(root, views, plan_pin, *, key, originals, join_pin=None):
     # The ordinary bundle reader checks the signed receiver pair. Its security reader
     # then reopens these exact bytes against the owner, pre-registered plan and stop.
@@ -319,12 +354,7 @@ def _from_witness(root, views, plan_pin, *, key, originals, join_pin=None):
     if join_pin is not None:
         _need(originals["schema_version"] == 3)
         extra["join_pin"] = object_id(join_pin)
-    path = safe_child(root / ".runtime", security.ARCHIVE_RECEIPT)
-    record = decode(final.pinned(path, originals["security_pin"]))
-    context = {
-        k: originals[k] for k in ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
-    }
-    final.subset(record, context, "witness-producer-binding")
+    _witness_binding(root, originals)
     return _from_bundle(
         root,
         views,

@@ -5,7 +5,7 @@ import os
 import runpy
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -1138,9 +1138,93 @@ class RecoveryJoin(unittest.TestCase):
         self.assertEqual(review.call_args.kwargs["pin"], request["review_pin"])
         full, receipt = fx.read_draft(result)
         self.assertEqual(set(full["reports"]), set(draft.final.CHILDREN))
+        self.assertEqual(len(full["reports"]), 22)
         self.assertEqual(full["reports"]["M22"], request["review_pin"])
         self.assertFalse(receipt["release_ready"])
         self.assertEqual(receipt["status"], "inconclusive")
+        self.assertFalse(list(fx.state.glob(".originals-*")))
+        self.assertFalse(list(fx.state.rglob("data.dump")))
+        expected = dict(
+            options,
+            review_archive=archive.resolve(),
+            review_pin=request["review_pin"],
+            producer_join_pin=pin,
+        )
+        with self.subTest(consumer="primary"):
+            self.reopen_primary(v3, pin, result, expected)
+            self.assertEqual(fx.read_draft(result), (full, receipt))
+
+    def reopen_primary(self, originals, join_pin, result, options):
+        """Reopen the existing pair and encrypted backup without the receiver views."""
+        fx, draft = self.fx, self.draft
+        pins = dict(plan_pin=fx.args["plan_pin"], join_pin=join_pin)
+        draft_pin = result["index_sha256"]
+        store = fx.state / "m18-join-inputs"
+        bundle = fx.state / draft.bundle.FILE
+
+        @contextmanager
+        def witnessed(root, *, plan_pin, owner):
+            self.assertEqual(root.resolve(), fx.root.resolve())
+            self.assertEqual(plan_pin, pins["plan_pin"])
+            self.assertEqual(owner, options["serving_owner"])
+            yield campaign.KEY, draft.ci_tip_witness.validate_originals(originals)
+
+        def reread(args):
+            return draft.combined.assemble_draft(fx.root, **args, expected_draft_pin=draft_pin)
+
+        with (
+            patch("scripts.m18_primary_witness.opened", side_effect=witnessed) as witness,
+            patch.object(draft.combined.review, "replay", return_value=fx.group("review")),
+        ):
+            from scripts import m18_primary_archives as primary
+
+            # A complete role under the legacy join path cannot replace a lost primary.
+            for source, alternate in (
+                (options["shared_archive"], store / "shared"),
+                (options["serving_archive"], store / "serving"),
+                (options["inventory_archive"], store / "inventory"),
+                (bundle, store / bundle.name),
+                (fx.output / "receipts" / f"{draft_pin}.json", store / "receipt.json"),
+            ):
+                with self.subTest(missing=source.name):
+                    source.rename(alternate)
+                    try:
+                        with self.assertRaises(Rejected), primary.opened(fx.root, **pins) as args:
+                            reread(args)
+                        self.assertFalse(source.exists())
+                        self.assertFalse(list(fx.state.glob(".originals-*")))
+                        self.assertFalse(list(fx.state.rglob("data.dump")))
+                    finally:
+                        alternate.rename(source)
+
+            wrong = dict(pins, join_pin=digest(b"other join"))
+            with self.assertRaises(Rejected), primary.opened(fx.root, **wrong):
+                self.fail("unverified join")
+
+            # The two private paths expire at each exit. All other paths and pins must
+            # match the original assembly, including every producer receipt and the join.
+            for _ in range(2):
+                witness.reset_mock()
+                with primary.opened(fx.root, **pins) as args:
+                    private = args["recovery_archive"].parent
+                    self.assertEqual(private.parent, fx.state.resolve())
+                    self.assertTrue(private.name.startswith(".originals-"))
+                    self.assertEqual(
+                        args,
+                        dict(
+                            options,
+                            canary_archive=private / draft.combined.canary.STORE,
+                            recovery_archive=private / draft.combined.recovery.STORE,
+                        ),
+                    )
+                    backup = fx.readers["recovery"].return_value[1]
+                    dump = args["recovery_archive"] / "backups" / backup / "data.dump"
+                    self.assertTrue(dump.is_file())
+                    self.assertEqual(reread(args), result)
+                witness.assert_called_once()
+                self.assertFalse(private.exists())
+                self.assertFalse(list(fx.state.rglob("data.dump")))
+                self.assertEqual(digest(bundle.read_bytes()), originals["bundle_pin"])
 
     def inventory_witness(self, owner, retained, read_record, decision_pin, v2, reports):
         fx, draft = self.fx, self.draft
@@ -1208,7 +1292,7 @@ class RecoveryJoin(unittest.TestCase):
             read_record(**v3)
         self.assertEqual(combine.call_count, 1)
         self.assertEqual(combine.call_args.kwargs["producer_inventory_pin"], v3["inventory_pin"])
-        self.review_join(read_record, v3, result, combine.call_args.kwargs)
+        self.review_join(read_record, retained | v3, result, combine.call_args.kwargs)
 
         path = fx.state / inventory.RECEIPT
         original = path.read_bytes()
