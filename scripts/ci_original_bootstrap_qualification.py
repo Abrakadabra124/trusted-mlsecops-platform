@@ -5,21 +5,26 @@ import os
 import runpy
 import sys
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from mlsecops import signing, storage_pki
 from mlsecops.contracts import Rejected, atomic_write, canonical, digest, read_json, write_json
 from scripts import ci_campaign_publish as publisher
+from scripts import ci_decision_campaign as decisions
 from scripts import ci_intake_campaign as intake
 from scripts import ci_isolation_campaign as isolation
 from scripts import ci_original_bootstrap as adapter
+from scripts import ci_original_repeat as original_repeat
+from scripts import ci_repeat_campaign as repeat
 from scripts import ci_security_campaign as security
 from scripts import ci_security_clusters as clusters
 from scripts import ci_statistical_campaign as statistical
+from scripts import ci_tracking_cleanup as tracking
+from scripts import tracking_spike
 from scripts.ci_campaign_guard_qualification import SourceRun
 
 
@@ -27,8 +32,22 @@ class BootstrapFixture(unittest.TestCase):
     controller_output = os.devnull
 
     def setUp(self):
-        for target in ("subprocess.Popen", "socket.socket"):
-            self.enterContext(patch(target, side_effect=AssertionError("offline only")))
+        self.enterContext(patch("subprocess.Popen", side_effect=AssertionError("offline only")))
+        self.socket = self.enterContext(patch("socket.socket"))
+        self.bind = self.socket.return_value.__enter__.return_value.bind
+        self.bind.side_effect = lambda address: self.event("tracking-bind")
+        self.build = self.replace(tracking_spike, "build", self.tracking_step("tracking-build"))
+        self.track = self.replace(tracking, "start", self.tracking_step("tracking-start"))
+        self.untrack = self.replace(tracking, "cleanup", self.tracking_step("tracking-clean"))
+        self.verify = self.replace(tracking, "verify_stopped", self.tracking_step("tracking-off"))
+        self.m06 = self.enterContext(patch.object(repeat, "measure"))
+        self.repeat = self.enterContext(
+            patch.object(original_repeat, "measure", wraps=original_repeat.measure)
+        )
+        self.retain = self.enterContext(patch.object(repeat, "capture"))
+        self.m10 = self.enterContext(patch.object(decisions.promotion, "capture"))
+        self.real_capture = decisions.capture
+        self.capture = self.enterContext(patch.object(decisions, "capture"))
         self.tmp = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.root = self.tmp / "repo"
         self.root.mkdir()
@@ -102,9 +121,18 @@ class BootstrapFixture(unittest.TestCase):
     def replace(self, module, name, operation):
         return self.enterContext(patch.object(module, name, side_effect=operation))
 
+    def tracking_step(self, name):
+        def passed(*args):
+            self.event(name)
+            return dict(status="pass", release_ready=False)
+
+        return passed
+
     def event(self, name):
         self.assertNotIn("PRIVATE_TEST_SECRET", os.environ)
         self.assertNotIn("CANDIDATE_PUBLIC_TOKEN", os.environ)
+        self.assertNotIn("CANDIDATE_DECISION_PIN", os.environ)
+        self.assertNotIn("M06_ORIGINAL_REPORT", os.environ)
         target = self.controller_output if name in ("M21-start", "M07") else os.devnull
         self.assertEqual(os.environ["GITHUB_OUTPUT"], target)
         self.events.append(name)
@@ -249,6 +277,10 @@ class OriginalBootstrapTests(BootstrapFixture):
         self.sql.assert_called_once_with(self.state)
         self.assertEqual(read_json(self.state / "storage.json"), self.marker)
         self.assertFalse((self.state / adapter.producer.CLAIM).exists())
+        self.repeat.assert_not_called()
+        self.build.assert_not_called()
+        self.socket.assert_not_called()
+        self.capture.assert_not_called()
         self.statistical.assert_not_called()
         self.security.assert_not_called()
         self.generations.assert_not_called()
@@ -504,9 +536,15 @@ class IsolatedBootstrapTests(BootstrapFixture):
             SECURITY_PIN="a" * 64,
             STATISTICAL_PIN="9" * 64,
             M23_ORIGINAL_RECEIPT="b" * 64,
+            CANDIDATE_DECISION_PIN="8" * 64,
+            M06_ORIGINAL_REPORT="7" * 64,
         )
         self.before = self.env.copy()
         self.evaluate = self.enterContext(patch.object(intake, "evaluate", wraps=intake.evaluate))
+        self.m06.side_effect = self.m06_report
+        self.capture.side_effect = self.capture_decisions
+        self.retain.side_effect = self.retain_m06
+        self.m10.side_effect = self.m10_report
         self.statistical.side_effect = self.statistical_start
         self.isolate = self.enterContext(patch.object(isolation, "start", wraps=isolation.start))
         self.resume = self.enterContext(patch.object(isolation, "resume", wraps=isolation.resume))
@@ -536,8 +574,50 @@ class IsolatedBootstrapTests(BootstrapFixture):
         )
         self.replace(isolation.lab, "capture", lambda *args, **kw: kw["pins"])
 
+    def m06_report(self, root, *, intake_pin):
+        self.event("M06")
+        self.assertEqual((root, intake_pin), (self.root, self.pin(intake.RECEIPT)))
+        self.statistical.assert_not_called()
+        self.issue.assert_not_called()
+        adapter.producer.require_unproposed(self.state)
+        return adapter.producer.put(self.state, repeat.REPORT, dict(gate="M06", status="pass"))
+
+    def capture_decisions(self, root, *, isolation_pin, repeat_pin):
+        self.assertEqual(self.events[-2:], ["generations", "cluster-clean"])
+        self.assertEqual(self.run.requests, [("GET", p) for p in self.run.rows] * 2)
+        self.connection.__exit__.assert_called_once_with(None, None, None)
+        self.resume.assert_called_once_with(
+            self.root,
+            self.state,
+            pin=isolation_pin,
+            run_owner=self.run.owner,
+            source=self.run.source,
+        )
+        self.assertEqual(isolation_pin, self.pin(isolation.RECEIPT))
+        self.assertEqual(repeat_pin, self.pin(repeat.REPORT))
+        self.event("decisions")
+        self.stop.assert_not_called()
+        return self.real_capture(root, isolation_pin=isolation_pin, repeat_pin=repeat_pin)
+
+    def retain_m06(self, root, *, pin, owner):
+        self.event("M06-retain")
+        self.assertEqual((root, pin), (self.root, self.pin(repeat.REPORT)))
+        self.assertEqual(owner["run_owner"], self.run.owner)
+        return pin
+
+    def m10_report(self, root, *, owner):
+        self.event("M10")
+        self.assertEqual(root, self.root)
+        self.retain.assert_called_once_with(root, pin=self.pin(repeat.REPORT), owner=owner)
+        self.stop.assert_not_called()
+        return adapter.producer.put(
+            self.state, decisions.promotion.REPORT, dict(gate="M10", status="pass")
+        )
+
     def statistical_start(self, root, *, intake_pin):
         self.event("M08_M09")
+        self.bind.assert_called_once_with(("127.0.0.1", 15445))
+        self.socket.return_value.__exit__.assert_called_once()
         self.assertNotIn("STATISTICAL_PIN", os.environ)
         self.assertEqual((root, intake_pin), (self.root, self.pin(intake.RECEIPT)))
         self.isolate.assert_not_called()
@@ -712,7 +792,12 @@ class IsolatedBootstrapTests(BootstrapFixture):
             prepare.assert_not_called()
 
     def test_cli_never_prints_partial_bindings_for_missing_bad_or_reused_pins(self):
-        pins = dict(isolation_pin="a" * 64, security_pin="b" * 64, statistical_pin="c" * 64)
+        pins = dict(
+            isolation_pin="a" * 64,
+            security_pin="b" * 64,
+            statistical_pin="c" * 64,
+            decision_pin="d" * 64,
+        )
         invalid = (None, b"a" * 64, "A" * 64, "g" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n")
         refused = (1, "original_bootstrap=refused\n")
         with patch.object(adapter, "prepare") as prepare:
@@ -771,9 +856,112 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.evaluate.side_effect = ["A" * 64]
         with self.assertRaises(Rejected):
             self.prepare(with_isolation=True)
+        self.repeat.assert_not_called()
+        self.build.assert_not_called()
         self.statistical.assert_not_called()
         self.isolate.assert_not_called()
         self.offline.assert_called_once_with(self.state)
+
+    def assert_repeat_abort(self, error, *, cluster=False, sql=False):
+        self.repeat.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
+        self.statistical.assert_not_called()
+        self.isolate.assert_not_called()
+        self.issue.assert_not_called()
+        self.security.assert_not_called()
+        self.resume.assert_not_called()
+        self.capture.assert_not_called()
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.stop.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+        self.assertEqual(self.env, self.before)
+        self.assert_diagnostic("M06", error, cluster=cluster, sql=sql)
+
+    def test_failed_tracking_build_cannot_advance_or_stop_an_unowned_service(self):
+        self.build.side_effect = [dict(status="inconclusive", release_ready=False)]
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.track.assert_not_called()
+        self.untrack.assert_not_called()
+        self.assert_repeat_abort("Rejected")
+
+    def test_interrupted_tracking_start_preserves_primary_across_every_cleanup(self):
+        primary = KeyboardInterrupt("private tracking start")
+        self.track.side_effect = primary
+        self.untrack.side_effect = SystemExit("private tracking stop")
+        self.verify.side_effect = Rejected("private tracking state")
+        self.cluster_cleanup.side_effect = RuntimeError("private cluster")
+        self.offline.side_effect = OSError("private storage")
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, primary)
+        self.m06.assert_not_called()
+        folder = self.state / "tracking-service"
+        self.untrack.assert_called_once_with(folder)
+        self.verify.assert_called_once_with(folder)
+        self.assertEqual(
+            primary.__notes__,
+            [
+                "tracking_cleanup_unconfirmed",
+                "tracking_shutdown_unconfirmed",
+                "producer_cluster_cleanup_unconfirmed",
+                "producer_sql_cleanup_unconfirmed",
+            ],
+        )
+        self.assert_repeat_abort("KeyboardInterrupt", cluster=True, sql=True)
+
+    def test_m06_refusal_stops_tracking_before_other_cleanup_and_emits_no_pin(self):
+        self.m06.side_effect = Rejected("private measurement")
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.assertEqual(
+            self.events[-6:],
+            [
+                "tracking-clean",
+                "tracking-off",
+                "tracking-bind",
+                "cluster-clean",
+                "sql-stop",
+                "sql-offline",
+            ],
+        )
+        self.assert_repeat_abort("Rejected")
+
+    def test_bootstrap_output_close_cannot_mask_m06_or_its_cleanup_failure(self):
+        private = adapter.private_process
+
+        @contextmanager
+        def broken_output():
+            with private():
+                yield
+            raise OSError("private close failure")
+
+        primary = SystemExit("private M06")
+        self.m06.side_effect = primary
+        self.untrack.side_effect = KeyboardInterrupt()
+        with (
+            patch.object(adapter, "private_process", broken_output),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(
+            primary.__notes__,
+            ["tracking_cleanup_unconfirmed", "producer_private_output_unconfirmed"],
+        )
+        self.assert_repeat_abort("SystemExit")
+
+    def test_malformed_m06_pin_never_reaches_statistics(self):
+        self.repeat.side_effect = ["a" * 64 + "\n"]
+        with self.assertRaises(Rejected):
+            self.prepare(with_isolation=True)
+        self.assert_repeat_abort("Rejected")
+
+    def test_busy_tracking_port_refuses_before_statistics_even_with_a_saved_report(self):
+        self.bind.side_effect = OSError("busy")
+        with self.assertRaises(OSError):
+            self.prepare(with_isolation=True)
+        self.assertTrue((self.state / repeat.REPORT).is_file())
+        self.verify.assert_called_once_with(self.state / "tracking-service")
+        self.assert_repeat_abort("OSError")
 
     def assert_statistical_abort(self, exception_class):
         self.statistical.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
@@ -783,6 +971,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.generations.assert_not_called()
         self.connect.assert_not_called()
         self.resume.assert_not_called()
+        self.capture.assert_not_called()
         self.cluster_cleanup.assert_called_once_with(self.state)
         self.stop.assert_called_once_with(self.state)
         self.offline.assert_called_once_with(self.state)
@@ -851,6 +1040,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.stop.assert_called_once_with(self.state)
         self.offline.assert_called_once_with(self.state)
         self.resume.assert_not_called()
+        self.capture.assert_not_called()
         self.connect.assert_not_called()
         self.assertEqual(self.env, self.before)
 
@@ -953,6 +1143,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.generations.assert_called_once_with(self.root)
         self.cluster_cleanup.assert_called_once_with(self.state)
         self.resume.assert_not_called()
+        self.capture.assert_not_called()
         self.offline.assert_called_once_with(self.state)
         self.assert_diagnostic("cluster_cleanup", "RuntimeError", cluster=True)
 
@@ -963,6 +1154,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
         with self.assertRaises(Rejected):
             self.prepare(with_isolation=True)
         self.resume.assert_not_called()
+        self.capture.assert_not_called()
         self.cluster_cleanup.assert_called_once_with(self.state)
         self.offline.assert_called_once_with(self.state)
 
@@ -971,6 +1163,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
         self.issue.assert_called_once()
         self.resume.assert_called_once()
+        self.capture.assert_not_called()
         self.assertEqual(self.events[-3:], ["cluster-clean", "sql-stop", "sql-offline"])
         self.assert_diagnostic("isolation_resume", "Rejected")
         self.generations.assert_called_once_with(self.root)
@@ -1002,6 +1195,68 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.assertEqual(self.events[-2:], ["sql-stop", "sql-offline"])
         self.assert_diagnostic("isolation_resume", "Rejected")
 
+    def assert_decision_abort(self, error):
+        self.capture.assert_called_once_with(
+            self.root, isolation_pin=self.pin(isolation.RECEIPT), repeat_pin=self.pin(repeat.REPORT)
+        )
+        self.issue.assert_called_once()
+        self.generations.assert_called_once_with(self.root)
+        self.cluster_cleanup.assert_called_once_with(self.state)
+        self.stop.assert_called_once_with(self.state)
+        self.offline.assert_called_once_with(self.state)
+        self.assertEqual(self.events[-2:], ["sql-stop", "sql-offline"])
+        self.assertEqual(self.env, self.before)
+        self.assert_diagnostic("M06_M10", error)
+
+    def test_lost_repeat_archive_cannot_skip_to_m10(self):
+        self.retain.side_effect = Rejected("private retention failure")
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.m10.assert_not_called()
+        self.assertFalse((self.state / decisions.RECEIPT).exists())
+        self.assert_decision_abort("Rejected")
+
+    def test_interrupted_m10_never_retries_the_capture_or_the_proposal(self):
+        primary = SystemExit("private M10 failure")
+        self.m10.side_effect = primary
+        with self.assertRaises(SystemExit) as caught:
+            self.prepare(with_isolation=True)
+        self.assertIs(caught.exception, primary)
+        self.assertFalse((self.state / decisions.RECEIPT).exists())
+        self.assert_decision_abort("SystemExit")
+
+    def test_lost_decision_receipt_cannot_produce_a_successful_handoff(self):
+        def lost(*args, **kwargs):
+            pin = self.capture_decisions(*args, **kwargs)
+            (self.state / decisions.RECEIPT).unlink()
+            return pin
+
+        self.capture.side_effect = lost
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.assert_decision_abort("Rejected")
+
+    def test_decision_cannot_reuse_isolation_pin(self):
+        self.capture.side_effect = lambda root, **kw: kw["isolation_pin"]
+        with self.assertRaisesRegex(Rejected, "original_bootstrap_refused"):
+            self.prepare(with_isolation=True)
+        self.assert_decision_abort("Rejected")
+
+    def test_decision_cannot_reuse_security_pin(self):
+        self.capture.side_effect = [digest(b"security")]
+        with self.assertRaisesRegex(Rejected, "original_bootstrap_refused"):
+            self.prepare(with_isolation=True)
+        self.assert_decision_abort("Rejected")
+
+    def test_decision_cannot_reuse_statistical_pin(self):
+        self.capture.side_effect = [digest(b"statistical")]
+        with self.assertRaisesRegex(Rejected, "original_bootstrap_refused"):
+            self.prepare(with_isolation=True)
+        self.assert_decision_abort("Rejected")
+
+    def test_invalid_decision_pin_never_leaks_partial_bindings(self):
+        self.capture.side_effect = ["a" * 64 + "\n"]
+        self.assertEqual(self.invoke(), (1, "original_bootstrap=refused\n"))
+        self.assert_decision_abort("Rejected")
+
     def test_sole_proposal_uses_original_reports_and_resumes_on_live_source(self):
         result = self.prepare(with_isolation=True)
         self.assertEqual(
@@ -1015,12 +1270,21 @@ class IsolatedBootstrapTests(BootstrapFixture):
                 "M21-start",
                 "M07",
                 "M21",
+                "tracking-build",
+                "tracking-start",
+                "M06",
+                "tracking-clean",
+                "tracking-off",
+                "tracking-bind",
                 "M08_M09",
                 "proposal",
                 "M05",
                 "M23",
                 "generations",
                 "cluster-clean",
+                "decisions",
+                "M06-retain",
+                "M10",
             ],
         )
         pin = self.pin(isolation.RECEIPT)
@@ -1033,6 +1297,7 @@ class IsolatedBootstrapTests(BootstrapFixture):
                 isolation_pin=pin,
                 security_pin=digest(b"security"),
                 statistical_pin=digest(b"statistical"),
+                decision_pin=self.pin(decisions.RECEIPT),
             ),
         )
         self.security.assert_called_once_with(self.root, isolation_pin=pin, overlap=True)
@@ -1040,11 +1305,21 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.cluster_cleanup.assert_called_once_with(self.state)
         self.offline.assert_not_called()
         self.evaluate.assert_called_once_with(self.root)
+        self.repeat.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
         self.statistical.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
         self.isolate.assert_called_once_with(self.root, intake_pin=self.pin(intake.RECEIPT))
         self.issue.assert_called_once()
-        self.resume.assert_called_once_with(
+        self.capture.assert_called_once_with(
+            self.root, isolation_pin=pin, repeat_pin=self.pin(repeat.REPORT)
+        )
+        # Bootstrap checks the live owner before capture, which independently rechecks it.
+        resumed = call(
             self.root, self.state, pin=pin, run_owner=self.run.owner, source=self.run.source
+        )
+        self.assertEqual(self.resume.call_args_list, [resumed, resumed])
+        self.assertEqual(
+            read_json(self.state / decisions.RECEIPT)["pins"],
+            dict(M06=self.pin(repeat.REPORT), M10=self.pin(decisions.promotion.REPORT)),
         )
         self.assertEqual(self.originals, {name: self.pin(name) for name in self.originals})
         self.assertEqual(
@@ -1054,7 +1329,14 @@ class IsolatedBootstrapTests(BootstrapFixture):
         self.connect.assert_called_once_with(self.state / "storage-clients/publisher")
         self.stop.assert_not_called()
 
-    def test_private_adapter_only_receives_status_and_three_original_pins(self):
+    def test_private_adapter_only_receives_status_and_four_original_pins(self):
+        def noisy_decisions(*args, **kwargs):
+            print("private M06 stdout")
+            print("private M10 stderr", file=sys.stderr)
+            return self.capture_decisions(*args, **kwargs)
+
+        self.capture.side_effect = noisy_decisions
+
         def noisy_statistical(*args, **kwargs):
             print("private M08 stdout")
             print("private M09 stderr", file=sys.stderr)
@@ -1075,5 +1357,6 @@ class IsolatedBootstrapTests(BootstrapFixture):
             "original_bootstrap=pass\n"
             f"isolation_pin={self.pin(isolation.RECEIPT)}\n"
             f"security_pin={digest(b'security')}\n"
-            f"statistical_pin={digest(b'statistical')}\n",
+            f"statistical_pin={digest(b'statistical')}\n"
+            f"decision_pin={self.pin(decisions.RECEIPT)}\n",
         )

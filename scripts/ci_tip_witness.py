@@ -24,6 +24,7 @@ _ORIGINAL_PINS = (
     "security_pin",
     "statistical_pin",
 )
+_PINS_BY_VERSION = {1: _ORIGINAL_PINS, 2: (*_ORIGINAL_PINS, "decision_pin")}
 _RECOVERY_FIELDS = {
     "M16": ("report", "traffic_packet", "rollback_packet"),
     "M17": ("report", "recovery_packet"),
@@ -55,12 +56,14 @@ def _closed_tip(tip):
 
 
 def validate_originals(originals) -> dict:
-    """Check the exact CP5 pin set, including both archive receipt pins, and detach it."""
-    fields = ("schema_version", "release_ready", "recovery_pins", *_ORIGINAL_PINS)
-    require_fields(originals, fields)
-    _need(type(originals["schema_version"]) is int and originals["schema_version"] == 1)
+    """Validate and detach the exact CP5 pins for v1 or v2 (with the decision receipt)."""
+    _need(isinstance(originals, dict))
+    version = originals.get("schema_version")
+    _need(type(version) is int and version in _PINS_BY_VERSION)
+    pin_fields = _PINS_BY_VERSION[version]
+    require_fields(originals, ("schema_version", "release_ready", "recovery_pins", *pin_fields))
     _need(originals["release_ready"] is False)
-    pins = [originals[field] for field in _ORIGINAL_PINS]
+    pins = [originals[field] for field in pin_fields]
     recovery = originals["recovery_pins"]
     require_fields(recovery, tuple(_RECOVERY_FIELDS))
     for gate, names in _RECOVERY_FIELDS.items():

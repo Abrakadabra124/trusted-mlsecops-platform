@@ -2,6 +2,10 @@
 
 import secrets
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from io import StringIO
+from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -36,10 +40,13 @@ ORIGINALS = dict(
     security_pin=digest(b"security archive receipt"),
     statistical_pin=digest(b"statistical archive receipt"),
 )
+ORIGINALS_V2 = ORIGINALS | dict(schema_version=2, decision_pin=digest(b"decision archive receipt"))
 
 
 class TipWitnessTests(unittest.TestCase):
     def setUp(self):
+        for target in ("socket.getaddrinfo", "socket.socket.connect", "subprocess.Popen"):
+            self.enterContext(patch(target, side_effect=AssertionError("offline test")))
         folder = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
         self.signer = folder / "journal.pem"
         self.public = signing.create_key(self.signer)
@@ -117,12 +124,53 @@ class TipWitnessTests(unittest.TestCase):
                     cases.append(ORIGINALS | {"recovery_pins": recovery | {gate: bad}})
         for index, invalid in enumerate(cases):
             with self.subTest(case=index):
-                with self.assertRaises(Rejected):
-                    witness.validate_originals(invalid)
-                with patch.object(signing, "sign") as sign, self.assertRaises(Rejected):
-                    self.seal(originals=invalid)
-                sign.assert_not_called()
-                self.assert_record_refused(dict(binding=self.binding, tip=TIP, originals=invalid))
+                self.assert_originals_refused(invalid)
+
+    def assert_originals_refused(self, invalid):
+        with self.assertRaises(Rejected):
+            witness.validate_originals(invalid)
+        with patch.object(signing, "sign") as sign, self.assertRaises(Rejected):
+            self.seal(originals=invalid)
+        sign.assert_not_called()
+        self.assert_record_refused(dict(binding=self.binding, tip=TIP, originals=invalid))
+
+    def test_v2_requires_exact_fields_and_strict_version_and_pin_types(self):
+        for version in (None, False, True, 0, 1, 2.0, "2", 3, [], {}):
+            with self.subTest(version=version):
+                self.assert_originals_refused(ORIGINALS_V2 | {"schema_version": version})
+        for field in ORIGINALS_V2:
+            with self.subTest(missing=field):
+                self.assert_originals_refused({k: v for k, v in ORIGINALS_V2.items() if k != field})
+        for invalid in (None, False, True, 2, [], "A" * 64, "g" * 64, "a" * 63, "a" * 65):
+            with self.subTest(pin_type=type(invalid).__name__):
+                self.assert_originals_refused(ORIGINALS_V2 | {"decision_pin": invalid})
+        self.assert_originals_refused(ORIGINALS_V2 | {"release_ready": 0})
+        self.assert_originals_refused(ORIGINALS_V2 | {"release_ready": True})
+        self.assert_originals_refused(ORIGINALS_V2 | {"extra": digest(b"extra")})
+        recovery = ORIGINALS_V2["recovery_pins"]
+        self.assert_originals_refused(ORIGINALS_V2 | {"recovery_pins": recovery | {"M18": {}}})
+        for gate, pins in recovery.items():
+            with self.subTest(missing=gate):
+                invalid = deepcopy(ORIGINALS_V2)
+                del invalid["recovery_pins"][gate]
+                self.assert_originals_refused(invalid)
+            for field in pins:
+                with self.subTest(gate=gate, missing=field):
+                    invalid = deepcopy(ORIGINALS_V2)
+                    del invalid["recovery_pins"][gate][field]
+                    self.assert_originals_refused(invalid)
+            invalid = deepcopy(ORIGINALS_V2)
+            invalid["recovery_pins"][gate]["extra"] = digest(b"extra")
+            self.assert_originals_refused(invalid)
+
+    def test_v2_rejects_every_pair_of_duplicate_pins(self):
+        originals = deepcopy(ORIGINALS_V2)
+        groups = (originals, *originals["recovery_pins"].values())
+        fields = [(group, k) for group in groups for k, v in group.items() if type(v) is str]
+        self.assertEqual(len(fields), 13)
+        for (left, a), (right, b) in combinations(fields, 2):
+            with self.subTest(left=a, right=b), patch.dict(left, {a: right[b]}):
+                self.assert_originals_refused(originals)
 
     def assert_record_refused(self, record):
         signed = signing.sign(record, KIND, self.signer)
@@ -145,7 +193,18 @@ class TipWitnessTests(unittest.TestCase):
         legacy = dict(binding=self.binding, tip=TIP)
         record = legacy | {"originals": ORIGINALS}
         changed = record | {"originals": ORIGINALS | {"security_pin": "c" * 64}}
-        for before, after in ((record, changed), (legacy, record), (record, legacy)):
+        v2 = legacy | {"originals": ORIGINALS_V2}
+        replaced = legacy | {"originals": ORIGINALS_V2 | {"decision_pin": digest(b"other")}}
+        for before, after in (
+            (record, changed),
+            (legacy, record),
+            (record, legacy),
+            (v2, replaced),
+            (record, v2),
+            (v2, record),
+            (legacy, v2),
+            (v2, legacy),
+        ):
             signed = signing.sign(before, KIND, self.signer)
             altered = signed | {"payload": signing.encode64(canonical(after))}
             raw = self.wrap(canonical(altered))
@@ -166,14 +225,35 @@ class TipWitnessTests(unittest.TestCase):
             witness.open_record(self.wrap(canonical(other_signed)), **self.inputs)
 
     def test_validated_originals_are_an_independent_canonical_copy(self):
-        source = dict(reversed(list(ORIGINALS.items())))
-        checked = witness.validate_originals(source)
-        self.assertEqual(checked, ORIGINALS)
-        self.assertIsNot(checked, source)
-        self.assertIsNot(checked["recovery_pins"], source["recovery_pins"])
-        for gate in ("M16", "M17"):
-            self.assertIsNot(checked["recovery_pins"][gate], source["recovery_pins"][gate])
-        self.assertEqual(list(checked), list(decode(canonical(ORIGINALS))))
+        for originals in (ORIGINALS, ORIGINALS_V2):
+            with self.subTest(version=originals["schema_version"]):
+                source = dict(reversed(list(originals.items())))
+                checked = witness.validate_originals(source)
+                self.assertEqual(checked, originals)
+                self.assertIsNot(checked, source)
+                self.assertIsNot(checked["recovery_pins"], source["recovery_pins"])
+                for gate in ("M16", "M17"):
+                    self.assertIsNot(checked["recovery_pins"][gate], source["recovery_pins"][gate])
+                self.assertEqual(list(checked), list(decode(canonical(originals))))
+
+    def test_v2_round_trip_binds_decision_pin_without_public_output(self):
+        record = dict(binding=self.binding, tip=TIP, originals=ORIGINALS_V2)
+        expected = canonical(signing.sign(record, KIND, self.signer))
+        reordered = dict(reversed(list(ORIGINALS_V2.items())))
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            first = self.seal(originals=ORIGINALS_V2)
+            second = self.seal(originals=reordered)
+            self.assertNotEqual(first, second)
+            self.signer.unlink()
+            offset = len(MAGIC) + 12
+            for raw in (first, second):
+                self.assertNotIn(ORIGINALS_V2["decision_pin"].encode(), raw)
+                plain = self.cipher.decrypt(raw[len(MAGIC) : offset], raw[offset:], self.aad)
+                self.assertEqual(plain, expected)
+                self.assertEqual(witness.open_record(raw, **self.inputs), (TIP, ORIGINALS_V2))
+                self.assertEqual(self.read(raw), TIP)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
 
     def test_legacy_signed_bytes_and_new_record_round_trip_without_private_key(self):
         legacy = dict(binding=self.binding, tip=TIP)
@@ -337,8 +417,8 @@ class TipWitnessTests(unittest.TestCase):
                 self.read(self.wrap(canonical(envelope)))
 
     def test_reject_noncanonical_signed_and_encrypted_json(self):
-        for fields in ({}, {"originals": ORIGINALS}):
-            with self.subTest(fields=tuple(fields)):
+        for fields in ({}, {"originals": ORIGINALS}, {"originals": ORIGINALS_V2}):
+            with self.subTest(version=fields.get("originals", {}).get("schema_version")):
                 self.check_noncanonical(dict(binding=self.binding, tip=TIP, **fields))
 
     def check_noncanonical(self, record):
@@ -346,6 +426,8 @@ class TipWitnessTests(unittest.TestCase):
         private = signing.load_key(self.signer)
         payload = canonical(record)
         member = b'"release_ready":false' if "originals" in record else b'"step":8'
+        if "decision_pin" in record.get("originals", {}):
+            member = b'"decision_pin":' + canonical(record["originals"]["decision_pin"])
         duplicate = payload.replace(member, member + b"," + member)
         self.assertNotEqual(duplicate, payload)
         for noncanonical in (payload + b" ", duplicate):

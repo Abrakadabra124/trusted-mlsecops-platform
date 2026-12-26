@@ -410,6 +410,47 @@ class ParallelRead(unittest.TestCase):
             )
         self.assertFalse(self.output.exists())
 
+    def test_decision_pin_is_accepted_only_from_the_v2_witness(self):
+        proof = self._witness()
+        fields = ("freeze_pin", "isolation_pin", "offline_pin", "criteria_sha256")
+        path = self.root / ".runtime" / self.draft.security.ARCHIVE_RECEIPT
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(path.unlink, missing_ok=True)
+        path.write_bytes(canonical({k: proof[k] for k in fields}) + b"\n")
+        proof["security_pin"] = digest(path.read_bytes())
+        pin = digest(b"decisions")
+        with patch.object(self.draft, "_from_bundle") as read:
+            for change in (
+                dict(schema_version=2),
+                dict(decision_pin=pin),
+                dict(schema_version=2, decision_pin=proof["bundle_pin"]),
+            ):
+                with self.subTest(fields=tuple(change)), self.assertRaises(Rejected):
+                    self.draft._from_witness(
+                        self.root,
+                        {},
+                        self.config["plan_sha256"],
+                        key=campaign.KEY,
+                        originals=proof | change,
+                    )
+            read.assert_not_called()
+            self.tip.return_value = (terminal.TIP, dict(proof, schema_version=2, decision_pin=pin))
+            self.assertIs(
+                self.draft.assemble(self.root, from_witness=True, **self.opts), read.return_value
+            )
+            self.assertEqual(read.call_args.kwargs["decision_pin"], pin)
+        with (
+            patch.object(self.draft, "PrivateClient") as private,
+            patch.object(self.draft, "assemble") as operation,
+        ):
+            for value in ("", pin):
+                for args in (["assemble"], ["assemble-from-witness"]):
+                    self.assertEqual(
+                        self._command({"CANDIDATE_DECISION_PIN": value}, args),
+                        (1, "primary_draft=refused"),
+                    )
+            self.assertFalse(operation.called or private.called)
+
     def test_statistics_command_requires_eight_hashes_and_separate_receipts(self):
         env = self._statistics_env()
         args = ["assemble-with-statistics"]
@@ -736,6 +777,43 @@ class RecoveryJoin(unittest.TestCase):
             ),
         )
 
+    def decision_witness(self, owner, retained, read_record, complete):
+        from scripts import ci_decision_campaign as decisions
+
+        fx = self.fx
+        pins = fx.group("repeat") | fx.group("promotion")
+        paths = []
+        for group, gate in (("repeat", "M06"), ("promotion", "M10")):
+            folder = fx.archives[group].rename(fx.state / f"m18-{gate}-originals")
+            paths.append(folder / self.draft.combined.transfer.CAS / pins[gate])
+        record = dict(
+            schema_version=1,
+            run_owner=owner["run_owner"],
+            isolation_pin=retained["isolation_pin"],
+            freeze_pin=owner["freeze_pin"],
+            pins=pins,
+            release_ready=False,
+        )
+        name = decisions.RECEIPT
+        for field in ("freeze_pin", "isolation_pin"):
+            pin = decisions.producer.put(fx.state, name, record | {field: digest(b"other")})
+            with self.subTest(wrong=field), self.assertRaises(Rejected):
+                read_record(schema_version=2, decision_pin=pin)
+        pin = decisions.producer.put(fx.state, name, record)
+        v2 = dict(schema_version=2, decision_pin=pin)
+        result = read_record(**v2)
+        self.assertEqual(read_record(**v2), result)
+        joined, _ = fx.read_draft(result)
+        self.assertEqual(joined["reports"], complete["reports"] | pins)
+        self.assertEqual(len(joined["reports"]), 20)
+        for source in (fx.state / name, *paths):
+            original = source.read_bytes()
+            source.unlink()
+            with self.subTest(decision_missing=source.name), self.assertRaises(Rejected):
+                read_record(**v2)
+            self.assertFalse(source.exists())
+            source.write_bytes(original)
+
     def exercise_bundle(self, *, secured, statistics=False):
         import shutil
 
@@ -978,6 +1056,8 @@ class RecoveryJoin(unittest.TestCase):
                 complete["reports"], joined["reports"] | fx.group("isolation") | fx.group("intake")
             )
             self.assertEqual(len(complete["reports"]), 18)
+            self.decision_witness(owner, retained, read_record, complete)
+            self.assertEqual(read_record(), witness_result)
             for source in (
                 fx.state / controller.isolation.RECEIPT,
                 fx.state / controller.intake.RECEIPT,

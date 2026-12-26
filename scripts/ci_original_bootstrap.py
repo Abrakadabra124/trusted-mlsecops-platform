@@ -3,7 +3,7 @@
 Run `python -B -m scripts.ci_original_bootstrap prepare` after image receipt.
 Supply CANDIDATE_PUBLIC_TOKEN, CANDIDATE_TRUST_FILE and SOURCE_IMAGE_RECEIPT.
 Only use prepare-isolated over the private CI pipe. Its stdout includes the
-M05, M23 and pre-proposal M08/M09 receipt pins for the same candidate.
+M05, M23, pre-proposal M08/M09 and joint M06/M10 pins for the same candidate.
 In a separate publish or recovery step, prepend "$GITHUB_WORKSPACE/.runtime/bin"
 to PATH. A CLI process cannot export its PATH to the next step.
 
@@ -227,6 +227,11 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
         if with_isolation:
             progress["stage"] = "M21"
             intake_pin = hexadecimal(intake.evaluate(root))
+            progress["stage"] = "M06"
+            from scripts import ci_original_repeat as repeat
+
+            # Only the original M06 pin crosses the proposal boundary, in memory.
+            repeat_pin = hexadecimal(repeat.measure(root, intake_pin=intake_pin))
             progress["stage"] = "M08_M09"
             from scripts import ci_statistical_campaign as statistical
 
@@ -265,6 +270,19 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
             isolation.resume(
                 root, state, pin=prepared["isolation_pin"], run_owner=owner, source=source
             )
+            progress["stage"] = "M06_M10"
+            from mlsecops import final_evidence as final
+            from scripts import ci_decision_campaign as decisions
+
+            # Both clusters are retired. Retain M06 and measure M10 once on live SQL.
+            decision_pin = _distinct_pin(
+                decisions.capture(root, isolation_pin=isolation_pin, repeat_pin=repeat_pin),
+                isolation_pin,
+                prepared["security_pin"],
+                statistical_pin,
+            )
+            final.pinned(safe_child(state, decisions.RECEIPT), decision_pin)
+            prepared["decision_pin"] = decision_pin
         else:
             producer.require_unproposed(state)
         return prepared
@@ -312,20 +330,30 @@ def _bootstrap(root, *, source_api, trust_key_path, image_receipt, with_isolatio
 
 
 def prepare(root, *, source_api, trust_key_path, image_receipt, with_isolation=False):
-    """Return live SQL bindings and, in isolated mode, three original receipt pins."""
+    """Return live SQL bindings and, in isolated mode, four original receipt pins."""
     _need(type(with_isolation) is bool)
     # Close the isolation scope normally: the trusted caller retains the original
     # exception and cleanup notes, while inherited environment and fds stay private.
     with closing(ExitStack()) as scope:
         scope.enter_context(private_process())
-        prepared = _bootstrap(
-            Path(root),
-            source_api=source_api,
-            trust_key_path=trust_key_path,
-            image_receipt=image_receipt,
-            with_isolation=with_isolation,
-        )
-        tool_path = os.environ["PATH"]
+        try:
+            prepared = _bootstrap(
+                Path(root),
+                source_api=source_api,
+                trust_key_path=trust_key_path,
+                image_receipt=image_receipt,
+                with_isolation=with_isolation,
+            )
+            tool_path = os.environ["PATH"]
+        except BaseException as primary:
+            if with_isolation:
+                # Preserve the campaign failure and its independent cleanup notes even
+                # if restoring the outer private descriptors also fails.
+                try:
+                    scope.pop_all().close()
+                except BaseException:
+                    primary.add_note("producer_private_output_unconfirmed")
+            raise
     # publish_original rechecks cluster cleanup with kind in this same process.
     os.environ["PATH"] = tool_path
     return prepared
@@ -350,9 +378,12 @@ def main(arguments=None):
             statistical_pin = _distinct_pin(
                 prepared["statistical_pin"], isolation_pin, security_pin
             )
+            decision_pin = _distinct_pin(
+                prepared["decision_pin"], isolation_pin, security_pin, statistical_pin
+            )
             message += (
                 f"\nisolation_pin={isolation_pin}\nsecurity_pin={security_pin}"
-                f"\nstatistical_pin={statistical_pin}"
+                f"\nstatistical_pin={statistical_pin}\ndecision_pin={decision_pin}"
             )
     except (Exception, KeyboardInterrupt, SystemExit):
         print("original_bootstrap=refused")

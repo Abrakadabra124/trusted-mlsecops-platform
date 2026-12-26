@@ -45,6 +45,7 @@ class AllReports(unittest.TestCase):
         for target in (
             "subprocess.Popen",
             "socket.socket",
+            "psycopg.connect",
             "mlsecops.signing.create_key",
             "mlsecops.signing.sign",
         ):
@@ -401,6 +402,101 @@ class AllReports(unittest.TestCase):
             isolation=digest(paths["isolation"].read_bytes()), intake=intake_pin
         )
         return paths, options
+
+    def decision_receipt(self):
+        from scripts import ci_decision_campaign
+
+        _, options = self.controller_receipts()
+        for name in ("inventory_archive", "inventory_pins", "review_archive", "review_pin"):
+            del self.args[name]
+        path = self.state / ci_decision_campaign.RECEIPT
+        write_json(path, dict(pins=self.group("repeat") | self.group("promotion")))
+        options["producer_decision_pin"] = digest(path.read_bytes())
+        return path, options
+
+    def test_decision_pin_is_validated_before_reading_inputs(self):
+        _, options = self.decision_receipt()
+        with patch.object(final, "pinned", side_effect=AssertionError("premature read")):
+            for bad in (False, "", "a" * 63, "A" * 64, "../other"):
+                with self.subTest(bad=bad):
+                    self.reject_before_publication(
+                        Rejected,
+                        "storage_object_id_invalid",
+                        **dict(options, producer_decision_pin=bad),
+                    )
+        combined.serving.replay.assert_not_called()
+
+    def test_decision_pin_requires_controller_and_all_eight_groups_before_replay(self):
+        _, options = self.decision_receipt()
+        for name in (
+            "producer_controller_pins",
+            "producer_security_pin",
+            "producer_statistical_pin",
+        ):
+            with self.subTest(missing=name):
+                self.reject_before_publication(
+                    final.Invalid, "combined-missing-producer-", **(options | {name: None})
+                )
+        for name in (
+            "security",
+            "adversarial",
+            "isolation",
+            "intake",
+            "canary",
+            "recovery",
+            "repeat",
+            "promotion",
+        ):
+            with self.subTest(missing=name):
+                suffix = "_pin" if name in ("repeat", "promotion") else "_pins"
+                removed = {name + "_archive": None, name + suffix: None}
+                self.reject_before_publication(
+                    final.Invalid, "combined-missing-producer-", **options, **removed
+                )
+        for name in ("repeat_archive", "repeat_pin", "promotion_archive", "promotion_pin"):
+            with self.subTest(missing=name):
+                self.reject_before_publication(
+                    final.Invalid, "combined-partial-group", **options, **{name: None}
+                )
+        combined.serving.replay.assert_not_called()
+
+    def test_decision_receipt_loss_during_promotion_replay_blocks_first_write(self):
+        path, options = self.decision_receipt()
+
+        def remove(gate, *_):
+            if gate == "M10":
+                path.unlink()
+
+        self.decisions.side_effect = remove
+        self.reject_before_publication(final.Missing, "material-missing", **options)
+        self.clean.assert_called_once()
+
+    def test_decision_receipt_replacement_at_last_controller_check_blocks_first_write(self):
+        from scripts import ci_original_controller
+
+        path, options = self.decision_receipt()
+        check = ci_original_controller.check_receipts
+
+        def replace(state, pins):
+            check(state, pins)
+            path.write_bytes(b"changed")
+
+        with patch.object(ci_original_controller, "check_receipts", side_effect=replace):
+            self.reject_before_publication(final.Invalid, "digest-mismatch", **options)
+
+    def test_decision_originals_preserve_exactly_20_reports_and_legacy_format(self):
+        path, options = self.decision_receipt()
+        pin = options["producer_decision_pin"]
+        with patch.object(final, "pinned", wraps=final.pinned) as checked:
+            result = self.assemble(**options)
+        checked.assert_any_call(path, pin)
+        self.assertCountEqual([c.args[0] for c in self.decisions.call_args_list], ("M06", "M10"))
+        draft, receipt = self.read_draft(result)
+        expected = {g: p for g, p in self.pins.items() if g not in ("M19", "M22")}
+        self.assertEqual(len(draft["reports"]), 20)
+        self.assertEqual(draft["reports"], expected)
+        self.assertNotIn(pin.encode(), canonical([result, draft, receipt]))
+        self.assertEqual(self.assemble(expected_draft_pin=result["index_sha256"]), result)
 
     def test_controller_pins_require_an_exact_valid_pair_before_replay(self):
         _, options = self.producer_receipts()

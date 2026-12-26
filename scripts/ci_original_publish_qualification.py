@@ -7,6 +7,7 @@ import stat
 import sys
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
+from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from scripts import ci_operator_tip as operator_tip
 from scripts import ci_origin_backup as origin_backup
 from scripts import ci_origin_backup_qualification as origins
 from scripts import ci_original_controller as controller
+from scripts import ci_original_decisions as decisions
 from scripts import ci_original_publish as cli
 from scripts import ci_private_assets_qualification as working
 from scripts import ci_tip_witness as tip_witness
@@ -30,6 +32,7 @@ from scripts import m18_criteria
 from scripts import m18_intake_retention_qualification as fixtures
 
 CRITERIA = digest(b"synthetic M18 inventory")
+DECISION = digest(b"synthetic M06/M10 receipt")
 SECURITY = digest(b"synthetic M23 receipt")
 SECURITY_ARCHIVE = digest(b"synthetic M23 archive receipt")
 STATISTICAL_ARCHIVE = digest(b"synthetic M08/M09 archive receipt")
@@ -86,6 +89,10 @@ class PrivateAPI:
 
 class PublisherTests(unittest.TestCase):
     def setUp(self):
+        # A missed fixture must fail closed before any host command or network I/O.
+        for target in ("subprocess.Popen", "socket.getaddrinfo", "socket.socket.connect"):
+            blocked = self.enterContext(patch(target, side_effect=AssertionError(target)))
+            self.addCleanup(blocked.assert_not_called)
         fx = self.fx = control.CampaignControlTests()
         self.addCleanup(fx.doCleanups)
         fx.setUp()
@@ -198,6 +205,9 @@ class PublisherTests(unittest.TestCase):
         self.controller_verify = self.enterContext(
             patch.object(controller, "verify", autospec=True, return_value=None)
         )
+        self.decisions = self.enterContext(
+            patch.object(decisions, "verify", autospec=True, return_value=None)
+        )
         self.copies = {}
         self.copy = Mock(side_effect=self.copy_originals)
         self.witness_bytes = None
@@ -290,6 +300,7 @@ class PublisherTests(unittest.TestCase):
             criteria_pin=self.criteria_pin,
             security_pin=SECURITY,
             statistical_pin=STATISTICAL,
+            decision_pin=DECISION,
         )
 
     def invoke(self, action="publish"):
@@ -306,6 +317,18 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(os.environ["PATH"], os.defpath)
         return code, out.getvalue().splitlines()
 
+    def test_ordinary_publish_refuses_decision_environment(self):
+        with patch.object(cli, "private_process", side_effect=AssertionError) as private:
+            for value in ("", DECISION):
+                with (
+                    patch.dict(os.environ, CANDIDATE_DECISION_PIN=value),
+                    self.assertRaises(Rejected),
+                ):
+                    self.publish()
+            private.assert_not_called()
+        self.prepare.assert_not_called()
+        self.decisions.assert_not_called()
+
     def test_explicit_pin_never_falls_back_to_ordinary_preparation(self):
         with (
             patch.object(cli, "private_process") as private,
@@ -317,14 +340,15 @@ class PublisherTests(unittest.TestCase):
                 criteria_pin=CRITERIA,
                 security_pin=SECURITY,
                 statistical_pin=STATISTICAL,
+                decision_pin=DECISION,
             )
             for changes in (
+                dict(decision_pin=DECISION),
+                dict(decision_pin=None),
                 dict(statistical_pin=STATISTICAL),
                 dict(statistical_pin=None),
                 *({k: v for k, v in pins.items() if k != missing} for missing in pins),
-                dict(pins, statistical_pin=SECURITY),
-                dict(pins, statistical_pin=pins["isolation_pin"]),
-                dict(pins, isolation_pin=SECURITY),
+                *(pins | {a: pins[b]} for a, b in combinations(pins, 2)),
                 dict(isolation_pin="a" * 64),
                 dict(criteria_pin=CRITERIA),
                 dict(security_pin=SECURITY),
@@ -358,14 +382,24 @@ class PublisherTests(unittest.TestCase):
             resume.assert_not_called()
             writer.assert_not_called()
         self.prepare.assert_not_called()
+        self.decisions.assert_not_called()
         self.stop.assert_not_called()
         self.cluster.assert_not_called()
 
     def test_cli_refuses_implicit_missing_or_invalid_pin_and_extra_arguments(self):
         both = dict(CANDIDATE_ISOLATION_PIN="a" * 64, M18_CRITERIA_SHA256=CRITERIA)
         previous = dict(both, CANDIDATE_SECURITY_PIN=SECURITY)
-        pins = dict(previous, CANDIDATE_STATISTICAL_PIN=STATISTICAL)
+        measurements = dict(previous, CANDIDATE_STATISTICAL_PIN=STATISTICAL)
+        pins = dict(measurements, CANDIDATE_DECISION_PIN=DECISION)
         for args, changes in (
+            (["publish"], dict(CANDIDATE_DECISION_PIN=DECISION)),
+            (["publish"], dict(CANDIDATE_DECISION_PIN="")),
+            (["publish-isolated"], measurements),
+            *(
+                (["publish-isolated"], dict(pins, CANDIDATE_DECISION_PIN=value))
+                for value in ("", "a" * 63, "a" * 65, "A" * 64, "g" * 64, DECISION + "\n")
+            ),
+            *((["publish-isolated"], pins | {a: pins[b]}) for a, b in combinations(pins, 2)),
             (["publish"], dict(CANDIDATE_STATISTICAL_PIN=STATISTICAL)),
             (["publish"], dict(CANDIDATE_STATISTICAL_PIN="")),
             (["publish-isolated"], previous),
@@ -590,6 +624,7 @@ class PublisherTests(unittest.TestCase):
             M18_CRITERIA_SHA256=self.criteria_pin,
             CANDIDATE_SECURITY_PIN=SECURITY,
             CANDIDATE_STATISTICAL_PIN=STATISTICAL,
+            CANDIDATE_DECISION_PIN=DECISION,
         )
 
     def refuse_before_store(self, pin):
@@ -603,6 +638,7 @@ class PublisherTests(unittest.TestCase):
         writer.assert_not_called()
         self.controller_capture.assert_not_called()
         self.controller_verify.assert_not_called()
+        self.decisions.assert_not_called()
         self.assertFalse((self.state / "ci-original-publish-claim").exists())
         self.isolated.assert_not_called()
         self.finish.assert_not_called()
@@ -973,7 +1009,22 @@ class PublisherTests(unittest.TestCase):
         )
         self.assertIs(operation.call_args.kwargs["plan"], self.plan)
 
-    def refuse_controller_capture(self):
+    def assert_decisions(self, pin, count):
+        expected = call(
+            self.root,
+            self.state,
+            run_owner=self.fx.run,
+            source=self.fx.source,
+            plan=self.plan,
+            isolation_pin=pin,
+            decision_pin=DECISION,
+        )
+        self.assertEqual(self.decisions.call_args_list, [expected] * count)
+        for check in self.decisions.call_args_list:
+            for field in ("run_owner", "source", "plan"):
+                self.assertIs(check.kwargs[field], self.controller_capture.call_args.kwargs[field])
+
+    def refuse_after_claim(self, *, decision_checks=0):
         pin = self.isolation()
         self.isolated_env(pin)
         with (
@@ -983,10 +1034,12 @@ class PublisherTests(unittest.TestCase):
             code, lines = self.invoke("publish-isolated")
         self.assertEqual(code, 1)
         self.assertEqual(lines, ["original_publish=refused"])
+        self.assertNotIn("CANDIDATE_DECISION_PIN", os.environ)
         self.assertTrue((self.state / "ci-original-publish-claim").is_dir())
         with self.assertRaises(FileExistsError):
             self.publish_isolated(pin)
         self.assert_controller_call(self.controller_capture, pin)
+        self.assert_decisions(pin, decision_checks)
         self.controller_verify.assert_not_called()
         writer.assert_not_called()
         store.assert_not_called()
@@ -1000,28 +1053,48 @@ class PublisherTests(unittest.TestCase):
 
     def test_controller_capture_refusal_consumes_claim_before_journal(self):
         self.controller_capture.side_effect = Rejected("private controller capture failure")
-        self.refuse_controller_capture()
+        self.refuse_after_claim()
 
     def test_controller_capture_rejects_false(self):
         self.controller_capture.return_value = False
-        self.refuse_controller_capture()
+        self.refuse_after_claim()
 
     def test_controller_capture_rejects_true(self):
         self.controller_capture.return_value = True
-        self.refuse_controller_capture()
+        self.refuse_after_claim()
 
-    def refuse_controller_verify(self):
+    def test_decision_refusal_consumes_claim_before_journal(self):
+        self.decisions.side_effect = Rejected(DECISION)
+        self.refuse_after_claim(decision_checks=1)
+
+    def test_first_decision_check_rejects_false(self):
+        self.decisions.return_value = False
+        self.refuse_after_claim(decision_checks=1)
+
+    def test_first_decision_check_rejects_true(self):
+        self.decisions.return_value = True
+        self.refuse_after_claim(decision_checks=1)
+
+    def refuse_after_readback(self, *, decision_checks=1):
         pin = self.isolation()
         self.isolated_env(pin)
         with (
             patch.object(cli.journal, "recover", wraps=cli.journal.recover) as recover,
+            patch.object(
+                tip_witness, "validate_originals", wraps=tip_witness.validate_originals
+            ) as validate,
             patch.object(tip_witness, "seal", wraps=tip_witness.seal) as seal,
         ):
             code, lines = self.invoke("publish-isolated")
         self.assertEqual(code, 1)
         self.assertEqual(lines, ["original_publish=refused"])
+        self.assertNotIn("CANDIDATE_DECISION_PIN", os.environ)
         self.assert_controller_call(self.controller_capture, pin)
         self.assert_controller_call(self.controller_verify, pin)
+        self.assert_decisions(pin, decision_checks)
+        self.assertTrue(validate.called)
+        for check in validate.call_args_list:
+            self.assertEqual(check.args[0], self.expected_originals(pin))
         self.handoff.assert_called_once()
         self.assertEqual(len(self.api.working.contents), 5)
         self.assertEqual(len(self.api.journal.uploads), 8)
@@ -1035,15 +1108,27 @@ class PublisherTests(unittest.TestCase):
 
     def test_controller_verify_refusal_withholds_backup_witness_and_key(self):
         self.controller_verify.side_effect = Rejected("private controller readback failure")
-        self.refuse_controller_verify()
+        self.refuse_after_readback()
 
     def test_controller_verify_rejects_false(self):
         self.controller_verify.return_value = False
-        self.refuse_controller_verify()
+        self.refuse_after_readback()
 
     def test_controller_verify_rejects_true(self):
         self.controller_verify.return_value = True
-        self.refuse_controller_verify()
+        self.refuse_after_readback()
+
+    def test_decision_recheck_refusal_withholds_backup_witness_and_key(self):
+        self.decisions.side_effect = [None, Rejected(DECISION)]
+        self.refuse_after_readback(decision_checks=2)
+
+    def test_second_decision_check_rejects_false(self):
+        self.decisions.side_effect = [None, False]
+        self.refuse_after_readback(decision_checks=2)
+
+    def test_second_decision_check_rejects_true(self):
+        self.decisions.side_effect = [None, True]
+        self.refuse_after_readback(decision_checks=2)
 
     def test_controller_capture_and_verify_bracket_the_isolated_handoff(self):
         pin = self.isolation()
@@ -1054,8 +1139,17 @@ class PublisherTests(unittest.TestCase):
             self.assertTrue((self.state / "ci-original-publish-claim").is_dir())
 
         def deliver(callback, value):
+            self.assertEqual(value, self.expected_originals(pin))
             callback(value)
             order.delivered()
+
+        validate = tip_witness.validate_originals
+
+        def check_snapshot(value):
+            if value["schema_version"] == 2 and not self.copy.called:
+                self.assertEqual(value, self.expected_witness(pin))
+                order.upgraded()
+            return validate(value)
 
         def check_files(state, originals):
             recheck(state, originals)
@@ -1066,19 +1160,32 @@ class PublisherTests(unittest.TestCase):
         with (
             patch.object(cli.journal, "publisher", wraps=cli.journal.publisher) as writer,
             self.intercept_originals(deliver),
+            patch.object(tip_witness, "validate_originals", side_effect=check_snapshot),
             patch.object(cli, "_recheck", side_effect=check_files),
         ):
             order.attach_mock(self.controller_capture, "capture")
+            order.attach_mock(self.decisions, "decisions")
             order.attach_mock(writer, "journal")
             order.attach_mock(self.controller_verify, "verify")
             order.attach_mock(self.copy, "copy")
             self.publish_isolated(pin)
         self.assertEqual(
             [name for name, _, _ in order.method_calls],
-            ["capture", "journal", "delivered", "freeze_checked", "verify", "copy"],
+            [
+                "capture",
+                "decisions",
+                "journal",
+                "delivered",
+                "freeze_checked",
+                "verify",
+                "decisions",
+                "upgraded",
+                "copy",
+            ],
         )
         self.assert_controller_call(self.controller_capture, pin)
         self.assert_controller_call(self.controller_verify, pin)
+        self.assert_decisions(pin, 2)
         for field in ("run_owner", "source"):
             self.assertIs(
                 self.controller_verify.call_args.kwargs[field],
@@ -1166,6 +1273,9 @@ class PublisherTests(unittest.TestCase):
             **recovery_proof(),
         )
 
+    def expected_witness(self, pin):
+        return self.expected_originals(pin) | dict(schema_version=2, decision_pin=DECISION)
+
     def intercept_originals(self, deliver):
         # Keep the real handoff and closed journal, varying only the final callback.
         publish = cli.campaign.publish_original
@@ -1189,15 +1299,65 @@ class PublisherTests(unittest.TestCase):
             self.publish_isolated(pin)
         send.assert_called_once()
         self.assert_controller_call(self.controller_capture, pin)
+        self.assert_decisions(pin, 1)
         self.controller_verify.assert_not_called()
         self.assertEqual(len(self.api.journal.uploads), 8)
         self.copy.assert_not_called()
         seal.assert_not_called()
         self.put_witness.assert_not_called()
+        self.assertEqual(self.cluster.call_args_list, [call(self.state)] * 2)
         self.assertEqual(self.stop.call_args_list, [call(self.state)] * 2)
 
     def test_missing_originals_withhold_backup_and_key(self):
         self.refuse_originals(lambda callback, value: None)
+
+    def test_callback_cannot_supply_v2_even_if_it_catches_refusal(self):
+        def upgrade(callback, value):
+            # A distinct pin isolates the version check from duplicate-pin refusals.
+            supplied = value | dict(schema_version=2, decision_pin=digest(b"callback receipt"))
+            tip_witness.validate_originals(supplied)
+            with self.assertRaises(Rejected):
+                callback(supplied)
+
+        self.refuse_originals(upgrade)
+
+    def test_callback_cannot_claim_release_ready(self):
+        self.refuse_originals(lambda send, proof: send(proof | dict(release_ready=True)))
+
+    def test_callback_cannot_reuse_decision_pin_for_an_archive(self):
+        self.refuse_originals(lambda send, proof: send(proof | dict(security_pin=DECISION)))
+
+    def test_callback_cannot_reuse_decision_pin_for_a_recovery_packet(self):
+        def reuse(callback, value):
+            value["recovery_pins"]["M16"]["rollback_packet"] = DECISION
+            with self.assertRaises(Rejected):
+                callback(value)
+
+        self.refuse_originals(reuse)
+
+    def test_v2_validation_refusal_withholds_backup_witness_and_key(self):
+        pin = self.isolation()
+        self.isolated_env(pin)
+        validate = tip_witness.validate_originals
+
+        def refuse_upgrade(value):
+            if value["schema_version"] == 2:
+                raise Rejected(DECISION)
+            return validate(value)
+
+        with (
+            patch.object(tip_witness, "validate_originals", side_effect=refuse_upgrade) as check,
+            patch.object(tip_witness, "seal") as seal,
+        ):
+            self.assertEqual(self.invoke("publish-isolated"), (1, ["original_publish=refused"]))
+        self.assert_decisions(pin, 2)
+        self.assert_controller_call(self.controller_verify, pin)
+        check.assert_called_with(self.expected_witness(pin))
+        self.copy.assert_not_called()
+        seal.assert_not_called()
+        self.put_witness.assert_not_called()
+        self.assertEqual(self.cluster.call_args_list, [call(self.state)] * 2)
+        self.assertEqual(self.stop.call_args_list, [call(self.state)] * 2)
 
     def test_repeated_originals_cannot_be_accepted_even_if_caller_catches_refusal(self):
         def repeat(callback, value):
@@ -1350,6 +1510,7 @@ class PublisherTests(unittest.TestCase):
         private = cli.private_process
 
         def enter():
+            self.assertNotIn("CANDIDATE_DECISION_PIN", os.environ)
             self.assertNotIn("CANDIDATE_STATISTICAL_PIN", os.environ)
             self.assertNotIn("CANDIDATE_SECURITY_PIN", os.environ)
             self.assertNotIn("CANDIDATE_ISOLATION_PIN", os.environ)
@@ -1399,6 +1560,7 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(callable(publish.call_args.kwargs["checkpoint"]))
         self.assertTrue(callable(publish.call_args.kwargs["on_originals"]))
         self.assertEqual(code, 0)
+        self.assert_decisions(pin, 2)
         self.assert_statistical_checked(pin)
         self.statistical_capture.assert_called_once()
         self.assertEqual(self.statistical_capture.call_args.kwargs["statistical_pin"], STATISTICAL)
@@ -1413,7 +1575,9 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn(self.criteria_pin, "".join(lines))
         self.assertNotIn("CANDIDATE_SECURITY_PIN", os.environ)
         self.assertNotIn("CANDIDATE_STATISTICAL_PIN", os.environ)
+        self.assertNotIn("CANDIDATE_DECISION_PIN", os.environ)
         for value in (
+            DECISION,
             STATISTICAL,
             *self.statistical_files,
             *self.statistical_files.values(),
@@ -1455,13 +1619,14 @@ class PublisherTests(unittest.TestCase):
 
     def test_detached_originals_survive_loss_of_producer_and_journal(self):
         pin = self.isolation()
-        expected = self.expected_originals(pin)
+        expected = self.expected_witness(pin)
         self.isolated_env(pin)
         os.environ["CANDIDATE_ORIGIN_RELEASE"] = canonical(origins.RELEASE).decode()
         store = self.api.working = origins.PrivateStore()
         store.sibling = [self.api.journal.release, store.origin]
 
         def mutate(callback, value):
+            self.assertEqual(value, self.expected_originals(pin))
             callback(value)
             value["security_pin"] = digest(b"changed archive")
             value["recovery_pins"]["M17"]["report"] = digest(b"changed report")
@@ -1499,7 +1664,8 @@ class PublisherTests(unittest.TestCase):
         pins = [v for v in expected.values() if isinstance(v, str)]
         for group in expected["recovery_pins"].values():
             pins.extend(group.values())
-        self.assertEqual(len(set(pins)), 12)
+        self.assertEqual(len(pins), 13)
+        self.assertEqual(len(set(pins)), 13)
         for value in pins:
             self.assertNotIn(value, "".join(lines))
             self.assertNotIn(value.encode(), raw)
@@ -1516,6 +1682,7 @@ class PublisherTests(unittest.TestCase):
             code, lines = self.invoke()
         self.assertEqual(code, 0)
         self.assertNotIn("on_originals", publish.call_args.kwargs)
+        self.assertNotIn("decision_pin", publish.call_args.kwargs)
         self.assertNotIn("originals", seal.call_args.kwargs)
         self.assertEqual(len(lines), 2)
         public = cli.journal._public(lines[1].removeprefix("producer_public="))
@@ -1524,6 +1691,7 @@ class PublisherTests(unittest.TestCase):
         self.verify.assert_not_called()
         self.controller_capture.assert_not_called()
         self.controller_verify.assert_not_called()
+        self.decisions.assert_not_called()
         self.assertEqual(len(self.api.working.contents), 5)
         self.assertEqual(len(self.api.journal.uploads), 8)
         self.assertEqual(len(self.copies), 5)

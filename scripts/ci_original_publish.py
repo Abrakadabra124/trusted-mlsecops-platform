@@ -1,7 +1,8 @@
 """Publish once from the original producer via publish or publish-isolated.
 
 Only publish-isolated takes CANDIDATE_ISOLATION_PIN from the trusted M05 step,
-CANDIDATE_SECURITY_PIN from M23, CANDIDATE_STATISTICAL_PIN from M08/M09
+CANDIDATE_SECURITY_PIN from M23, CANDIDATE_STATISTICAL_PIN from M08/M09,
+CANDIDATE_DECISION_PIN from the joint M06/M10 capture
 and M18_CRITERIA_SHA256 from the independent inventory.
 
 The operator supplies CANDIDATE_JOURNAL_RELEASE (descriptor JSON),
@@ -43,6 +44,7 @@ _UNSET = object()
 _ISOLATION_ENV = "CANDIDATE_ISOLATION_PIN"
 _SECURITY_ENV = "CANDIDATE_SECURITY_PIN"
 _STATISTICAL_ENV = "CANDIDATE_STATISTICAL_PIN"
+_DECISION_ENV = "CANDIDATE_DECISION_PIN"
 _STATISTICAL_RECEIPT = "evidence/ci-original-statistical.private.json"
 _CRITERIA_ENV = "M18_CRITERIA_SHA256"
 
@@ -52,10 +54,11 @@ def _need(ok):
         raise Rejected("original_publish_refused")
 
 
-def _check_isolated_pins(*, isolation_pin, criteria_pin, security_pin, statistical_pin):
-    hexadecimal(criteria_pin)
-    receipts = (isolation_pin, security_pin, statistical_pin)
-    _need(len({hexadecimal(pin) for pin in receipts}) == 3)
+def _check_isolated_pins(
+    *, isolation_pin, criteria_pin, security_pin, statistical_pin, decision_pin
+):
+    pins = (isolation_pin, criteria_pin, security_pin, statistical_pin, decision_pin)
+    _need(len({hexadecimal(pin) for pin in pins}) == len(pins))
 
 
 def _tools(state):
@@ -269,16 +272,24 @@ def publish(
     criteria_pin=_UNSET,
     security_pin=_UNSET,
     statistical_pin=_UNSET,
+    decision_pin=_UNSET,
 ):
-    """Only omission of all four pins permits issuing a proposal."""
+    """Only omission of all four receipts and the criteria pin permits a new proposal."""
     if isolation_pin is _UNSET:
-        _need(criteria_pin is _UNSET and security_pin is _UNSET and statistical_pin is _UNSET)
+        _need(
+            criteria_pin is _UNSET
+            and security_pin is _UNSET
+            and statistical_pin is _UNSET
+            and decision_pin is _UNSET
+            and _DECISION_ENV not in os.environ
+        )
     else:
         _check_isolated_pins(
             isolation_pin=isolation_pin,
             criteria_pin=criteria_pin,
             security_pin=security_pin,
             statistical_pin=statistical_pin,
+            decision_pin=decision_pin,
         )
     # Closing normally restores fds/env without replacing the original failure or its cleanup notes.
     with closing(ExitStack()) as scope:
@@ -346,7 +357,12 @@ def publish(
                 # Count attempts even if the caller catches a rejected delivery.
                 calls += 1
                 _need(calls == 1)
-                snapshot = ci_tip_witness.validate_originals(value)
+                checked = ci_tip_witness.validate_originals(value)
+                _need(checked["schema_version"] == 1)
+                _need(decision_pin not in checked.values())
+                for group in checked["recovery_pins"].values():
+                    _need(decision_pin not in group.values())
+                snapshot = checked
 
             preparation["on_originals"] = on_originals
         descriptor = journal._binding(descriptor, binding["run_owner"], source, trusted_public)[
@@ -368,9 +384,12 @@ def publish(
         try:
             if isolation_pin is not _UNSET:
                 from scripts import ci_original_controller as controller
+                from scripts import ci_original_decisions as decisions
 
                 controller_inputs = dict(plan=plan, isolation_pin=isolation_pin, **binding)
+                decision_inputs = dict(decision_pin=decision_pin, **controller_inputs)
                 _need(controller.capture(root, state, **controller_inputs) is None)
+                _need(decisions.verify(root, state, **decision_inputs) is None)
             append = journal.publisher(api, key_path=signer, **params)
             tip = last = None
 
@@ -417,7 +436,10 @@ def publish(
                 _need(snapshot["freeze_pin"] == originals.get(freeze))
                 _recheck(state, {freeze: snapshot["freeze_pin"]})
                 _need(controller.verify(root, state, **controller_inputs) is None)
-                witness_inputs["originals"] = snapshot
+                _need(decisions.verify(root, state, **decision_inputs) is None)
+                witness_inputs["originals"] = ci_tip_witness.validate_originals(
+                    snapshot | dict(schema_version=2, decision_pin=decision_pin)
+                )
             # copy_originals returns only after comparing every retained byte and
             # rechecking full membership in the independently pinned release.
             _need(
@@ -452,12 +474,13 @@ def main(arguments=None):
             preparation["criteria_pin"] = env.pop(_CRITERIA_ENV)
             preparation["security_pin"] = env.pop(_SECURITY_ENV)
             preparation["statistical_pin"] = env.pop(_STATISTICAL_ENV)
+            preparation["decision_pin"] = env.pop(_DECISION_ENV)
             _check_isolated_pins(**preparation)
         else:
             _need(
                 args == ["publish"]
                 and env.keys().isdisjoint(
-                    (_ISOLATION_ENV, _CRITERIA_ENV, _SECURITY_ENV, _STATISTICAL_ENV)
+                    (_ISOLATION_ENV, _CRITERIA_ENV, _SECURITY_ENV, _STATISTICAL_ENV, _DECISION_ENV)
                 )
             )
         _need("CANDIDATE_STORE_READ" not in env and env.get("GITHUB_JOB") == "producer")

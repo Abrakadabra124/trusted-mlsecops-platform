@@ -67,6 +67,8 @@ def document():
 
 class JoinInputs(unittest.TestCase):
     def setUp(self):
+        for target in ("subprocess.Popen", "socket.socket", "psycopg.connect"):
+            self.enterContext(patch(target, side_effect=AssertionError(target)))
         self.doc = document()
         self.dirs = {STATE, JOIN.parent, STORE, *(STORE / name for name in GROUPS)}
         self.entries = dict.fromkeys(self.dirs, stat.S_IFDIR)
@@ -136,6 +138,7 @@ class JoinInputs(unittest.TestCase):
             "producer_security_pin",
             "producer_statistical_pin",
             "producer_controller_pins",
+            "producer_decision_pin",
             *(r + "_archive" for r in GROUPS),
         ):
             with self.subTest(name=name):
@@ -143,7 +146,7 @@ class JoinInputs(unittest.TestCase):
         self.reject(dict(schema_version=1, kwargs=self.doc))
 
     def test_join_document_cannot_supply_the_operators_producer_receipts(self):
-        pins = tags(("producer_security_pin", "producer_statistical_pin"))
+        pins = tags(("producer_security_pin", "producer_statistical_pin", "producer_decision_pin"))
         pins["producer_controller_pins"] = tags(("isolation", "intake"))
         self.reject(self.doc | pins)
         for name, pin in pins.items():
@@ -224,7 +227,12 @@ class JoinInputs(unittest.TestCase):
         expected.update({role + "_archive": STORE / role for role in GROUPS})
         self.assertEqual(result, expected)
         producers = tags(("producer_security_pin", "producer_statistical_pin"))
-        external = {"expected_draft_pin", "producer_controller_pins", *producers}
+        external = {
+            "expected_draft_pin",
+            "producer_controller_pins",
+            "producer_decision_pin",
+            *producers,
+        }
         self.assertEqual(set(ASSEMBLE.parameters), {"root", *result, *external})
         for name in external:
             self.assertNotIn(name, result)
@@ -233,9 +241,7 @@ class JoinInputs(unittest.TestCase):
         ASSEMBLE.bind(STATE.parent, **result)
         ASSEMBLE.bind(STATE.parent, **result, producer_security_pin=digest(b"private proof"))
         ASSEMBLE.bind(STATE.parent, **result, **producers)
-        ASSEMBLE.bind(
-            STATE.parent,
-            **result,
-            **producers,
-            producer_controller_pins=tags(("isolation", "intake")),
-        )
+        producers["producer_controller_pins"] = tags(("isolation", "intake"))
+        ASSEMBLE.bind(STATE.parent, **result, **producers)
+        producers["producer_decision_pin"] = digest(b"decision")
+        ASSEMBLE.bind(STATE.parent, **result, **producers)

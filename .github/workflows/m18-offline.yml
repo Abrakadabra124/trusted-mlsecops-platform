@@ -16,6 +16,8 @@ on:
       - 'scripts/ci_campaign_workflow_qualification.py'
       - 'scripts/ci_original_bootstrap.py'
       - 'scripts/ci_original_controller*.py'
+      - 'scripts/ci_original_decisions*.py'
+      - 'scripts/ci_original_repeat*.py'
       - 'scripts/ci_original_security.py'
       - 'scripts/ci_original_statistical.py'
       - 'scripts/ci_original_statistical_qualification.py'
@@ -148,6 +150,7 @@ jobs:
           uv run --locked python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_original_publish_qualification scripts.ci_campaign_workflow_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_tip_witness_qualification scripts.ci_operator_tip_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_original_controller_qualification scripts.ci_original_controller_archive_qualification
+          uv run --locked python -B -W error -m unittest scripts.ci_original_repeat_qualification scripts.ci_original_decisions_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_primary_job_qualification scripts.ci_primary_handoff_qualification
           uv run --locked python -B -W error -m unittest scripts.ci_terminal_primary_qualification
       - name: Refuse missing private owner inputs on a clean checkout

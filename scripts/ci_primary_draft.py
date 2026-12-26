@@ -13,11 +13,13 @@ from scripts import ci_campaign_terminal as terminal
 from scripts import ci_operator_tip as operator
 from scripts import ci_origin_backup as backup
 from scripts import ci_original_controller as controller
+from scripts import ci_original_decisions as decisions
 from scripts import ci_original_security as security
 from scripts import ci_original_statistical as statistical
 from scripts import ci_primary_carrier as carrier
 from scripts import ci_recovery_bundle as bundle
 from scripts import ci_terminal_primary as receivers
+from scripts import ci_tip_witness
 from scripts import m18_combined_retention as combined
 from scripts.ci_asset_http import Client as PrivateClient
 from scripts.ci_campaign_source import Client as PublicClient
@@ -132,6 +134,7 @@ def _from_bundle(
     security_pin=None,
     statistical_pin=None,
     isolation_pin=None,
+    decision_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     trusted_pins = decode(canonical(pins), 4096)
@@ -149,6 +152,7 @@ def _from_bundle(
             security_pin=security_pin,
             statistical_pin=statistical_pin,
             isolation_pin=isolation_pin,
+            decision_pin=decision_pin,
         )
 
 
@@ -172,10 +176,12 @@ def _join(
     security_pin=None,
     statistical_pin=None,
     isolation_pin=None,
+    decision_pin=None,
 ):
     require_fields(views, receivers.ROLES)
     _need(statistical_pin is None or security_pin is not None)
     _need(isolation_pin is None or statistical_pin is not None)
+    _need(decision_pin is None or isolation_pin is not None)
     options = {}
     if recovery_pins is not None:
         # Same two pin maps as ci_recovery_campaign.capture. Neither receiver
@@ -196,14 +202,21 @@ def _join(
         options["producer_security_pin"] = security_pin
     if isolation_pin is not None:
         serving = views["serving"]["owner"]
+        owner = {k: serving[k] for k in combined.COMMON}
         options.update(
             controller.inputs(
                 root,
-                owner={k: serving[k] for k in combined.COMMON},
+                owner=owner,
                 upstream={g: serving["report_pins"][g] for g in controller.producer.upstream.GATES},
                 isolation_pin=isolation_pin,
             )
         )
+        if decision_pin is not None:
+            options.update(
+                decisions.inputs(
+                    root, owner=owner, isolation_pin=isolation_pin, decision_pin=decision_pin
+                )
+            )
     attempt = f"{run['run_id']}-{run['run_attempt']}"
     pair = combined.serving.location(root, root / ".runtime" / STORE / attempt)
     # Claim the attempt once. Even an interrupted first import must never be
@@ -242,6 +255,9 @@ def _join(
             controller.check_receipts(root / ".runtime", options["producer_controller_pins"])
             expected.update(options["isolation_pins"])
             expected["M21"] = options["intake_pins"]["report"]
+        if decision_pin is not None:
+            final.pinned(safe_child(root / ".runtime", decisions.RECEIPT), decision_pin)
+            expected.update(M06=options["repeat_pin"], M10=options["promotion_pin"])
         store = combined.serving.location(root, root / ".runtime" / combined.DRAFTS)
         draft = decode(final.blob(store, result["index_sha256"], final.LIMIT))
         final.same(draft["reports"], expected, "parallel-draft-reports")
@@ -251,6 +267,8 @@ def _join(
 def _from_witness(root, views, plan_pin, *, key, originals):
     # The ordinary bundle reader checks the signed receiver pair. Its security reader
     # then reopens these exact bytes against the owner, pre-registered plan and stop.
+    originals = ci_tip_witness.validate_originals(originals)
+    extra = {"decision_pin": originals["decision_pin"]} if originals["schema_version"] == 2 else {}
     path = safe_child(root / ".runtime", security.ARCHIVE_RECEIPT)
     record = decode(final.pinned(path, originals["security_pin"]))
     context = {
@@ -267,6 +285,7 @@ def _from_witness(root, views, plan_pin, *, key, originals):
         security_pin=originals["security_pin"],
         statistical_pin=originals["statistical_pin"],
         isolation_pin=originals["isolation_pin"],
+        **extra,
     )
 
 
@@ -379,6 +398,7 @@ def main(arguments=None):
         )
         env = os.environ
         _need(not env.get("GITHUB_ACTIONS") and "CANDIDATE_STORE_WRITE" not in env)
+        _need("CANDIDATE_DECISION_PIN" not in env)
         from_witness = args == ["assemble-from-witness"]
         _need(not from_witness or MANUAL_PINS.isdisjoint(env))
         statistics = args == ["assemble-with-statistics"]

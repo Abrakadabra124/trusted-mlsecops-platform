@@ -70,6 +70,7 @@ jobs:
               "ci_campaign_source", "ci_primary_carrier", "ci_primary_store", "ci_primary_handoff",
               "ci_primary_job", "ci_terminal_primary", "ci_primary_draft",
               "ci_original_bootstrap", "ci_original_publish", "ci_origin_backup",
+              "ci_original_repeat", "ci_original_decisions",
               "ci_tip_witness", "ci_operator_tip",
           )
           modules = ["scripts." + name for name in names]
@@ -421,6 +422,7 @@ jobs:
                   ("scripts.ci_original_publish", "publish-isolated"): (
                       "original_publish", "producer_public", signer,
                       "SOURCE_IMAGE_RECEIPT CANDIDATE_ISOLATION_PIN CANDIDATE_SECURITY_PIN CANDIDATE_STATISTICAL_PIN "
+                      "CANDIDATE_DECISION_PIN "
                       "CANDIDATE_STORE_WRITE CANDIDATE_TRANSFER_KEY CANDIDATE_JOURNAL_RELEASE "
                       "CANDIDATE_JOURNAL_PUBLIC CANDIDATE_ORIGIN_RELEASE"),
                   ("scripts.ci_primary_job", "capture"): (
@@ -446,10 +448,11 @@ jobs:
                       env["CANDIDATE_ISOLATION_PIN"],
                       env["CANDIDATE_SECURITY_PIN"],
                       env["CANDIDATE_STATISTICAL_PIN"],
+                      env["CANDIDATE_DECISION_PIN"],
                   )
                   for pin in pins:
                       need(re.fullmatch(r"[0-9a-f]{64}", pin) is not None)
-                  need(len(set(pins)) == 3)
+                  need(len(set(pins)) == 4 and criteria not in pins)
               folder = Path(env["RUNNER_TEMP"]) / "campaign-keys"
               info = folder.lstat()
               need(folder == folder.resolve(strict=True) and not folder.is_relative_to(Path.cwd()))
@@ -482,20 +485,22 @@ jobs:
               if status == "original_bootstrap":
                   match = re.fullmatch(
                       rb"original_bootstrap=pass\nisolation_pin=([0-9a-f]{64})\n"
-                      rb"security_pin=([0-9a-f]{64})\nstatistical_pin=([0-9a-f]{64})\n",
+                      rb"security_pin=([0-9a-f]{64})\nstatistical_pin=([0-9a-f]{64})\n"
+                      rb"decision_pin=([0-9a-f]{64})\n",
                       result.stdout,
                   )
                   need(match is not None)
                   pins = tuple(value.decode("ascii") for value in match.groups())
-                  need(len(set(pins)) == 3)
+                  need(len(set(pins)) == 4)
                   with output.open("a", encoding="ascii") as stream:
                       current = os.fstat(stream.fileno())
                       need(os.path.samestat(channel, current) and current.st_nlink == 1)
                       for pin in pins:
                           print("::add-mask::" + pin, flush=True)
-                      isolation, security, statistical = pins
+                      isolation, security, statistical, decision = pins
                       print(
-                          f"isolation_pin={isolation}\nsecurity_pin={security}\nstatistical_pin={statistical}",
+                          f"isolation_pin={isolation}\nsecurity_pin={security}\n"
+                          f"statistical_pin={statistical}\ndecision_pin={decision}",
                           file=stream,
                       )
               else:
@@ -520,6 +525,7 @@ jobs:
           CANDIDATE_ISOLATION_PIN: ${{ steps.prepare.outputs.isolation_pin }}
           CANDIDATE_SECURITY_PIN: ${{ steps.prepare.outputs.security_pin }}
           CANDIDATE_STATISTICAL_PIN: ${{ steps.prepare.outputs.statistical_pin }}
+          CANDIDATE_DECISION_PIN: ${{ steps.prepare.outputs.decision_pin }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_WRITE: ${{ secrets.CANDIDATE_STORE_WRITE }}
           CANDIDATE_TRANSFER_KEY: ${{ secrets.CANDIDATE_TRANSFER_KEY }}
@@ -529,6 +535,9 @@ jobs:
           CANDIDATE_ORIGIN_RELEASE: ${{ secrets.CANDIDATE_ORIGIN_RELEASE }}
           SOURCE_IMAGE_RECEIPT: ${{ needs.image.outputs.receipt }}
         run: *native_command
+      - name: Recover owned tracking service after interrupted preparation
+        if: always() && (steps.prepare.outcome == 'failure' || steps.prepare.outcome == 'cancelled')
+        run: .venv/bin/python -B -W error -c 'from pathlib import Path; from scripts import ci_original_repeat; ci_original_repeat.recover(Path.cwd())' >/dev/null 2>&1
       - name: Recover the recorded producer cluster after interrupted preparation
         if: always() && (steps.prepare.outcome == 'failure' || steps.prepare.outcome == 'cancelled')
         run: |

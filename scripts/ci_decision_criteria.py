@@ -38,6 +38,12 @@ def verify(root, state, *, owner, pins, plan, expected):
     final.need(all(path.is_dir() for path in locations), "decision-archive")
 
     values, keys = combined._frozen_values(root, retained, owner)
+    return _replay(archives, owner, pins, plan, values, keys)
+
+
+def _replay(archives, owner, pins, plan, values, keys):
+    """Both callers establish the freeze and disjoint archive roots independently."""
+    require_fields(archives, GATES)
     final.subset(
         plan,
         dict(

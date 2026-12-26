@@ -211,6 +211,7 @@ def assemble_draft(
     producer_security_pin=None,
     producer_statistical_pin=None,
     producer_controller_pins=None,
+    producer_decision_pin=None,
     intake_archive=None,
     intake_pins=None,
     inventory_archive=None,
@@ -224,6 +225,8 @@ def assemble_draft(
     expected_draft_pin=None,
 ):
     """Each supplied private archive must be complete, verified and disjoint."""
+    if producer_decision_pin is not None:
+        object_id(producer_decision_pin)
     controller_pins = None
     if producer_controller_pins is not None:
         controller_pins = decode(canonical(producer_controller_pins), final.LIMIT)
@@ -279,6 +282,11 @@ def assemble_draft(
             producer_statistical_pin is not None
             and {"isolation", "intake", "canary", "recovery"} <= groups.keys(),
             "combined-missing-producer-controller",
+        )
+    if producer_decision_pin is not None:
+        final.need(
+            controller_pins is not None and {"repeat", "promotion"} <= groups.keys(),
+            "combined-missing-producer-decision",
         )
     for a, b in combinations(locations, 2):
         final.need(not a.is_relative_to(b) and not b.is_relative_to(a), "combined-overlap")
@@ -388,6 +396,10 @@ def assemble_draft(
         from scripts import ci_original_controller
 
         ci_original_controller.check_receipts(runtime, controller_pins)
+    if producer_decision_pin is not None:
+        from scripts import ci_decision_campaign
+
+        final.pinned(safe_child(runtime, ci_decision_campaign.RECEIPT), producer_decision_pin)
     return _publish(
         output, raw, serving_index_pin, shared_index_pin, plan_pin, groups, expected_draft_pin
     )
