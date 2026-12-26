@@ -41,7 +41,10 @@ def start(root, *, isolation_pin, overlap=False):
         digest(canonical(keys)),
     )
     inputs = dict(demo_pin=demo, proposal_pin=proposal, keys_pin=public)
-    reports = origin["upstream"] | {gate: origin["reports"][gate] for gate in ("M04", "M05", "M20")}
+    # resume() checks M02 too. The controller handoff has a narrower five-report contract.
+    reports = {gate: origin["upstream"][gate] for gate in ("M03", "M07")} | {
+        gate: origin["reports"][gate] for gate in ("M04", "M05", "M20")
+    }
     expected = owner["expected"]
     pin = None
     attempted = False

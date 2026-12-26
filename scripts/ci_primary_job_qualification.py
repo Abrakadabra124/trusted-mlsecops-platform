@@ -8,12 +8,14 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from mlsecops.contracts import Rejected, canonical, decode
 from scripts import ci_primary_job as job
+from scripts import m18_criteria
 
 RUN = dict(
     repository="Abrakadabra124/trusted-mlsecops-platform",
@@ -22,6 +24,7 @@ RUN = dict(
     producer_job="producer",
 )
 SHA = "a" * 40
+CRITERIA = "7e" * 32
 SOURCE = dict(source_revision=SHA, source_fingerprint="b" * 64, image_id="sha256:" + "c" * 64)
 OWNER = dict(freeze_pin="1" * 64, freeze={"proposal": "2" * 64}, expected=SOURCE, run_owner=RUN)
 ORIGIN = dict(workspace_id="3" * 32, container_id="4" * 64, offline_pin="5" * 64)
@@ -45,6 +48,7 @@ class PrimaryJobTests(unittest.TestCase):
         self.trust.write_bytes(b"synthetic")
         self.trust.chmod(0o600)
         self.env = dict(
+            M18_CRITERIA_SHA256=CRITERIA,
             GITHUB_ACTIONS="true",
             RUNNER_ENVIRONMENT="github-hosted",
             RUNNER_OS="Linux",
@@ -81,7 +85,14 @@ class PrimaryJobTests(unittest.TestCase):
         self.final_guard = self.enterContext(patch.object(job.guard, "authorize"))
         self.public = self.enterContext(patch.object(job, "PublicClient"))
         self.private = self.enterContext(patch.object(job, "PrivateClient"))
+        self.bound = self.enterContext(
+            patch.object(m18_criteria, "bound_campaign", create=True, return_value=object())
+        )
+        self.verify = self.enterContext(
+            patch.object(m18_criteria, "verify_campaign_receiver", create=True)
+        )
         self.result = dict(
+            gate_counts={"M11": 2, "M12": 3},
             arguments=OWNER | {"extra": "private-evidence"},
             origin=ORIGIN,
             replay={"raw": "sensitive"},
@@ -89,7 +100,11 @@ class PrimaryJobTests(unittest.TestCase):
         )
         self.shared = self.enterContext(patch.object(job.shared, "run", side_effect=self.run_job))
         self.serving = self.enterContext(patch.object(job.serving, "run", side_effect=self.run_job))
-        self.handoff = SimpleNamespace(seal=Mock(return_value=(PACKET, RECEIVER)), replay=Mock())
+        self.view = dict(archive=Path("restored"), owner=OWNER | {"extra": "restored-evidence"})
+        self.handoff = SimpleNamespace(
+            seal=Mock(return_value=(PACKET, RECEIVER)), restored=MagicMock(), replay=Mock()
+        )
+        self.handoff.restored.return_value.__enter__.return_value = self.view
         self.store = SimpleNamespace(put=Mock(), get_unverified=Mock(return_value=PACKET))
         self.enterContext(
             patch.dict(
@@ -117,6 +132,8 @@ class PrimaryJobTests(unittest.TestCase):
         )
         self.assertFalse(any(k.startswith("CANDIDATE_") for k in os.environ))
         self.assertNotIn("UNRELATED_SECRET", os.environ)
+        self.assertNotIn("M18_CRITERIA_SHA256", os.environ)
+        self.verify.return_value = self.result["gate_counts"].copy()
         print("sensitive")
         os.write(2, b"sensitive")
         return self.result
@@ -143,15 +160,38 @@ class PrimaryJobTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(self.env, supplied), redirect_stdout(out), redirect_stderr(err):
             code = job.main([command])
+            if code == 0:
+                self.assertNotIn("M18_CRITERIA_SHA256", list(os.environ))
         self.assertEqual(err.getvalue(), "")
         return code, out.getvalue()
 
     def capture(self, role="shared"):
         self.env["GITHUB_JOB"] = role
+        if role == "serving":
+            self.result["gate_counts"] = {"M13": 4, "M14": 5, "M15": 6}
+        self.view["gate_counts"] = self.result["gate_counts"].copy()
+        run = self.shared if role == "shared" else self.serving
+        calls = Mock()
+        calls.attach_mock(self.source, "source")
+        calls.attach_mock(self.bound, "bound")
+        calls.attach_mock(run, "run")
+        calls.attach_mock(self.verify, "verify")
+        calls.attach_mock(self.handoff.seal, "seal")
         self.assertEqual(
             self.invoke("capture"), (0, f"primary_capture=pass\nreceiver_public={RECEIVER}\n")
         )
-        (self.shared if role == "shared" else self.serving).assert_called_once()
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls], ["source", "bound", "run", "verify", "seal"]
+        )
+        run.assert_called_once()
+        self.bound.assert_called_once_with(self.root, expected=CRITERIA, source=SOURCE)
+        self.verify.assert_called_once_with(
+            self.result["destination"],
+            self.result["arguments"],
+            self.bound.return_value,
+            role=role,
+            counts=self.result["gate_counts"],
+        )
         self.handoff.seal.assert_called_once_with(
             self.root, self.result, role=role, key=KEY, run_owner=RUN, source=SOURCE
         )
@@ -167,19 +207,138 @@ class PrimaryJobTests(unittest.TestCase):
         )
         return folder
 
+    def test_missing_or_malformed_criteria_pin_refused_before_admission(self):
+        del self.env["M18_CRITERIA_SHA256"]
+        invalid = (None, "", "a" * 63, "a" * 65, "g" * 64, CRITERIA.upper(), CRITERIA + "\n")
+        for role, command in product(("shared", "serving"), ("capture", "publish")):
+            self.env["GITHUB_JOB"] = role
+            for case, pin in enumerate(invalid):
+                with self.subTest(role=role, command=command, case=case):
+                    changes = {} if pin is None else dict(M18_CRITERIA_SHA256=pin)
+                    self.assertEqual(
+                        self.invoke(command, changes=changes), (1, "primary_job=refused\n")
+                    )
+        self.guard.assert_not_called()
+        self.bound.assert_not_called()
+        self.private.assert_not_called()
+        self.shared.assert_not_called()
+        self.serving.assert_not_called()
+        self.store.put.assert_not_called()
+
+    def test_unbound_campaign_refused_after_admission_before_private_access(self):
+        self.bound.side_effect = Rejected(CRITERIA)
+        for role, command in product(("shared", "serving"), ("capture", "publish")):
+            with self.subTest(role=role, command=command):
+                self.env["GITHUB_JOB"] = role
+                self.source.reset_mock()
+                self.bound.reset_mock()
+                self.assertEqual(self.invoke(command), (1, "primary_job=refused\n"))
+                self.source.assert_called_once_with(self.root, job.guard.IMAGE)
+                self.bound.assert_called_once_with(self.root, expected=CRITERIA, source=SOURCE)
+        self.private.assert_not_called()
+        self.shared.assert_not_called()
+        self.serving.assert_not_called()
+        self.verify.assert_not_called()
+        self.handoff.restored.assert_not_called()
+        self.store.put.assert_not_called()
+        self.assertFalse((self.root / ".runtime").exists())
+
+    def test_capture_criteria_mismatch_refuses_before_seal_or_public_output(self):
+        self.verify.side_effect = Rejected(CRITERIA)
+        self.assertEqual(self.invoke("capture"), (1, "primary_job=refused\n"))
+        self.shared.assert_called_once()
+        self.verify.assert_called_once_with(
+            self.result["destination"],
+            self.result["arguments"],
+            self.bound.return_value,
+            role="shared",
+            counts=self.result["gate_counts"],
+        )
+        self.handoff.seal.assert_not_called()
+        self.store.put.assert_not_called()
+        self.assertEqual(list((self.root / ".runtime").iterdir()), [])
+
+    def test_publish_criteria_mismatch_closes_restored_archive_without_put(self):
+        self.capture("serving")
+        self.verify.reset_mock()
+        self.verify.side_effect = Rejected(CRITERIA)
+        self.assertEqual(self.invoke("publish"), (1, "primary_job=refused\n"))
+        self.verify.assert_called_once_with(
+            self.view["archive"],
+            self.view["owner"],
+            self.bound.return_value,
+            role="serving",
+            counts=self.view["gate_counts"],
+        )
+        self.handoff.restored.return_value.__exit__.assert_called_once()
+        self.final_guard.assert_not_called()
+        self.store.put.assert_not_called()
+
+    def test_publish_restore_exit_failure_blocks_guard_and_put(self):
+        self.capture()
+        self.verify.reset_mock()
+        self.handoff.restored.return_value.__exit__.side_effect = OSError("private detail")
+        self.assertEqual(self.invoke("publish"), (1, "primary_job=refused\n"))
+        self.verify.assert_called_once_with(
+            self.view["archive"],
+            self.view["owner"],
+            self.bound.return_value,
+            role="shared",
+            counts=self.view["gate_counts"],
+        )
+        self.final_guard.assert_not_called()
+        self.store.put.assert_not_called()
+
     def test_shared_capture_then_distinct_publish_verifies_before_writing(self):
         self.capture()
         self.serving.assert_not_called()
+        self.check_publish("shared")
+        self.shared.assert_called_once()
+
+    def test_serving_publish_rechecks_its_own_archive(self):
+        self.capture("serving")
+        self.check_publish("serving")
+        self.serving.assert_called_once()
+        self.shared.assert_not_called()
+
+    def check_publish(self, role):
+        self.bound.reset_mock()
+        self.bound.return_value = object()
+        self.verify.reset_mock()
         calls = Mock()
-        calls.attach_mock(self.handoff.replay, "replay")
+        calls.attach_mock(self.source, "source")
+        calls.attach_mock(self.bound, "bound")
+        calls.attach_mock(self.handoff.restored, "restored")
+        calls.attach_mock(self.verify, "verify")
         calls.attach_mock(self.final_guard, "guard")
         calls.attach_mock(self.store.put, "put")
         self.assertEqual(self.invoke("publish"), (0, "primary_publish=pass\n"))
-        self.assertEqual([c[0] for c in calls.mock_calls], ["replay", "guard", "put"])
-        self.handoff.replay.assert_called_once_with(
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls],
+            [
+                "source",
+                "bound",
+                "restored",
+                "restored().__enter__",
+                "verify",
+                "restored().__exit__",
+                "guard",
+                "put",
+            ],
+        )
+        self.bound.assert_called_once_with(self.root, expected=CRITERIA, source=SOURCE)
+        self.verify.assert_called_once_with(
+            self.view["archive"],
+            self.view["owner"],
+            self.bound.return_value,
+            role=role,
+            counts=self.view["gate_counts"],
+        )
+        self.handoff.replay.assert_not_called()
+        self.handoff.restored.assert_called_once_with(
             self.root,
             PACKET,
-            role="shared",
+            role=role,
             key=KEY,
             run_owner=RUN,
             source=SOURCE,
@@ -190,13 +349,12 @@ class PrimaryJobTests(unittest.TestCase):
         self.store.put.assert_called_once_with(
             self.private.return_value,
             PACKET,
-            role="shared",
+            role=role,
             run_owner=RUN,
             source=SOURCE,
             release=RELEASE,
         )
         self.private.assert_called_with("write", write=True)
-        self.shared.assert_called_once()
 
     def test_serving_capture_is_immutable_and_role_scoped(self):
         destination = self.root / ".runtime/ci-primary-serving"
@@ -225,6 +383,7 @@ class PrimaryJobTests(unittest.TestCase):
             self.assertEqual(self.invoke("publish")[0], 1)
         self.guard.assert_not_called()
         self.source.assert_not_called()
+        self.bound.assert_not_called()
         self.guard.side_effect = Rejected("sensitive")
         self.assertEqual(self.invoke("capture"), (1, "primary_job=refused\n"))
         self.source.assert_not_called()
@@ -257,12 +416,20 @@ class PrimaryJobTests(unittest.TestCase):
             dict(CANDIDATE_STORE_READ="wrong-phase"),
         ):
             self.assertEqual(self.invoke("publish", changes=changes)[0], 1)
-        self.handoff.replay.assert_not_called()
-        self.handoff.replay.side_effect = ValueError("sensitive")
+        self.handoff.restored.assert_not_called()
+        self.handoff.restored.return_value.__enter__.side_effect = ValueError("sensitive")
         self.assertEqual(self.invoke("publish"), (1, "primary_job=refused\n"))
-        self.handoff.replay.side_effect = None
+        self.handoff.restored.return_value.__enter__.side_effect = None
+        self.final_guard.assert_not_called()
         self.final_guard.side_effect = Rejected("sensitive")
         self.assertEqual(self.invoke("publish")[0], 1)
+        self.final_guard.assert_called_once_with(
+            self.root,
+            source_api=self.public.return_value,
+            job="shared",
+            run_owner=RUN,
+            source=SOURCE,
+        )
         self.store.put.assert_not_called()
 
     def test_failed_staging_leaves_no_published_capture(self):
@@ -382,6 +549,7 @@ class PrimaryJobTests(unittest.TestCase):
         self.source.return_value = SOURCE | {"source_revision": "d" * 40}
         self.assertEqual(self.invoke("capture")[0], 1)
         self.assertEqual(self.invoke("capture", changes={"GITHUB_WORKSPACE": str(self.temp)})[0], 1)
+        self.bound.assert_not_called()
         self.shared.assert_not_called()
         self.assertFalse((self.root / ".runtime").exists())
 
@@ -449,6 +617,9 @@ class PrimaryJobTests(unittest.TestCase):
             with patch.object(job.native, "command", side_effect=observed):
                 self.assertEqual(run("serving"), (1, "primary_job=refused\n"))
         self.assertEqual(self.store.get_unverified.call_count, 2)
+        self.bound.assert_not_called()
+        self.verify.assert_not_called()
+        self.handoff.restored.assert_not_called()
 
     def test_remote_reader_passes_bytes_and_only_external_authority_to_replay(self):
         args = dict(role="serving", run_owner=RUN, source=SOURCE)

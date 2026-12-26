@@ -11,6 +11,7 @@ from mlsecops.signing import sign as primary_sign
 from scripts import ci_primary_handoff as primary
 from scripts import ci_serving_retention_qualification as serving
 from scripts import ci_shared_job_qualification as shared
+from scripts import m18_criteria, m18_serving_plan
 
 
 class SharedTransferTests(unittest.TestCase):
@@ -55,6 +56,59 @@ class SharedTransferTests(unittest.TestCase):
         self.assertEqual(self.packet, store.get(api, receipt, **target))
         self.assertEqual(self.restore(), self.result["replay"])
         self.assertEqual(list(runtime.iterdir()), [])
+
+    def test_predeclared_shared_cases_survive_transport_and_reject_false_counts(self):
+        # The signed test fixture uses one synthetic "control" plus the native
+        # IDs. Pin that contract before capture, without inspecting its reports.
+        gates = primary.GATES["shared"]
+        names = m18_serving_plan._names_digest
+        plan = dict(
+            cases={g: names(["control", *m18_serving_plan._NATIVE[g]]) for g in gates},
+            artifacts={g: names(m18_serving_plan._ARTIFACTS[g]) for g in gates},
+            rejections={},
+        )
+        fx = shared.RetainedFlowTests()
+        self.addCleanup(fx.doCleanups)
+        fixture = shared.signed_fixture.SharedRetentionTests
+        write = fixture.file
+
+        def report_header(test, name, value):
+            if name in ("evidence/M11.json", "evidence/M12.json"):
+                value = dict(value, schema_version=1)
+            return write(test, name, value)
+
+        with patch.object(fixture, "file", report_header):
+            fx.setUp()
+        plan.update(fx.source)
+        result = fx.execute()
+        verify = m18_criteria.verify_campaign_receiver
+        counts = result["gate_counts"]
+        self.assertEqual(
+            verify(result["destination"], result["arguments"], plan, role="shared", counts=counts),
+            counts,
+        )
+        context = dict(role="shared", run_owner=shared.RUN, source=fx.source, **self.keys)
+        for changed in (False, True):
+            signed = counts | {"M11": counts["M11"] + int(changed)}
+            packet, public = primary.seal(fx.root, result | dict(gate_counts=signed), **context)
+            with primary.restored(
+                fx.root,
+                packet,
+                **context,
+                owner=fx.owner,
+                origin=shared.ORIGIN,
+                trusted_public=public,
+            ) as view:
+                archive = view["archive"]
+                args = (archive, view["owner"], plan)
+                if changed:
+                    with self.assertRaisesRegex(Rejected, "campaign-counts"):
+                        verify(*args, role="shared", counts=view["gate_counts"])
+                else:
+                    self.assertEqual(
+                        verify(*args, role="shared", counts=view["gate_counts"]), counts
+                    )
+            self.assertFalse(archive.exists())
 
     def test_wrong_job_origin_freeze_issuer_or_channel_key(self):
         for change in (

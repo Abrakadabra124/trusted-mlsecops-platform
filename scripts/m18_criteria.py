@@ -133,6 +133,42 @@ def _compare(gate, report, plan):
     return len(names)
 
 
+def _campaign_source(source, plan):
+    expected = {key: plan[key] for key in ("source_revision", "source_fingerprint")}
+    final.subset(source, expected, "campaign-source")
+
+
+def bound_campaign(root, *, expected, source):
+    """Recompute independently of job materials, including inside private wrappers."""
+    plan = build(root)
+    final.same(digest(canonical(plan)), object_id(expected), "pre-run-criteria")
+    _campaign_source(source, plan)
+    return plan
+
+
+def verify_campaign_producer(state, originals, plan):
+    """Check original reports before the journal opens. Preserve pins from M05."""
+    for gate in (*PRODUCER, "M05", "M21"):
+        name = f"evidence/{gate}.json"
+        raw = final.pinned(safe_child(state, name), originals.get(name), 16 * final.LIMIT)
+        compare(gate, decode(raw), plan)
+
+
+def verify_campaign_receiver(archive, arguments, plan, *, role, counts):
+    """Check retained report bytes before sealing and on independent restoration."""
+    from scripts import m18_serving_retention, m18_shared_retention
+
+    final.need(role in ("shared", "serving"), "campaign-role")
+    _campaign_source(arguments["expected"], plan)
+    runtime = m18_shared_retention.GATES if role == "shared" else m18_serving_retention.GATES
+    gates = runtime if role == "shared" else recovery.combined.campaign.GATES
+    pins = arguments["report_pins"]
+    require_fields(pins, gates)
+    checked = {gate: compare(gate, decode(final.blob(archive, pins[gate])), plan) for gate in gates}
+    final.same(counts, {gate: checked[gate] for gate in runtime}, "campaign-counts")
+    return checked
+
+
 def locations():
     return {
         **dict.fromkeys(recovery.combined.campaign.GATES, "ci-serving-native/retained"),
@@ -164,6 +200,12 @@ def verify(state, plan, *, expected, owner):
 
 
 def main(args):
+    if args == ["check-campaign"]:
+        final.need(os.environ["GITHUB_JOB"] in ("producer", "shared", "serving"), "campaign-job")
+        expected = object_id(os.environ["M18_CRITERIA_SHA256"])
+        final.same(digest(canonical(build(ROOT))), expected, "pre-run-criteria")
+        print("campaign_criteria=pass")
+        return
     final.need(args in (["inventory"], ["verify"], ["export"]), "criteria-mode")
     criteria = build(ROOT)
     if args == ["export"]:

@@ -46,7 +46,7 @@
    кластера и передаёт этот хеш в [`publish_original(..., isolation_pin=pin)`](../../scripts/ci_campaign_publish.py).
    [`prepare_from_isolation`](../../scripts/ci_campaign_producer.py) сверяет
    квитанцию, `run_owner`, ревизию, отпечаток исходников, образ, `freeze_pin`,
-   предложение и хеши M03/M07. У `candidate-shared` и `candidate-serving`
+   предложение и хеши M02/M03/M07. У `candidate-shared` и `candidate-serving`
    совпадают `manifest_sha256` и `payload_sha256`. Контексты M11/M12 и M13
    раздельны. Только `serving` получает `upstream-serving` и `validation-serving`.
 3. После подготовки пакетов и до записи в хранилище контроллер останавливает
@@ -71,6 +71,7 @@
 ```console
 python -B -W error -m unittest scripts.ci_original_bootstrap_qualification scripts.ci_original_publish_qualification scripts.ci_campaign_workflow_qualification
 python -B -W error -m unittest scripts.ci_campaign_producer_qualification scripts.ci_campaign_publish_qualification scripts.ci_isolation_publish_qualification
+python -B -W error -m unittest scripts.ci_isolation_campaign_qualification scripts.m18_criteria_qualification scripts.ci_primary_job_qualification scripts.ci_primary_handoff_qualification
 ```
 
 Требуется `OK` без пропусков, включая отказы при подмене квитанции, смене
@@ -82,6 +83,51 @@ M23, M16 и M17 пока не входят в общий запуск по эт�
 относительно остановки источника и проверка оригиналов после очистки требуют
 отдельного архитектурного решения. [933 с на 1217c0f](../evidence/r1-2026-12-25.md#сквозная-проверка-1217c0f)
 измерены от начала M23 до шага 26 в другом сценарии. Экономия времени не измерена.
+
+## CP5. Сверка критериев перед приватной публикацией
+
+Порядок реализован в проверочной ветке. Схема секретов и защита ветки
+сохраняются. Защищённый запуск не активирован.
+
+1. В задании `image` до сборки шаг [`python -B -m scripts.m18_criteria inventory`](../../scripts/m18_criteria.py)
+   фиксирует SHA-256 описи 22 наборов критериев для чистой ревизии и отпечатка
+   исходников. Ожидаются `planned=22`, `checked={}`, `release_ready=false`.
+2. В `producer`, `shared` и `serving` после `sync` и до `receive_image` отдельный
+   шаг `python -B -m scripts.m18_criteria check-campaign` независимо пересчитывает
+   опись и сверяет её хеш с `M18_CRITERIA_SHA256` без полномочий на запись.
+   Workflow берёт эталон из `needs.image.outputs.criteria_sha256` и передаёт
+   ту же переменную каждому процессу из таблицы для проверки отчётов.
+3. Для обеих ролей проверьте исходный `run_owner` одной попытки по полям
+   `repository`, `run_id`, `run_attempt`, `producer_job=producer`. Роль получателя
+   проверяется отдельно. Сверьте ревизию, отпечаток исходников и ID образа.
+
+| Процесс | Когда и какие отчёты сверить с описью |
+|---|---|
+| [`scripts.ci_original_publish publish-isolated`](../../scripts/ci_original_publish.py) | До обращения к приватному журналу проверить M01, M02, M03, M04, M05, M07, M20 и M21. |
+| [`scripts.ci_primary_job capture`](../../scripts/ci_primary_job.py) | После подтверждённой очистки и до упаковки проверить локальные M11 и M12 у `shared`, M02, M03, M07, M13, M14 и M15 у `serving`. |
+| `scripts.ci_primary_job publish` | При восстановлении пакета повторно проверить тот же набор своей роли до записи `put`. |
+
+Для M11/M12 и M13/M14/M15 сверяйте число выполненных проверок в каждом
+отчёте со счётчиком задания. После распаковки источником счётчиков служит
+подписанная запись получателя. При расхождении временную копию нужно
+закрыть, а публикацию остановить даже при действительной подписи.
+
+До формирования предложения `producer` фиксирует SHA-256 исходного M02.
+После измерений M05 он повторно читает M02 и включает его хеш вместе с M03
+и M07 в квитанцию изоляции. При восстановлении нужны все три хеша.
+Старую квитанцию без M02 нельзя дополнять вручную.
+
+При отказе `check-campaign` не принимайте образ. Сверьте попытку, ревизию
+и источник хеша. При отсутствии эталона, пропуске отчёта или расхождении
+остановите публикацию. В приватном контуре сверьте статус отчёта, состав
+проверок, имена артефактов и ожидаемые отказы для M02 и M03.
+Не подменяйте эталон локальным хешем, не переносите пакеты между попытками.
+Подтвердите штатную очистку и передайте владельцу номер попытки, роль и этап
+отказа без содержимого пакетов.
+
+Совпадение критериев не заменяет [внешний план M18](final-evidence.md)
+с `M18_PLAN_SHA256` и [доказательство прав](store-access-proof.md)
+`CANDIDATE_STORE_PROOF`. Допуска M18 и разрешения на выпуск оно не даёт.
 
 ## При отказе
 

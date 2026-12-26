@@ -1,6 +1,7 @@
 """Publish once from the original producer via publish or publish-isolated.
 
-Only publish-isolated takes CANDIDATE_ISOLATION_PIN from the trusted M05 step.
+Only publish-isolated takes CANDIDATE_ISOLATION_PIN from the trusted M05 step
+and M18_CRITERIA_SHA256 from the independent criteria inventory.
 
 The operator supplies CANDIDATE_JOURNAL_RELEASE (descriptor JSON),
 CANDIDATE_JOURNAL_PUBLIC, CANDIDATE_JOURNAL_KEY_FILE and the separate
@@ -39,6 +40,7 @@ from scripts.ci_serving_job import private_process
 
 _UNSET = object()
 _ISOLATION_ENV = "CANDIDATE_ISOLATION_PIN"
+_CRITERIA_ENV = "M18_CRITERIA_SHA256"
 
 
 def _need(ok):
@@ -118,6 +120,8 @@ def _isolation_pins(root, state, *, pin, run_owner, source):
         revision=revision,
     )
     reports = receipt["reports"] | receipt["upstream"]
+    report_files = {f"evidence/{gate}.json": value for gate, value in reports.items()}
+    _need(owner["freeze"].keys().isdisjoint(report_files))
     return {
         **owner["freeze"],
         campaign.producer.transfer.RECEIPT: owner["freeze_pin"],
@@ -126,7 +130,7 @@ def _isolation_pins(root, state, *, pin, run_owner, source):
         controller_intake.START: pins["start"],
         controller_intake.CAPTURE: pins["capture"],
         intake.REPORT: pins["report"],
-        **{f"evidence/{gate}.json": value for gate, value in reports.items()},
+        **report_files,
     }
 
 
@@ -239,10 +243,14 @@ def publish(
     trusted_public,
     key_path,
     isolation_pin=_UNSET,
+    criteria_pin=_UNSET,
 ):
-    """Only omission of isolation_pin permits issuing a proposal."""
-    if isolation_pin is not _UNSET:
+    """Only omission of both pins permits issuing a proposal."""
+    if isolation_pin is _UNSET:
+        _need(criteria_pin is _UNSET)
+    else:
         hexadecimal(isolation_pin)
+        hexadecimal(criteria_pin)
     # Closing normally restores fds/env without replacing the original failure or its cleanup notes.
     with closing(ExitStack()) as scope:
         scope.enter_context(private_process())
@@ -261,6 +269,17 @@ def publish(
         _directory(root)
         _directory(state)
         _tools(state)
+        preparation = {}
+        originals = {}
+        if isolation_pin is _UNSET:
+            campaign.producer.require_unproposed(state)
+        else:
+            from scripts import m18_criteria
+
+            plan = m18_criteria.bound_campaign(root, expected=criteria_pin, source=source)
+            originals = _isolation_pins(root, state, pin=isolation_pin, **binding)
+            m18_criteria.verify_campaign_producer(state, originals, plan)
+            preparation["isolation_pin"] = isolation_pin
         descriptor = journal._binding(descriptor, binding["run_owner"], source, trusted_public)[
             "journal"
         ]
@@ -271,13 +290,6 @@ def publish(
             signing.encode64(signing.load_key(signer).public_key().public_bytes_raw())
             == trusted_public
         )
-        preparation = {}
-        originals = {}
-        if isolation_pin is _UNSET:
-            campaign.producer.require_unproposed(state)
-        else:
-            originals = _isolation_pins(root, state, pin=isolation_pin, **binding)
-            preparation["isolation_pin"] = isolation_pin
         marker, cluster = _prepared(root, state, binding)
         _recheck(state, originals)
         params = dict(journal=descriptor, trusted_public=trusted_public, key=key, **binding)
@@ -345,8 +357,9 @@ def main(arguments=None):
         preparation = {}
         if args == ["publish-isolated"]:
             preparation["isolation_pin"] = hexadecimal(env.pop(_ISOLATION_ENV))
+            preparation["criteria_pin"] = hexadecimal(env.pop(_CRITERIA_ENV))
         else:
-            _need(args == ["publish"] and _ISOLATION_ENV not in env)
+            _need(args == ["publish"] and _ISOLATION_ENV not in env and _CRITERIA_ENV not in env)
         _need("CANDIDATE_STORE_READ" not in env and env.get("GITHUB_JOB") == "producer")
         public_token, private_token = (
             env.pop("CANDIDATE_PUBLIC_TOKEN"),

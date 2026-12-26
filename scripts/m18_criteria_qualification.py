@@ -244,6 +244,106 @@ class CriteriaTests(unittest.TestCase):
         self.assertIn("steps.stop_sql.outcome == 'success'", source)
         self.assertNotIn("scripts.m18_criteria export", source)
 
+    def test_campaign_preflight_binds_revision_and_digest_before_private_io(self):
+        source = dict(source_revision=REV, source_fingerprint=SOURCE)
+        output = self.state / "output"
+        with (
+            patch.object(check, "build", return_value=self.plan),
+            patch.dict(
+                os.environ,
+                dict(GITHUB_OUTPUT=str(output), M18_CRITERIA_SHA256=self.pin),
+                clear=True,
+            ),
+            redirect_stdout(io.StringIO()) as stream,
+        ):
+            for job in ("producer", "shared", "serving"):
+                os.environ["GITHUB_JOB"] = job
+                check.main(["check-campaign"])
+            self.assertEqual(stream.getvalue(), "campaign_criteria=pass\n" * 3)
+            self.assertEqual(
+                check.bound_campaign(ROOT, expected=self.pin, source=source), self.plan
+            )
+            for field in source:
+                with self.assertRaises(Rejected):
+                    check.bound_campaign(ROOT, expected=self.pin, source=source | {field: "x"})
+            for pin in ("c" * 64, "ABC", ""):
+                os.environ["M18_CRITERIA_SHA256"] = pin
+                with self.assertRaises(Rejected):
+                    check.main(["check-campaign"])
+            os.environ.update(M18_CRITERIA_SHA256=self.pin, GITHUB_JOB="other")
+            with self.assertRaises(Rejected):
+                check.main(["check-campaign"])
+            self.assertFalse(output.exists())
+
+    def test_campaign_producer_checks_every_original_and_binds_intake_bytes(self):
+        paths = {}
+        for gate in ("M01", "M02", "M03", "M04", "M05", "M07", "M20", "M21"):
+            name = f"evidence/{gate}.json"
+            write_json(self.state / name, self.reports[gate])
+            paths[name] = digest((self.state / name).read_bytes())
+        verify = check.verify_campaign_producer
+        verify(self.state, paths, self.plan)
+        for name in paths:
+            with self.subTest(missing=name), self.assertRaises(Rejected):
+                verify(self.state, {k: v for k, v in paths.items() if k != name}, self.plan)
+            with self.subTest(name=name), self.assertRaises(Rejected):
+                verify(self.state, paths | {name: "f" * 64}, self.plan)
+            gate = Path(name).stem
+            file = self.state / name
+            saved = file.read_bytes()
+            changed = copy.deepcopy(self.reports[gate])
+            changed["cases"][0]["id"] += "-different"
+            write_json(file, changed)
+            with self.subTest(gate=gate), self.assertRaises(check.Mismatch):
+                verify(self.state, paths | {name: digest(file.read_bytes())}, self.plan)
+            file.write_bytes(saved)
+
+    def test_campaign_receivers_check_role_source_and_exact_runtime_counts(self):
+        verify = check.verify_campaign_receiver
+        for role, measured, upstream in (
+            ("shared", ("M11", "M12"), ()),
+            ("serving", ("M13", "M14", "M15"), ("M02", "M03", "M07")),
+        ):
+            gates = (*upstream, *measured)
+            pins = {
+                gate: check.final.retain(self.state, canonical(self.reports[gate]))
+                for gate in gates
+            }
+            source = dict(source_revision=REV, source_fingerprint=SOURCE)
+            args = dict(report_pins=pins, expected=source)
+            counts = dict.fromkeys(measured, 1)
+            context = (self.state, args, self.plan)
+            self.assertEqual(verify(*context, role=role, counts=counts), dict.fromkeys(gates, 1))
+            for bad in (
+                None,
+                {},
+                counts | {"M01": 1},
+                counts | {measured[0]: True},
+                counts | {measured[0]: 2},
+            ):
+                with self.assertRaises(Rejected):
+                    verify(*context, role=role, counts=bad)
+            for invalid in (
+                dict(expected=source | dict(source_revision="b" * 40)),
+                dict(report_pins={}),
+                dict(report_pins=pins | {"M01": self.pin}),
+            ):
+                with self.assertRaises(Rejected):
+                    verify(self.state, args | invalid, self.plan, role=role, counts=counts)
+            for gate in gates:
+                changed = self.reports[gate] | {"source_dirty": True}
+                altered = pins | {gate: check.final.retain(self.state, canonical(changed))}
+                with self.subTest(role=role, gate=gate), self.assertRaises(check.Mismatch):
+                    verify(
+                        self.state,
+                        args | dict(report_pins=altered),
+                        self.plan,
+                        role=role,
+                        counts=counts,
+                    )
+            with self.assertRaises(Rejected):
+                verify(*context, role="producer", counts=counts)
+
     def test_actual_inventory_is_complete_and_independent_of_reports(self):
         with (
             patch.object(check.final, "clean") as clean,

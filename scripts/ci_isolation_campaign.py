@@ -26,7 +26,7 @@ def _read(state, pin, run_owner):
     require_fields(owner, ("freeze", "freeze_pin", "expected", "run_owner"))
     final.same(owner["run_owner"], run_owner, "isolation-attempt")
     require_fields(receipt["reports"], lab.GATES)
-    require_fields(receipt["upstream"], ("M03", "M07"))
+    require_fields(receipt["upstream"], producer.upstream.GATES)
     return receipt
 
 
@@ -73,6 +73,8 @@ def start(root, *, intake_pin):
     )
     final.same(source["source_revision"], os.environ["GITHUB_SHA"], "isolation-revision")
     foundation = digest(bounded_read(safe_child(state, "evidence/M01.json")))
+    dataset_report = safe_child(state, "evidence/M02.json")
+    dataset_pin = digest(bounded_read(dataset_report))
     owner = producer.freeze_original(root, state, source, run, {})
     freeze = owner["freeze"]
     final.same(freeze[intake.DEMO], origin["demo"], "isolation-demo")
@@ -94,6 +96,7 @@ def start(root, *, intake_pin):
         root, state, state / lab.STORE, pins=pins, values=values, proposal=proposal
     )
     final.same(stored, pins, "isolation-capture")
+    final.pinned(dataset_report, dataset_pin)
     return producer.put(
         state,
         RECEIPT,
@@ -101,7 +104,7 @@ def start(root, *, intake_pin):
             schema_version=1,
             owner=owner,
             reports=pins,
-            upstream={k: scoped[k] for k in ("M03", "M07")},
+            upstream=dict(M02=dataset_pin, M03=scoped["M03"], M07=scoped["M07"]),
             intake_pin=intake_pin,
             release_ready=False,
         ),

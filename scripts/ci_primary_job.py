@@ -84,7 +84,7 @@ def _directory(path, *, private=False):
         _need(info.st_uid == os.geteuid() and not info.st_mode & (0o077 if private else 0o022))
 
 
-def _capture(root, folder, binding, clients, key, producer_public, trust_file):
+def _capture(root, folder, binding, clients, key, producer_public, trust_file, plan):
     _need(not os.path.lexists(folder))
     trust = Path(trust_file)
     _need(
@@ -103,6 +103,13 @@ def _capture(root, folder, binding, clients, key, producer_public, trust_file):
         trust_key_path=trust,
         run_owner=binding["run_owner"],
         source=binding["source"],
+    )
+    import_module("scripts.m18_criteria").verify_campaign_receiver(
+        result["destination"],
+        result["arguments"],
+        plan,
+        role=binding["role"],
+        counts=result["gate_counts"],
     )
     packet, public = handoff.seal(root, result, key=key, **binding)
     _public(public)
@@ -129,7 +136,7 @@ def _capture(root, folder, binding, clients, key, producer_public, trust_file):
     return public
 
 
-def _publish(root, folder, binding, clients, key, trusted_public, release):
+def _publish(root, folder, binding, clients, key, trusted_public, release, plan):
     _directory(folder, private=True)
     ctx = safe_child(folder, "context.json")
     blob = safe_child(folder, "packet.bin")
@@ -139,7 +146,8 @@ def _publish(root, folder, binding, clients, key, trusted_public, release):
     require_fields(context, ("owner", "origin", "receiver_public"))
     _need(context["receiver_public"] == trusted_public)
     packet = bounded_read(blob, MAX_ENVELOPE_BYTES)
-    import_module("scripts.ci_primary_handoff").replay(
+    handoff = import_module("scripts.ci_primary_handoff")
+    with handoff.restored(
         root,
         packet,
         **binding,
@@ -147,7 +155,10 @@ def _publish(root, folder, binding, clients, key, trusted_public, release):
         trusted_public=trusted_public,
         owner=context["owner"],
         origin=context["origin"],
-    )
+    ) as view:
+        import_module("scripts.m18_criteria").verify_campaign_receiver(
+            view["archive"], view["owner"], plan, role=binding["role"], counts=view["gate_counts"]
+        )
     guard.authorize(
         root,
         source_api=clients["source_api"],
@@ -219,16 +230,16 @@ def _operator_replay(role):
 def _execute(command):
     role = os.environ.get("GITHUB_JOB")
     _need(role in ("shared", "serving"))
+    criteria_pin = os.environ.pop("M18_CRITERIA_SHA256")
+    _need(re.fullmatch(r"[0-9a-f]{64}", criteria_pin))
     publishing = command == "publish"
     reader, writer = "CANDIDATE_STORE_READ", "CANDIDATE_STORE_WRITE"
     _need((reader if publishing else writer) not in os.environ)
     public_token = os.environ.pop("CANDIDATE_PUBLIC_TOKEN")
     private_token = os.environ.pop(writer if publishing else reader)
     _need(public_token and private_token and public_token != private_token)
-    clients = dict(
-        source_api=PublicClient(public_token), api=PrivateClient(private_token, write=publishing)
-    )
-    del public_token, private_token
+    source_api = PublicClient(public_token)
+    del public_token
     key = signing.decode64(_public(os.environ.pop("CANDIDATE_TRANSFER_KEY")))
     public = _public(
         os.environ.pop("CANDIDATE_RECEIVER_PUBLIC" if publishing else "CANDIDATE_PRODUCER_PUBLIC")
@@ -236,7 +247,12 @@ def _execute(command):
     value = os.environ.pop("CANDIDATE_PRIMARY_RELEASE" if publishing else "CANDIDATE_TRUST_FILE")
     # Both Python output and inherited file descriptors are private for all internal work.
     with serving.private_process():
-        root, owner, source = _admit(role, clients["source_api"])
+        root, owner, source = _admit(role, source_api)
+        plan = import_module("scripts.m18_criteria").bound_campaign(
+            root, expected=criteria_pin, source=source
+        )
+        clients = dict(source_api=source_api, api=PrivateClient(private_token, write=publishing))
+        del private_token
         binding = dict(role=role, run_owner=owner, source=source)
         runtime = safe_child(root, ".runtime")
         if not publishing:
@@ -246,8 +262,8 @@ def _execute(command):
         if publishing:
             release = decode(value.encode(), limit=CONTEXT_LIMIT)
             _need(type(release) is dict and release)
-            return _publish(root, folder, binding, clients, key, public, release)
-        return _capture(root, folder, binding, clients, key, public, value)
+            return _publish(root, folder, binding, clients, key, public, release, plan)
+        return _capture(root, folder, binding, clients, key, public, value, plan)
 
 
 def main(arguments=None):

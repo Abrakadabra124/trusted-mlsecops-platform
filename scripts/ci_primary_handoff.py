@@ -147,7 +147,13 @@ def restored(root, packet, *, role, key, run_owner, source, trusted_public, owne
             result["release_ready"] is False
             and digest(canonical(result)) == record["replay_sha256"]
         )
-        yield dict(archive=destination, index_pin=record["index_pin"], owner=args, result=result)
+        yield dict(
+            archive=destination,
+            index_pin=record["index_pin"],
+            owner=args,
+            result=result,
+            gate_counts=record["gate_counts"],
+        )
 
 
 def replay(root, packet, *, role, key, run_owner, source, trusted_public, owner, origin):

@@ -258,6 +258,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      criteria_sha256: ${{ steps.criteria.outputs.criteria_sha256 }}
       receipt: ${{ steps.build.outputs.receipt }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -274,6 +275,9 @@ jobs:
           enable-cache: false
       - &campaign_sync
         run: uv sync --locked --no-build --no-cache --python 3.12.15
+      - name: Pin the public M18 criteria
+        id: criteria
+        run: .venv/bin/python -B -W error -m scripts.m18_criteria inventory
       - name: Build and verify the public worker image
         id: build
         env: &image_api
@@ -308,6 +312,11 @@ jobs:
       - *campaign_checkout
       - *campaign_uv
       - *campaign_sync
+      - &check_criteria
+        name: Check the public M18 criteria
+        env:
+          M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}
+        run: .venv/bin/python -B -W error -m scripts.m18_criteria check-campaign
       - &receive_image
         uses: ./.github/actions/campaign-image-receive
         with:
@@ -423,6 +432,14 @@ jobs:
               env = {k: os.environ[k] for k in RUNNER_ENV if k in os.environ}
               for k in ("CANDIDATE_PUBLIC_TOKEN", *inputs.split()):
                   env[k] = os.environ[k]
+              if (module, verb) in (
+                  ("scripts.ci_original_publish", "publish-isolated"),
+                  ("scripts.ci_primary_job", "capture"),
+                  ("scripts.ci_primary_job", "publish"),
+              ):
+                  criteria = os.environ["M18_CRITERIA_SHA256"]
+                  need(re.fullmatch(r"[0-9a-f]{64}", criteria) is not None)
+                  env["M18_CRITERIA_SHA256"] = criteria
               if status == "original_publish":
                   need(re.fullmatch(r"[0-9a-f]{64}", env["CANDIDATE_ISOLATION_PIN"]) is not None)
               folder = Path(env["RUNNER_TEMP"]) / "campaign-keys"
@@ -481,6 +498,7 @@ jobs:
         id: issue
         env:
           CAMPAIGN_COMMAND: scripts.ci_original_publish publish-isolated
+          M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}
           CANDIDATE_ISOLATION_PIN: ${{ steps.prepare.outputs.isolation_pin }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_WRITE: ${{ secrets.CANDIDATE_STORE_WRITE }}
@@ -570,6 +588,7 @@ jobs:
       - *campaign_checkout
       - *campaign_uv
       - *campaign_sync
+      - *check_criteria
       - *receive_image
       - name: Check receiver capacity and install the pinned tools without private credentials
         run: |
@@ -588,6 +607,7 @@ jobs:
         id: capture
         env:
           CAMPAIGN_COMMAND: scripts.ci_primary_job capture
+          M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_READ: ${{ secrets.CANDIDATE_STORE_READ }}
           CANDIDATE_PRODUCER_PUBLIC: ${{ needs.producer.outputs.producer_public }}
@@ -597,6 +617,7 @@ jobs:
       - name: Publish verified receiver evidence
         env:
           CAMPAIGN_COMMAND: scripts.ci_primary_job publish
+          M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}
           CANDIDATE_PUBLIC_TOKEN: ${{ github.token }}
           CANDIDATE_STORE_WRITE: ${{ secrets.CANDIDATE_STORE_WRITE }}
           CANDIDATE_RECEIVER_PUBLIC: ${{ steps.capture.outputs.receiver_public }}

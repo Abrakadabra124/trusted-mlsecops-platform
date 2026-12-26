@@ -39,7 +39,7 @@ class OriginalCampaign(unittest.TestCase):
         self.fresh = self.mute(job.bridge, "_fresh", (self.source, 1000))
         self.scoped = {
             gate: self.write(f"evidence/{gate}.json", {"gate": gate})
-            for gate in ("M01", "M03", "M04", "M07", "M20")
+            for gate in ("M01", "M02", "M03", "M04", "M07", "M20")
         }
         self.origin = self.write(
             job.intake.RECEIPT,
@@ -77,6 +77,28 @@ class OriginalCampaign(unittest.TestCase):
         self.assertEqual((gate, profile, root, state), ("M05", "local-cpu", self.root, self.state))
         self.assertEqual(os.environ[job.ENV], self.proposal)
         return self.report
+
+    def test_intake_bytes_are_pinned_before_proposal_and_rechecked_after_shutdown(self):
+        pin = job.start(self.root, intake_pin=self.origin)
+        receipt = job._read(self.state, pin, self.run)
+        self.assertEqual(receipt["upstream"], {g: self.scoped[g] for g in ("M02", "M03", "M07")})
+        self.write("evidence/M02.json", dict(gate="M02", changed=True))
+        with self.assertRaisesRegex(final.Invalid, "digest-mismatch"):
+            self.resume(pin)
+        del receipt["upstream"]["M02"]
+        without = self.write(job.RECEIPT, receipt)
+        with self.assertRaises(Rejected):
+            self.resume(without)
+
+    def test_intake_change_during_measurement_refuses_isolation_receipt(self):
+        def changed(*args, **kwargs):
+            self.write("evidence/M02.json", dict(gate="M02", changed=True))
+            return self.measured(*args, **kwargs)
+
+        self.measure.side_effect = changed
+        with self.assertRaisesRegex(final.Invalid, "digest-mismatch"):
+            job.start(self.root, intake_pin=self.origin)
+        self.assertFalse((self.state / job.RECEIPT).exists())
 
     def resume(self, pin):
         return job.resume(self.root, self.state, pin=pin, run_owner=self.run, source=self.source)

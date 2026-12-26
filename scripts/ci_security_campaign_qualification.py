@@ -36,7 +36,7 @@ class SecurityCampaign(unittest.TestCase):
         self.origin = dict(
             intake_pin=self.m21,
             owner=self.owner,
-            upstream={k: reports[k] for k in ("M03", "M07")},
+            upstream=dict(M02=digest(b"M02"), M03=reports["M03"], M07=reports["M07"]),
             reports={k: reports[k] for k in ("M04", "M05", "M20")} | {"M01": digest(b"1")},
         )
         self.handoff = dict(

@@ -19,6 +19,9 @@ ACTION = ROOT / ".github/actions/campaign-image-receive/action.yml"
 JOBS = ("image", "producer", "shared", "serving", "image_cleanup")
 PREPARE = "scripts.ci_original_bootstrap prepare-isolated"
 ISSUE = "scripts.ci_original_publish publish-isolated"
+CAPTURE = "scripts.ci_primary_job capture"
+PUBLISH = "scripts.ci_primary_job publish"
+CRITERIA = "fedcba9876543210" * 4
 PIN = "0123456789abcdef" * 4
 BOOTSTRAP = f"original_bootstrap=pass\nisolation_pin={PIN}\n"
 
@@ -121,6 +124,46 @@ class CampaignWorkflowTests(unittest.TestCase):
             "secrets: inherit",
         ):
             self.assertNotIn(forbidden, self.flow + action)
+
+    def test_public_criteria_pinned_before_build_and_checked_before_receiving(self):
+        image = job(self.flow, "image")
+        self.assertIn(
+            "    outputs:\n      criteria_sha256: ${{ steps.criteria.outputs.criteria_sha256 }}\n",
+            image,
+        )
+        self.assertRegex(
+            image,
+            r"      - &campaign_sync\n        run: uv sync [^\n]+\n"
+            r"      - name: [^\n]+\n        id: criteria\n"
+            r"        run: \.venv/bin/python -B -W error -m scripts\.m18_criteria inventory\n"
+            r"      - name: [^\n]+\n        id: build\n",
+        )
+        producer, shared = job(self.flow, "producer"), job(self.flow, "shared")
+        route = "          M18_CRITERIA_SHA256: ${{ needs.image.outputs.criteria_sha256 }}\n"
+        start = "      - *campaign_checkout\n      - *campaign_uv\n      - *campaign_sync\n"
+        self.assertIn(
+            f"    steps:\n{start}      - &check_criteria\n"
+            "        name: Check the public M18 criteria\n"
+            f"        env:\n{route}"
+            "        run: .venv/bin/python -B -W error -m scripts.m18_criteria check-campaign\n"
+            "      - &receive_image\n",
+            producer,
+        )
+        self.assertIn(
+            f"    steps: &receiver_steps\n{start}      - *check_criteria\n      - *receive_image\n",
+            shared,
+        )
+        self.assertIn("    steps: *receiver_steps\n", job(self.flow, "serving"))
+        for body, title, command in (
+            (producer, "Publish the original producer", ISSUE),
+            (shared, "Capture original receiver evidence", CAPTURE),
+            (shared, "Publish verified receiver evidence", PUBLISH),
+        ):
+            block = step(body, title)
+            self.assertIn("          CAMPAIGN_COMMAND: " + command + "\n" + route, block)
+            self.assertIn("        run: *native_command", block)
+        self.assertEqual(self.flow.count("M18_CRITERIA_SHA256:"), 4)
+        self.assertEqual(self.flow.count("scripts.m18_criteria "), 2)
 
     def test_secret_and_key_routing(self):
         producer = job(self.flow, "producer")
@@ -348,6 +391,8 @@ class CampaignWorkflowTests(unittest.TestCase):
             PATH="fixture-tools",
             PRIVATE_OTHER="unused",
             CANDIDATE_ISOLATION_PIN="f" * 64,
+            M18_CRITERIA_SHA256=CRITERIA,
+            M18_CRITERIA_SHA256_EXTRA="a" * 64,
             CANDIDATE_TRUST_PEM="fixture-pem",
             CANDIDATE_JOURNAL_SIGNER_PEM="fixture-pem",
             GITHUB_OUTPUT=str(output),
@@ -376,6 +421,7 @@ class CampaignWorkflowTests(unittest.TestCase):
     def test_prepare_rejects_noncanonical_or_extra_output_without_masking(self):
         scope, folder, output, env = self.command_fixture()
         env["CAMPAIGN_COMMAND"] = PREPARE
+        env.pop("M18_CRITERIA_SHA256")
         valid = BOOTSTRAP.encode()
         for bad in (
             b"original_bootstrap=pass\n",
@@ -411,6 +457,33 @@ class CampaignWorkflowTests(unittest.TestCase):
             with self.subTest(old=old):
                 changed = env | dict(CAMPAIGN_COMMAND=old, CANDIDATE_ISOLATION_PIN=PIN)
                 self.refused_command(scope, changed, b"", launched=False)
+        self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(output.read_bytes(), b"")
+
+    def test_invalid_criteria_refuse_each_command_before_key_or_child(self):
+        scope, folder, output, env = self.command_fixture()
+        env.pop("M18_CRITERIA_SHA256")
+        invalid = (
+            None,
+            "",
+            CRITERIA.upper(),
+            CRITERIA[:-1],
+            CRITERIA + "0",
+            "g" * 64,
+            CRITERIA + "\n",
+            CRITERIA + "\nother=1",
+        )
+        for command in (ISSUE, CAPTURE, PUBLISH):
+            for value in invalid:
+                changed = env | dict(CAMPAIGN_COMMAND=command)
+                if value is not None:
+                    changed["M18_CRITERIA_SHA256"] = value
+                with (
+                    self.subTest(command=command, value=value),
+                    patch.object(scope["key_files"], "opened") as opened,
+                ):
+                    self.refused_command(scope, changed, b"", launched=False)
+                    opened.assert_not_called()
         self.assertEqual(list(folder.iterdir()), [])
         self.assertEqual(output.read_bytes(), b"")
 
@@ -454,12 +527,12 @@ class CampaignWorkflowTests(unittest.TestCase):
                 "WRITE",
             ),
             (
-                "scripts.ci_primary_job capture",
+                CAPTURE,
                 "primary_capture=pass\nreceiver_public=" + public + "\n",
                 "CANDIDATE_TRUST_FILE",
                 "READ",
             ),
-            ("scripts.ci_primary_job publish", "primary_publish=pass\n", None, "WRITE"),
+            (PUBLISH, "primary_publish=pass\n", None, "WRITE"),
         )
         for command, status, keyfile, role in tests:
             env = base | dict(CAMPAIGN_COMMAND=command)
@@ -476,6 +549,10 @@ class CampaignWorkflowTests(unittest.TestCase):
                     self.assertEqual(env[name], os.devnull)
                 self.assertEqual(
                     env.get("CANDIDATE_ISOLATION_PIN"), PIN if command == ISSUE else None
+                )
+                self.assertEqual(
+                    {k: v for k, v in env.items() if k.startswith("M18_")},
+                    {} if command == PREPARE else {"M18_CRITERIA_SHA256": CRITERIA},
                 )
                 self.assertNotIn("PRIVATE_OTHER", env)
                 self.assertFalse(any(k.endswith("_PEM") for k in env))
